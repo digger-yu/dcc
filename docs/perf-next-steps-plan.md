@@ -211,3 +211,18 @@ cd /root/dcc && bash scripts/ir_category.sh \
    2>/tmp/perf-compare/rhs-why.log)
 grep RHSWHY /tmp/perf-compare/rhs-why.log | head
 ```
+
+---
+
+## 7. 方向修订（2026-12-17，MIR 后端）
+
+> 状态更新：P0/P1/P2 已按 `docs/mir-backend-next-plan.md` §7 落地；SQLite `-O2`
+> MIR 接受 2262/2400 函数（94.2% 静态，callgrind main 动态约 92.5%），
+> 四档 `--verify` 哈希与 legacy/gcc 基线一致。MIR 仍为 `DCC_MIR=1` opt-in，
+> P3 默认化另立门禁。
+
+P2-3 完成后，下一步不再继续 legacy 块内窥孔/4-home 调参，转为以
+`src/codegen/x86_64/mir/` 为主线的覆盖率推进（当前 MIR 仅覆盖 SQLite 约 8.5%
+动态指令，实测 `-O2` 整体已快约 3.0%）。参考 LLVM MIR 的显式操作数/verifier/
+live intervals/内存操作数/可测试性设计，完整方案、差距矩阵、分阶段任务与验收
+指标见 [`mir-backend-next-plan.md`](mir-backend-next-plan.md)。

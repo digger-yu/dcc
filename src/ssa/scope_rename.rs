@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{Block, BlockItem, Decl, Designator, Expr, InitItem, Stmt};
 
-pub(super) fn rename_conflicting_locals(body: &mut Block, conflicts: &HashSet<String>) {
+pub(crate) fn rename_conflicting_locals(body: &mut Block, conflicts: &HashSet<String>) {
     let mut r = Renamer {
         conflicts,
         counter: 0,
@@ -143,9 +143,9 @@ impl Renamer<'_> {
                     if let Some(r) = &mut c.range_end {
                         self.expr(r);
                     }
-                    self.push_scope();
+                    // C switch cases share the switch block scope: a
+                    // declaration in one case is visible in later cases.
                     self.items(&mut c.body.items);
-                    self.pop_scope();
                 }
                 self.pop_scope();
             },

@@ -63,26 +63,21 @@ ret
 ret
 <nop padding>
 j_dowhile:
-push %r13
-mov %rsp,%r13
-sub $0x30,%rsp
-mov %rbx,-0x8(%r13)
-mov %r12,-0x10(%r13)
-mov %edi,%r12d
-mov $0x0,%ebx
-add %r12d,%ebx
-add $0xffffffff,%r12d
-mov %r12d,%eax
+mov $0x0,%ecx
+mov $0x1,%eax
 test %eax,%eax
+je <j_dowhile>
+lea (%rdi,%rcx,1),%ecx
+lea -0x1(%rdi),%edi
+cmp $0x0,%edi
 jle <j_dowhile>
 jmp <j_dowhile>
+mov %rcx,%rax
+ret
 jmp <j_dowhile>
 jmp <j_dowhile>
-mov %ebx,%eax
-mov -0x8(%r13),%rbx
-mov -0x10(%r13),%r12
-add $0x30,%rsp
-pop %r13
+jmp <j_dowhile>
+jmp <j_dowhile>
 ret
 <nop padding>
 j_float_still_materializes:
@@ -101,29 +96,16 @@ ret
 ret
 jmp <j_float_still_materializes>
 j_bitfield_still_materializes:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
-mov (%rbx),%eax
-and $0x7,%rax
+mov (%rdi),%eax
+and $0x7,%eax
 cmp $0x3,%eax
-sete %al
-movzbq %al,%rax
-test %eax,%eax
 je <j_bitfield_still_materializes>
-mov $0x1,%eax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
-ret
 mov $0x0,%eax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
 ret
-<nop padding>
+mov $0x1,%eax
+ret
+ret
+jmp <j_bitfield_still_materializes>
 j_nested_value_via_copy:
 mov $0x0,%eax
 ret

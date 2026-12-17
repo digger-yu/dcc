@@ -3,7 +3,7 @@
 # 每行摘要把该形的全部读数 (块清单 + 出口边 + 所有权计划) 压成一枚 digest;
 # 失配时判据会打出该形全文供人工定位。
 DIGEST S1_plain_for lines=14 bytes=1622 fnv1a64=2644635851b1c4d3
-DIGEST S2_continue_only lines=18 bytes=2125 fnv1a64=e1e8b74c64ec417c
+DIGEST S2_continue_only lines=18 bytes=2125 fnv1a64=f0f2c1007a394cb7
 DIGEST S3_early_return lines=21 bytes=2394 fnv1a64=4f25c9e650d4ab84
 DIGEST S4_ret_and_break lines=27 bytes=3358 fnv1a64=baebc19756b1de5c
 DIGEST S5_break_only lines=21 bytes=2564 fnv1a64=a3c3f9c14d100efd
@@ -19,7 +19,7 @@ DIGEST S14_while_carried_header_inst lines=20 bytes=2494 fnv1a64=f0be15ff942312b
 DIGEST S15_pure_infinite_no_fallthrough lines=20 bytes=2110 fnv1a64=2a3f2337d04a0835
 DIGEST T1_multi_pred_ret_plus_merge lines=21 bytes=2582 fnv1a64=769ada839df5f8ba
 DIGEST T2_multi_pred_ret_only lines=20 bytes=2310 fnv1a64=f68bac4b5ace44af
-DIGEST T3_break_and_return_and_continue lines=30 bytes=3684 fnv1a64=44c04905db112c1b
+DIGEST T3_break_and_return_and_continue lines=30 bytes=3684 fnv1a64=b75c8faff2a390a4
 DIGEST T4_nested_two_breaks lines=37 bytes=4835 fnv1a64=d61eb44cc92b6076
 DIGEST T5_do_while_break_tail lines=20 bytes=2296 fnv1a64=a3bf945b79e80372
 DIGEST T6_two_shared_exits lines=27 bytes=3647 fnv1a64=b9b986b8b32ada59

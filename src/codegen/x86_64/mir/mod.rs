@@ -4,6 +4,8 @@ pub(crate) mod frame;
 pub(crate) mod ir;
 pub(crate) mod isel;
 pub(crate) mod lower;
+pub(crate) mod print;
 pub(crate) mod regalloc;
+pub(crate) mod verify;
 
 pub(crate) use emit::{function_candidate, is_enabled, prepare_tu, try_emit_function};

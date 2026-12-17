@@ -101,6 +101,12 @@ fn remat_inst(rem: &RematKind, dst: Reg, width: u8, span: &Span) -> MirInst {
 struct Occupied {
     gp: HashSet<u8>,
     xmm: HashSet<u8>,
+    live_gp: Vec<u8>,
+    live_xmm: Vec<u8>,
+    extra_gp: HashSet<u8>,
+    extra_xmm: HashSet<u8>,
+    stolen_gp: HashSet<u8>,
+    stolen_xmm: HashSet<u8>,
     frame_pointer: bool,
 }
 
@@ -114,6 +120,10 @@ impl Occupied {
     ) -> Self {
         let mut gp = HashSet::new();
         let mut xmm = HashSet::new();
+        let mut live_gp: HashSet<u8> = HashSet::new();
+        let mut live_xmm: HashSet<u8> = HashSet::new();
+        let mut extra_gp: HashSet<u8> = HashSet::new();
+        let mut extra_xmm: HashSet<u8> = HashSet::new();
         // Reserved stack/frame pointers.
         gp.insert(4);
         gp.insert(13);
@@ -144,15 +154,63 @@ impl Occupied {
             }
         };
         for r in live {
+            let p = match *r {
+                Reg::Phys(p) => Some(p),
+                Reg::Virt(v) => match locs.get(v as usize) {
+                    Some(AllocLoc::Phys(p)) => Some(*p),
+                    _ => None,
+                },
+            };
+            if let Some(p) = p {
+                match p.class {
+                    RegClass::Gp => {
+                        if p.num != 10 && p.num != 11 {
+                            live_gp.insert(p.num);
+                        }
+                    },
+                    RegClass::Xmm => {
+                        if p.num != 6 && p.num != 7 {
+                            live_xmm.insert(p.num);
+                        }
+                    },
+                }
+            }
             add(*r);
         }
         for r in extra {
+            let p = match *r {
+                Reg::Phys(p) => Some(p),
+                Reg::Virt(v) => match locs.get(v as usize) {
+                    Some(AllocLoc::Phys(p)) => Some(*p),
+                    _ => None,
+                },
+            };
+            if let Some(p) = p {
+                match p.class {
+                    RegClass::Gp => {
+                        extra_gp.insert(p.num);
+                    },
+                    RegClass::Xmm => {
+                        extra_xmm.insert(p.num);
+                    },
+                }
+            }
             add(*r);
         }
         let _ = mir;
+        let mut live_gp_vec: Vec<u8> = live_gp.into_iter().collect();
+        live_gp_vec.sort_unstable();
+        let mut live_xmm_vec: Vec<u8> = live_xmm.into_iter().collect();
+        live_xmm_vec.sort_unstable();
         Self {
             gp,
             xmm,
+            live_gp: live_gp_vec,
+            live_xmm: live_xmm_vec,
+            extra_gp,
+            extra_xmm,
+            stolen_gp: HashSet::new(),
+            stolen_xmm: HashSet::new(),
             frame_pointer,
         }
     }
@@ -188,6 +246,92 @@ impl Occupied {
             },
         }
     }
+
+    fn take_with_steal(
+        &mut self,
+        class: RegClass,
+        pre: &mut Vec<MirInst>,
+        post: &mut Vec<MirInst>,
+        next_slot: &mut u32,
+        span: &Span,
+    ) -> Option<Reg> {
+        if let Some(r) = self.take(class) {
+            return Some(r);
+        }
+        let order: Vec<u8> = match class {
+            RegClass::Gp => {
+                // Prefer callee-saved registers; they are cheap to preserve
+                // and not implicit call-clobber operands.
+                let mut v: Vec<u8> = self
+                    .live_gp
+                    .iter()
+                    .copied()
+                    .filter(|n| {
+                        !self.extra_gp.contains(n)
+                            && !self.stolen_gp.contains(n)
+                            && !matches!(n, 4 | 13)
+                            && !(*n == 5 && self.frame_pointer)
+                    })
+                    .collect();
+                v.sort_by_key(|n| match n {
+                    3 | 12 | 14 | 15 | 5 => 0u8,
+                    _ => 1u8,
+                });
+                v
+            },
+            RegClass::Xmm => self
+                .live_xmm
+                .iter()
+                .copied()
+                .filter(|n| !self.extra_xmm.contains(n) && !self.stolen_xmm.contains(n))
+                .collect(),
+        };
+        let n = *order.first()?;
+        match class {
+            RegClass::Gp => {
+                self.stolen_gp.insert(n);
+            },
+            RegClass::Xmm => {
+                self.stolen_xmm.insert(n);
+            },
+        }
+        let p = match class {
+            RegClass::Gp => PhysReg::gp(n),
+            RegClass::Xmm => PhysReg::xmm(n),
+        };
+        match class {
+            RegClass::Gp => {
+                self.gp.insert(n);
+            },
+            RegClass::Xmm => {
+                self.xmm.insert(n);
+            },
+        }
+        let slot = *next_slot;
+        *next_slot += 1;
+        pre.push(MirInst::new(
+            MirInstKind::SpillStore {
+                slot,
+                src: Value::Reg(Reg::Phys(p)),
+                width: 8,
+            },
+            span.clone(),
+        ));
+        // The restore is emitted after the rewritten instruction AND after any
+        // spill stores of its results.  Those stores may read the stolen
+        // register as their scratch source, so restoring it earlier would
+        // write the old value back before it is saved to the destination slot.
+        post.push(MirInst::new(
+            MirInstKind::SpillLoad {
+                dst: Reg::Phys(p),
+                slot,
+                width: 8,
+                signed: false,
+            },
+            span.clone(),
+        ));
+        Some(Reg::Phys(p))
+    }
 }
 
 fn materialize_large_imm(
@@ -195,6 +339,8 @@ fn materialize_large_imm(
     width: u8,
     occ: &mut Occupied,
     pre: &mut Vec<MirInst>,
+    post: &mut Vec<MirInst>,
+    next_slot: &mut u32,
     span: &Span,
 ) -> Option<()> {
     if width != 8 {
@@ -202,7 +348,7 @@ fn materialize_large_imm(
     }
     if let Value::Imm(x) = *val {
         if x < i32::MIN as i64 || x > i32::MAX as i64 {
-            let sc = occ.take(RegClass::Gp)?;
+            let sc = occ.take_with_steal(RegClass::Gp, pre, post, next_slot, span)?;
             pre.push(MirInst::new(
                 MirInstKind::Mov {
                     dst: sc,
@@ -222,6 +368,7 @@ fn rewrite_spills(
     alloc: &RegAllocResult,
     frame_pointer: bool,
     save_slots: &BTreeMap<PhysReg, u32>,
+    next_slot: &mut u32,
 ) -> Option<()> {
     let live_after = &alloc.live_after;
     let nblocks = mir.blocks.len();
@@ -291,6 +438,7 @@ fn rewrite_spills(
             let mut def_scratch: HashMap<u32, Reg> = HashMap::new();
             let mut pre: Vec<MirInst> = Vec::new();
             let mut post: Vec<MirInst> = Vec::new();
+            let mut restores: Vec<MirInst> = Vec::new();
 
             // Determine whether this instruction is a pure remat definition
             // whose result is never stored; in that case it can be dropped.
@@ -321,7 +469,13 @@ fn rewrite_spills(
                 let class = mir.vregs[v as usize].class;
                 match alloc.locs.get(v as usize) {
                     Some(AllocLoc::Remat(rem)) => {
-                        let sc = occ.take(class)?;
+                        let sc = occ.take_with_steal(
+                            class,
+                            &mut pre,
+                            &mut restores,
+                            next_slot,
+                            &orig.span,
+                        )?;
                         pre.push(remat_inst(rem, sc, width, &orig.span));
                         use_scratch.insert(v, sc);
                         if def_set.contains(&v) {
@@ -329,7 +483,13 @@ fn rewrite_spills(
                         }
                     },
                     Some(AllocLoc::Spill(slot)) => {
-                        let sc = occ.take(class)?;
+                        let sc = occ.take_with_steal(
+                            class,
+                            &mut pre,
+                            &mut restores,
+                            next_slot,
+                            &orig.span,
+                        )?;
                         pre.push(MirInst::new(
                             MirInstKind::SpillLoad {
                                 dst: sc,
@@ -361,7 +521,13 @@ fn rewrite_spills(
                     let sc = if let Some(sc) = def_scratch.get(&v).copied() {
                         sc
                     } else {
-                        let sc = occ.take(class)?;
+                        let sc = occ.take_with_steal(
+                            class,
+                            &mut pre,
+                            &mut restores,
+                            next_slot,
+                            &orig.span,
+                        )?;
                         def_scratch.insert(v, sc);
                         sc
                     };
@@ -381,19 +547,81 @@ fn rewrite_spills(
             // a scratch register before rewriting operands.
             match &mut rewritten.kind {
                 Store { src, width, .. } => {
-                    materialize_large_imm(src, *width, &mut occ, &mut pre, &orig.span)?;
+                    materialize_large_imm(
+                        src,
+                        *width,
+                        &mut occ,
+                        &mut pre,
+                        &mut restores,
+                        next_slot,
+                        &orig.span,
+                    )?;
                 },
                 StoreOutgoing { src, width, .. } => {
-                    materialize_large_imm(src, *width, &mut occ, &mut pre, &orig.span)?;
+                    materialize_large_imm(
+                        src,
+                        *width,
+                        &mut occ,
+                        &mut pre,
+                        &mut restores,
+                        next_slot,
+                        &orig.span,
+                    )?;
                 },
                 Alu { src, width, .. } | Imul { src, width, .. } => {
-                    materialize_large_imm(src, *width, &mut occ, &mut pre, &orig.span)?;
+                    materialize_large_imm(
+                        src,
+                        *width,
+                        &mut occ,
+                        &mut pre,
+                        &mut restores,
+                        next_slot,
+                        &orig.span,
+                    )?;
+                },
+                OverflowOp {
+                    lhs, rhs, width, ..
+                } => {
+                    materialize_large_imm(
+                        lhs,
+                        *width,
+                        &mut occ,
+                        &mut pre,
+                        &mut restores,
+                        next_slot,
+                        &orig.span,
+                    )?;
+                    materialize_large_imm(
+                        rhs,
+                        *width,
+                        &mut occ,
+                        &mut pre,
+                        &mut restores,
+                        next_slot,
+                        &orig.span,
+                    )?;
                 },
                 CmpSet {
                     lhs, rhs, width, ..
                 } => {
-                    materialize_large_imm(lhs, *width, &mut occ, &mut pre, &orig.span)?;
-                    materialize_large_imm(rhs, *width, &mut occ, &mut pre, &orig.span)?;
+                    materialize_large_imm(
+                        lhs,
+                        *width,
+                        &mut occ,
+                        &mut pre,
+                        &mut restores,
+                        next_slot,
+                        &orig.span,
+                    )?;
+                    materialize_large_imm(
+                        rhs,
+                        *width,
+                        &mut occ,
+                        &mut pre,
+                        &mut restores,
+                        next_slot,
+                        &orig.span,
+                    )?;
                 },
                 Cmov {
                     cond,
@@ -403,9 +631,33 @@ fn rewrite_spills(
                     width,
                     ..
                 } => {
-                    materialize_large_imm(cond, *cond_width, &mut occ, &mut pre, &orig.span)?;
-                    materialize_large_imm(then_, *width, &mut occ, &mut pre, &orig.span)?;
-                    materialize_large_imm(else_, *width, &mut occ, &mut pre, &orig.span)?;
+                    materialize_large_imm(
+                        cond,
+                        *cond_width,
+                        &mut occ,
+                        &mut pre,
+                        &mut restores,
+                        next_slot,
+                        &orig.span,
+                    )?;
+                    materialize_large_imm(
+                        then_,
+                        *width,
+                        &mut occ,
+                        &mut pre,
+                        &mut restores,
+                        next_slot,
+                        &orig.span,
+                    )?;
+                    materialize_large_imm(
+                        else_,
+                        *width,
+                        &mut occ,
+                        &mut pre,
+                        &mut restores,
+                        next_slot,
+                        &orig.span,
+                    )?;
                 },
                 CmovCmp {
                     lhs,
@@ -416,10 +668,42 @@ fn rewrite_spills(
                     width,
                     ..
                 } => {
-                    materialize_large_imm(lhs, *cmp_width, &mut occ, &mut pre, &orig.span)?;
-                    materialize_large_imm(rhs, *cmp_width, &mut occ, &mut pre, &orig.span)?;
-                    materialize_large_imm(then_, *width, &mut occ, &mut pre, &orig.span)?;
-                    materialize_large_imm(else_, *width, &mut occ, &mut pre, &orig.span)?;
+                    materialize_large_imm(
+                        lhs,
+                        *cmp_width,
+                        &mut occ,
+                        &mut pre,
+                        &mut restores,
+                        next_slot,
+                        &orig.span,
+                    )?;
+                    materialize_large_imm(
+                        rhs,
+                        *cmp_width,
+                        &mut occ,
+                        &mut pre,
+                        &mut restores,
+                        next_slot,
+                        &orig.span,
+                    )?;
+                    materialize_large_imm(
+                        then_,
+                        *width,
+                        &mut occ,
+                        &mut pre,
+                        &mut restores,
+                        next_slot,
+                        &orig.span,
+                    )?;
+                    materialize_large_imm(
+                        else_,
+                        *width,
+                        &mut occ,
+                        &mut pre,
+                        &mut restores,
+                        next_slot,
+                        &orig.span,
+                    )?;
                 },
                 _ => {},
             }
@@ -467,13 +751,52 @@ fn rewrite_spills(
                     *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
                     *src = remap_value(src, &alloc.locs, &use_scratch);
                 },
+                AluMem { dst, mem, .. } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                    mem.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
+                },
+                CmpSetMem { dst, lhs, mem, .. } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                    *lhs = remap_value(lhs, &alloc.locs, &use_scratch);
+                    mem.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
+                },
+                CmovMem {
+                    dst,
+                    cond,
+                    mem,
+                    else_,
+                    ..
+                } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                    *cond = remap_value(cond, &alloc.locs, &use_scratch);
+                    mem.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
+                    *else_ = remap_value(else_, &alloc.locs, &use_scratch);
+                },
                 FloatAlu { dst, src, .. } => {
                     *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
                     *src = remap_reg(*src, &alloc.locs, &use_scratch);
                 },
-                Unary { dst, .. } | FloatNeg { dst, .. } => {
+                Unary { dst, .. }
+                | FloatNeg { dst, .. }
+                | Bswap { dst, .. }
+                | FloatAbs { dst, .. }
+                | FloatRound { dst, .. }
+                | BitScan { dst, .. } => {
                     *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
                 },
+                OverflowOp {
+                    result,
+                    overflow,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    *result = remap_def(*result, &alloc.locs, &def_scratch, &use_scratch);
+                    *overflow = remap_def(*overflow, &alloc.locs, &def_scratch, &use_scratch);
+                    *lhs = remap_value(lhs, &alloc.locs, &use_scratch);
+                    *rhs = remap_value(rhs, &alloc.locs, &use_scratch);
+                },
+                Fence => {},
                 Shift { dst, count, .. } => {
                     *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
                     *count = remap_value(count, &alloc.locs, &use_scratch);
@@ -562,7 +885,10 @@ fn rewrite_spills(
             }
             new_insts.extend(pre);
             new_insts.push(rewritten);
+            // Spill stores of the rewritten instruction's results first, then
+            // restore any registers borrowed as emergency scratch.
             new_insts.extend(post);
+            new_insts.extend(restores);
             emit_window_restores(&mut new_insts, group_end, &orig.span);
         }
         mir.blocks[bid].insts = new_insts;
@@ -577,6 +903,7 @@ fn rewrite_spills(
                 val: Some(Value::Reg(r)),
                 ..
             } => term_regs.push(*r),
+            MirTerm::IndirectJump { target, .. } => term_regs.push(*target),
             _ => {},
         }
         let mut occ =
@@ -629,6 +956,10 @@ fn rewrite_spills(
                 val: val.map(|v| remap_value(&v, &alloc.locs, &scratch)),
                 ret_ty,
             },
+            MirTerm::IndirectJump { target, targets } => MirTerm::IndirectJump {
+                target: remap_reg(target, &alloc.locs, &scratch),
+                targets,
+            },
             other => other,
         };
     }
@@ -673,6 +1004,7 @@ fn collect_phys_used(mir: &MirFunction) -> HashSet<PhysReg> {
                 val: Some(Value::Reg(r)),
                 ..
             } => tu.push(*r),
+            MirTerm::IndirectJump { target, .. } => tu.push(*target),
             _ => {},
         }
         for r in tu {
@@ -712,6 +1044,7 @@ fn block_needs_frame(mir: &MirFunction, bb: &MirBlock, saved: &HashSet<u8>) -> b
             val: Some(Value::Reg(r)),
             ..
         } => tu.push(*r),
+        MirTerm::IndirectJump { target, .. } => tu.push(*target),
         _ => {},
     }
     for r in tu {
@@ -802,7 +1135,7 @@ fn sanitize(name: &str) -> String {
 /// Greedy fallthrough block layout.  `prefix` is pinned (entry / prologue
 /// header); the rest is ordered by extending a trace through the best unplaced
 /// successor, then falling back to the next reachable block in source order.
-fn layout_block_order(mir: &MirFunction, prefix: &[u32]) -> Vec<u32> {
+fn layout_block_order(mir: &MirFunction, prefix: &[u32], weights: &[f64]) -> Vec<u32> {
     let all: Vec<u32> = mir.blocks.iter().map(|b| b.id).collect();
     let all_set: HashSet<u32> = all.iter().copied().collect();
     let mut pred_count: HashMap<u32, usize> = HashMap::new();
@@ -827,7 +1160,7 @@ fn layout_block_order(mir: &MirFunction, prefix: &[u32]) -> Vec<u32> {
     while order.len() < all_set.len() {
         let mut next: Option<u32> = None;
         if let Some(b) = cur {
-            let mut best: Option<(u8, u8, std::cmp::Reverse<u32>, u32)> = None;
+            let mut best: Option<(u8, i64, u8, std::cmp::Reverse<u32>, u32)> = None;
             for s in mir.succs(b) {
                 if !all_set.contains(&s) || placed.contains(&s) {
                     continue;
@@ -846,12 +1179,13 @@ fn layout_block_order(mir: &MirFunction, prefix: &[u32]) -> Vec<u32> {
                     _ => 0u8,
                 };
                 let single = u8::from(pred_count.get(&s).copied().unwrap_or(0) == 1);
-                let key = (single, pref, std::cmp::Reverse(s), s);
+                let wq = (weights.get(s as usize).copied().unwrap_or(1.0) * 100.0) as i64;
+                let key = (single, wq, pref, std::cmp::Reverse(s), s);
                 if best.as_ref().is_none_or(|b| key > *b) {
                     best = Some(key);
                 }
             }
-            next = best.map(|x| x.3);
+            next = best.map(|x| x.4);
         }
         if next.is_none() {
             let mut best: Option<(u8, std::cmp::Reverse<u32>, u32)> = None;
@@ -892,13 +1226,14 @@ pub(crate) fn prepare(
         .enumerate()
         .map(|(i, r)| (r, alloc.spill_slot_count + i as u32))
         .collect();
-    let total_spill_slots = alloc.spill_slot_count as usize + save_slots.len();
-    if rewrite_spills(mir, alloc, frame_pointer, &save_slots).is_none() {
+    let mut next_spill_slot = alloc.spill_slot_count + save_slots.len() as u32;
+    if rewrite_spills(mir, alloc, frame_pointer, &save_slots, &mut next_spill_slot).is_none() {
         if std::env::var_os("DCC_MIR_DEBUG").is_some() {
             eprintln!("MIR prepare failed rewrite_spills fn={}", mir.name);
         }
         return None;
     }
+    let total_spill_slots = next_spill_slot as usize;
     let used_phys = collect_phys_used(mir);
     let mut saved_nums: Vec<u8> = Vec::new();
     for &n in &[3u8, 5, 12, 14, 15] {
@@ -993,8 +1328,13 @@ pub(crate) fn prepare(
 
     #[allow(unused_assignments)]
     let mut shrink_active: Option<HashSet<u32>> = None;
+    let has_indirect_jump = mir
+        .blocks
+        .iter()
+        .any(|b| matches!(b.term, MirTerm::IndirectJump { .. }));
     if needs_frame
         && !frame_pointer
+        && !has_indirect_jump
         && !block_needs_frame(mir, &mir.blocks[mir.entry as usize], &saved_set)
     {
         let need_blocks: Vec<u32> = reach
@@ -1097,7 +1437,7 @@ pub(crate) fn prepare(
                                 };
                             }
                         },
-                        MirTerm::Unreachable => {},
+                        MirTerm::IndirectJump { .. } | MirTerm::Unreachable => {},
                     }
                 }
                 for &b in &active {
@@ -1179,13 +1519,39 @@ pub(crate) fn prepare(
     } else {
         vec![mir.entry]
     };
-    emit_order = layout_block_order(mir, &prefix);
+    emit_order = layout_block_order(mir, &prefix, &alloc.block_weights);
 
     while spill_offsets.len() < total_spill_slots {
         cursor = align_up(cursor + 8, 8);
         spill_offsets.push(-cursor);
     }
     let _ = &mut reach;
+    let call_count = mir
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .filter(|i| matches!(i.kind, MirInstKind::Call { .. }))
+        .count();
+    let callee_saved: Vec<PhysReg> = saved_regs.iter().map(|(r, _)| *r).collect();
+    let mut stack_objects: Vec<(u32, StackObjectKind, i64, u64)> = mir
+        .stack_slots
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i as u32, s.kind, s.size, s.align))
+        .collect();
+    for i in 0..total_spill_slots {
+        stack_objects.push(((mir.stack_slots.len() + i) as u32, StackObjectKind::Spill, 8, 8));
+    }
+    let stack_align = 16;
+    mir.frame_info = Some(FrameInfo {
+        has_calls: has_any_call || call_count > 0,
+        uses_frame_pointer: frame_pointer,
+        stack_align,
+        call_count,
+        callee_saved,
+        stack_objects,
+        call_masks: alloc.call_masks.clone(),
+    });
 
     Some(FrameLayout {
         base: PhysReg::gp(13),

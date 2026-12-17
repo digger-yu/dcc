@@ -1,16 +1,7 @@
 read_b:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
-mov (%rbx),%eax
-and $0xf,%rax
-test $0x8,%rax
-je <read_b>
-or $0xfffffffffffffff0,%rax
-mov %eax,%eax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
+mov (%rdi),%eax
+and $0xf,%eax
+shl $0x1c,%eax
+sar $0x1c,%eax
+ret
 ret

@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{ArraySize, BinOp, FuncDecl, Program, QualType, TyBox, Type, UnOp};
+use crate::ast::{ArraySize, BinOp, Expr, FuncDecl, Program, QualType, TyBox, Type, UnOp};
 use crate::diagnostics::Span;
 use crate::ssa::ir::{
     BasicBlock, Function as SsaFunction, Inst, InstKind, Operand, Phi, SsaVar, Terminator,
@@ -266,25 +266,42 @@ fn operand_is_untyped_int(op: &Operand) -> bool {
     matches!(op, Operand::Int(_) | Operand::Call(_) | Operand::Void)
 }
 
-fn field_layout(ty: &Type, field: &str) -> Option<(Type, i64, Option<u32>)> {
-    let (fields, is_union) = match ty {
-        Type::Struct(_, f, _, _, _) => (f, false),
-        Type::Union(_, f, _, _, _) => (f, true),
+fn field_layout(
+    ty: &Type,
+    field: &str,
+    struct_defs: &HashMap<String, (Vec<crate::ast::Field>, bool)>,
+) -> Option<(Type, i64, Option<(u32, u32, u32)>)> {
+    let (name, declared_fields, declared_union) = match ty {
+        Type::Struct(n, f, _, _, _) => (n.as_str(), f, false),
+        Type::Union(n, f, _, _, _) => (n.as_str(), f, true),
         other => {
             let inner = match other {
                 Type::Ptr(q) => &q.base,
                 _ => return None,
             };
-            return field_layout(inner, field);
+            return field_layout(inner, field, struct_defs);
         },
     };
+    let looked_up = if declared_fields.is_empty() {
+        struct_defs.get(name)
+    } else {
+        None
+    };
+    let fields: &[crate::ast::Field] = match looked_up {
+        Some((f, _)) => f,
+        None => declared_fields,
+    };
+    let is_union = looked_up.map(|(_, u)| *u).unwrap_or(declared_union);
     let (f, extra) = crate::ast::find_field(fields, field)?;
     let off = if is_union {
         extra as i64
     } else {
         (f.offset + extra) as i64
     };
-    Some((f.ty.clone(), off, f.bit_width))
+    let bits = f
+        .bit_width
+        .map(|w| (f.bit_offset, w, f.bitfield_unit_size_in(fields) as u32));
+    Some((f.ty.clone(), off, bits))
 }
 
 fn struct_of_member_ty(obj_ty: &Type, is_arrow: bool) -> Option<Type> {
@@ -309,6 +326,8 @@ struct Lowerer<'a> {
     func_names: &'a HashSet<String>,
     global_names: &'a HashSet<String>,
     func_params: &'a HashMap<String, Vec<Type>>,
+    struct_defs: &'a HashMap<String, (Vec<crate::ast::Field>, bool)>,
+    reachable: &'a HashSet<String>,
     local_slots: HashMap<String, u32>,
     param_types: HashMap<String, Type>,
     vregs: HashMap<String, HashMap<u32, Reg>>,
@@ -658,6 +677,36 @@ impl<'a> Lowerer<'a> {
                 Some(Value::Reg(dst))
             },
             Operand::SymAddr(name, ty) => {
+                if self.is_local_name(name) {
+                    if matches!(ty, Type::Array(..) | Type::Struct(..) | Type::Union(..)) {
+                        let slot = self.local_slot_for_ty(name, ty)?;
+                        return Some(Value::Reg(self.frame_addr(slot, span)));
+                    }
+                    let sc = scalar_of(ty).or(expected).unwrap_or(Scalar {
+                        is_bool: false,
+                        is_float: false,
+                        width: 8,
+                        signed: false,
+                    });
+                    if sc.is_float {
+                        return None;
+                    }
+                    let slot = self.local_slot_for_ty(name, ty)?;
+                    let addr = self.frame_addr(slot, span);
+                    let dst = self.tmp_reg(RegClass::Gp, sc.width);
+                    self.emit(
+                        MirInstKind::Load {
+                            dst,
+                            base: addr,
+                            index: None,
+                            disp: 0,
+                            width: sc.width,
+                            signed: sc.signed,
+                        },
+                        span,
+                    );
+                    return Some(Value::Reg(dst));
+                }
                 if matches!(ty, Type::Func(..)) || matches!(ty, Type::Array(_, _)) {
                     let r = self.sym_addr(name, matches!(ty, Type::Func(..)), span);
                     Some(Value::Reg(r))
@@ -910,6 +959,35 @@ impl<'a> Lowerer<'a> {
                     Some(self.vreg_for_var(v)?)
                 } else {
                     None
+                }
+            },
+            Operand::SymAddr(n, ty) if self.is_local_name(n) => {
+                if matches!(ty, Type::Array(..) | Type::Struct(..) | Type::Union(..)) {
+                    let slot = self.local_slot_for_ty(n, ty)?;
+                    Some(self.frame_addr(slot, span))
+                } else {
+                    match self.lower_operand_value(
+                        op,
+                        Some(Scalar {
+                            is_bool: false,
+                            is_float: false,
+                            width: 8,
+                            signed: false,
+                        }),
+                        span,
+                    )? {
+                        Value::Reg(r) => Some(r),
+                        Value::Imm(x) => Some(self.materialize_imm(
+                            x,
+                            Scalar {
+                                is_bool: false,
+                                is_float: false,
+                                width: 8,
+                                signed: false,
+                            },
+                            span,
+                        )),
+                    }
                 }
             },
             Operand::SymAddr(n, ty)
@@ -2114,6 +2192,330 @@ impl<'a> Lowerer<'a> {
         Some(())
     }
 
+    fn lower_builtin_call(
+        &mut self,
+        dst: Option<Reg>,
+        name: &str,
+        args: &[Operand],
+        ret_ty: &Type,
+        span: &Span,
+    ) -> Option<()> {
+        let int_sc = Scalar {
+            is_bool: false,
+            is_float: false,
+            width: 4,
+            signed: true,
+        };
+        match name {
+            "__builtin_bswap16" | "__builtin_bswap32" | "__builtin_bswap64" => {
+                let dst = dst?;
+                let width = match name {
+                    "__builtin_bswap16" => 2,
+                    "__builtin_bswap32" => 4,
+                    _ => 8,
+                };
+                let arg_sc =
+                    scalar_of(&operand_type(&args[0]).unwrap_or(Type::UInt)).unwrap_or(int_sc);
+                let v = self.lower_operand_value(&args[0], Some(arg_sc), span)?;
+                let v = self.coerce_value(v, &args[0], arg_sc, span);
+                self.emit(MirInstKind::Mov { dst, src: v, width }, span);
+                self.emit(MirInstKind::Bswap { dst, width }, span);
+                Some(())
+            },
+            "__builtin_expect" | "__builtin_expect_with_probability" => {
+                let dst = dst?;
+                let ret_sc = scalar_of(ret_ty).unwrap_or(int_sc);
+                let v = self.lower_operand_value(&args[0], Some(ret_sc), span)?;
+                let v = self.coerce_value(v, &args[0], ret_sc, span);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: v,
+                        width: ret_sc.width.max(1),
+                    },
+                    span,
+                );
+                Some(())
+            },
+            "__builtin_constant_p" => {
+                let dst = dst?;
+                let v = matches!(
+                    args.first(),
+                    Some(
+                        Operand::Int(_)
+                            | Operand::IntTy(..)
+                            | Operand::Float(..)
+                            | Operand::Str(..)
+                    )
+                );
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: Value::Imm(if v { 1 } else { 0 }),
+                        width: 4,
+                    },
+                    span,
+                );
+                Some(())
+            },
+            "__builtin_object_size" => {
+                let dst = dst?;
+                let size: i64 = match args.first().map(operand_type) {
+                    Some(Some(Type::Ptr(q))) => {
+                        let sz = q.base.size();
+                        if sz > 0 {
+                            sz as i64
+                        } else {
+                            -1
+                        }
+                    },
+                    _ => -1,
+                };
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: Value::Imm(size),
+                        width: 8,
+                    },
+                    span,
+                );
+                Some(())
+            },
+            "__builtin_clz" | "__builtin_clzl" | "__builtin_clzll" | "__builtin_ctz"
+            | "__builtin_ctzl" | "__builtin_ctzll" => {
+                let dst = dst?;
+                let leading = name.contains("clz");
+                let width = if name.ends_with('l') { 8u8 } else { 4u8 };
+                let arg_ty = operand_type(&args[0]).unwrap_or(Type::UInt);
+                let sc = scalar_of(&arg_ty).unwrap_or(int_sc);
+                let v = self.lower_operand_value(&args[0], Some(sc), span)?;
+                let v = self.coerce_value(v, &args[0], sc, span);
+                let work = self.tmp_reg(RegClass::Gp, width);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: work,
+                        src: v,
+                        width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::BitScan {
+                        leading,
+                        dst: work,
+                        width,
+                    },
+                    span,
+                );
+                if leading {
+                    self.emit(
+                        MirInstKind::Alu {
+                            op: AluOp::Xor,
+                            dst: work,
+                            src: Value::Imm(width as i64 * 8 - 1),
+                            width,
+                        },
+                        span,
+                    );
+                }
+                let ret_sc = scalar_of(ret_ty).unwrap_or(int_sc);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: Value::Reg(work),
+                        width: if ret_sc.width <= 4 { 4 } else { width },
+                    },
+                    span,
+                );
+                Some(())
+            },
+            "__builtin_add_overflow" | "__builtin_sub_overflow" | "__builtin_mul_overflow" => {
+                if args.len() < 3 {
+                    return None;
+                }
+                let res_ty = Self::pointee_type_of_operand(&args[2])
+                    .or_else(|| operand_type(&args[0]))
+                    .unwrap_or(Type::LongLong);
+                let sc = scalar_of(&res_ty).unwrap_or(Scalar {
+                    is_bool: false,
+                    is_float: false,
+                    width: 8,
+                    signed: true,
+                });
+                if sc.is_float || (sc.width != 4 && sc.width != 8) {
+                    return None;
+                }
+                let a = self.lower_operand_value(&args[0], Some(sc), span)?;
+                let a = self.coerce_value(a, &args[0], sc, span);
+                let b = self.lower_operand_value(&args[1], Some(sc), span)?;
+                let b = self.coerce_value(b, &args[1], sc, span);
+                let ptr = self.operand_as_address(&args[2], span)?;
+                let result = self.tmp_reg(RegClass::Gp, sc.width);
+                let overflow = self.tmp_reg(RegClass::Gp, 4);
+                let op = if name.contains("add") {
+                    OverflowOpKind::Add
+                } else if name.contains("sub") {
+                    OverflowOpKind::Sub
+                } else {
+                    OverflowOpKind::Mul
+                };
+                self.emit(
+                    MirInstKind::OverflowOp {
+                        op,
+                        result,
+                        overflow,
+                        lhs: a,
+                        rhs: b,
+                        width: sc.width,
+                        signed: sc.signed,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Store {
+                        base: ptr,
+                        index: None,
+                        disp: 0,
+                        src: Value::Reg(result),
+                        width: sc.width,
+                    },
+                    span,
+                );
+                if let Some(d) = dst {
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: d,
+                            src: Value::Reg(overflow),
+                            width: 4,
+                        },
+                        span,
+                    );
+                }
+                Some(())
+            },
+            "__builtin_fabs" | "__builtin_fabsf" | "__builtin_ceil" | "__builtin_ceilf"
+            | "__builtin_floor" | "__builtin_floorf" | "__builtin_trunc" | "__builtin_truncf" => {
+                let dst = dst?;
+                let ret_sc = scalar_of(ret_ty).unwrap_or(Scalar {
+                    is_bool: false,
+                    is_float: true,
+                    width: if name.ends_with('f') { 4 } else { 8 },
+                    signed: true,
+                });
+                let v = self.lower_operand_value(&args[0], Some(ret_sc), span)?;
+                let v = self.coerce_value(v, &args[0], ret_sc, span);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: v,
+                        width: ret_sc.width,
+                    },
+                    span,
+                );
+                if name.contains("fabs") {
+                    self.emit(
+                        MirInstKind::FloatAbs {
+                            dst,
+                            width: ret_sc.width,
+                        },
+                        span,
+                    );
+                } else {
+                    let mode = if name.contains("floor") {
+                        1
+                    } else if name.contains("ceil") {
+                        2
+                    } else {
+                        3
+                    };
+                    self.emit(
+                        MirInstKind::FloatRound {
+                            dst,
+                            width: ret_sc.width,
+                            mode,
+                        },
+                        span,
+                    );
+                }
+                Some(())
+            },
+            "__atomic_load_n" => {
+                let dst = dst?;
+                if args.len() < 2 {
+                    return None;
+                }
+                let elem_ty =
+                    Self::pointee_type_of_operand(&args[0]).unwrap_or_else(|| ret_ty.clone());
+                let sc = scalar_of(&elem_ty).unwrap_or(int_sc);
+                let base = self.operand_as_address(&args[0], span)?;
+                let ordered = self.atomic_order_ordered(&args[1]);
+                self.emit(
+                    MirInstKind::Load {
+                        dst,
+                        base,
+                        index: None,
+                        disp: 0,
+                        width: sc.width,
+                        signed: sc.signed,
+                    },
+                    span,
+                );
+                if ordered {
+                    self.emit(MirInstKind::Fence, span);
+                }
+                Some(())
+            },
+            "__atomic_store_n" => {
+                if args.len() < 3 {
+                    return None;
+                }
+                let elem_ty = Self::pointee_type_of_operand(&args[0]).unwrap_or(Type::Int);
+                let sc = scalar_of(&elem_ty).unwrap_or(int_sc);
+                let base = self.operand_as_address(&args[0], span)?;
+                let val = self.lower_operand_value(&args[1], Some(sc), span)?;
+                let val = self.coerce_value(val, &args[1], sc, span);
+                let ordered = self.atomic_order_ordered(&args[2]);
+                if ordered {
+                    self.emit(MirInstKind::Fence, span);
+                }
+                self.emit(
+                    MirInstKind::Store {
+                        base,
+                        index: None,
+                        disp: 0,
+                        src: val,
+                        width: sc.width,
+                    },
+                    span,
+                );
+                if let Some(d) = dst {
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: d,
+                            src: Value::Imm(0),
+                            width: 4,
+                        },
+                        span,
+                    );
+                }
+                Some(())
+            },
+            "__sync_synchronize" => {
+                self.emit(MirInstKind::Fence, span);
+                Some(())
+            },
+            _ => None,
+        }
+    }
+
+    fn atomic_order_ordered(&self, op: &Operand) -> bool {
+        let v = match op {
+            Operand::Int(v) | Operand::IntTy(v, _) => *v,
+            _ => return true,
+        };
+        !matches!(v, 0 | 3 | 4)
+    }
+
     fn lower_call(
         &mut self,
         dst: Option<Reg>,
@@ -2131,6 +2533,11 @@ impl<'a> Lowerer<'a> {
             },
             Operand::SymAddr(n, ty)
                 if self.func_names.contains(n) && matches!(ty, Type::Func(..)) =>
+            {
+                (Some(n.clone()), None)
+            },
+            Operand::SymAddr(n, _)
+                if mir_builtin_supported(n) || mir_forward_builtin(n).is_some() =>
             {
                 (Some(n.clone()), None)
             },
@@ -2160,11 +2567,18 @@ impl<'a> Lowerer<'a> {
         };
         // If the apparent direct callee was actually a global function-pointer
         // object, call through its loaded value.
-        let (direct, indirect) = if direct.is_none() && indirect.is_none() {
+        let (mut direct, indirect) = if direct.is_none() && indirect.is_none() {
             (None, None)
         } else {
             (direct, indirect)
         };
+        if let Some(name) = direct.as_deref() {
+            if let Some(fwd) = mir_forward_builtin(name) {
+                direct = Some(fwd.to_string());
+            } else if mir_builtin_supported(name) {
+                return self.lower_builtin_call(dst, name, args, ret_ty, span);
+            }
+        }
         let param_tys: Option<Vec<Type>> = direct
             .as_ref()
             .and_then(|n| self.func_params.get(n).cloned())
@@ -2491,6 +2905,10 @@ impl<'a> Lowerer<'a> {
                 }
             },
             InstKind::Cast { ty, e } => {
+                if matches!(ty, Type::Void) {
+                    let _ = self.lower_operand_value(e, None, span);
+                    return Some(());
+                }
                 let dest = inst.dest.as_ref()?;
                 let dst = self.dest_vreg(dest)?;
                 self.lower_cast(dst, ty, e, span)
@@ -2696,33 +3114,90 @@ impl<'a> Lowerer<'a> {
                 let sc = scalar_of(ty)?;
                 let base = self.member_base_addr(obj, obj_ty, *is_arrow, span)?;
                 let sty = struct_of_member_ty(obj_ty, *is_arrow)?;
-                let (fty, off, bits) = field_layout(&sty, field)?;
+                let (fty, off, bits) = field_layout(&sty, field, self.struct_defs)?;
                 if fty != Type::Void && scalar_of(&fty).is_none() && !aggregate_ty(&fty) {
                     return None;
                 }
-                if bits.is_some() {
-                    return None;
-                }
-                if Self::disp_fits_i32(off) {
+                let (base, disp) = if Self::disp_fits_i32(off) {
+                    (base, off)
+                } else {
+                    (self.add_reg_values(base, Value::Imm(off), span), 0)
+                };
+                if let Some((bit_off, bw, unit)) = bits {
+                    let width_reg = if unit <= 4 { 4u8 } else { 8u8 };
+                    let total_bits = width_reg as u32 * 8;
+                    let tmp = self.tmp_reg(RegClass::Gp, width_reg);
+                    self.emit(
+                        MirInstKind::Load {
+                            dst: tmp,
+                            base,
+                            index: None,
+                            disp,
+                            width: unit as u8,
+                            signed: false,
+                        },
+                        span,
+                    );
+                    if bit_off > 0 {
+                        self.emit(
+                            MirInstKind::Shift {
+                                op: ShiftOp::Shr,
+                                dst: tmp,
+                                count: Value::Imm(bit_off as i64),
+                                width: width_reg,
+                            },
+                            span,
+                        );
+                    }
+                    if bw < total_bits {
+                        let mask = if bw >= 63 { -1i64 } else { ((1u64 << bw) - 1) as i64 };
+                        self.emit(
+                            MirInstKind::Alu {
+                                op: AluOp::And,
+                                dst: tmp,
+                                src: Value::Imm(mask),
+                                width: width_reg,
+                            },
+                            span,
+                        );
+                    }
+                    let signed_field = scalar_of(&fty).map(|s| s.signed).unwrap_or(false);
+                    if signed_field && bw < total_bits {
+                        let sh = total_bits - bw;
+                        self.emit(
+                            MirInstKind::Shift {
+                                op: ShiftOp::Shl,
+                                dst: tmp,
+                                count: Value::Imm(sh as i64),
+                                width: width_reg,
+                            },
+                            span,
+                        );
+                        self.emit(
+                            MirInstKind::Shift {
+                                op: ShiftOp::Sar,
+                                dst: tmp,
+                                count: Value::Imm(sh as i64),
+                                width: width_reg,
+                            },
+                            span,
+                        );
+                    }
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst,
+                            src: Value::Reg(tmp),
+                            width: sc.width.min(width_reg),
+                        },
+                        span,
+                    );
+                } else {
                     self.emit(
                         MirInstKind::Load {
                             dst,
                             base,
                             index: None,
-                            disp: off,
-                            width: sc.width,
-                            signed: sc.signed,
-                        },
-                        span,
-                    );
-                } else {
-                    let addr = self.add_reg_values(base, Value::Imm(off), span);
-                    self.emit(
-                        MirInstKind::Load {
-                            dst,
-                            base: addr,
-                            index: None,
-                            disp: 0,
+                            disp,
                             width: sc.width,
                             signed: sc.signed,
                         },
@@ -2746,10 +3221,7 @@ impl<'a> Lowerer<'a> {
                 let sc = scalar_of(ty)?;
                 let base = self.member_base_addr(obj, obj_ty, *is_arrow, span)?;
                 let sty = struct_of_member_ty(obj_ty, *is_arrow)?;
-                let (_fty, off, bits) = field_layout(&sty, field)?;
-                if bits.is_some() {
-                    return None;
-                }
+                let (_fty, off, bits) = field_layout(&sty, field, self.struct_defs)?;
                 let (base, disp) = if Self::disp_fits_i32(off) {
                     (base, off)
                 } else {
@@ -2757,16 +3229,92 @@ impl<'a> Lowerer<'a> {
                 };
                 let v = self.lower_operand_value(src, Some(sc), span)?;
                 let v = self.coerce_value(v, src, sc, span);
-                self.emit(
-                    MirInstKind::Store {
-                        base,
-                        index: None,
-                        disp,
-                        src: v,
-                        width: sc.width,
-                    },
-                    span,
-                );
+                if let Some((bit_off, bw, unit)) = bits {
+                    let width_reg = if unit <= 4 { 4u8 } else { 8u8 };
+                    let tmp = self.tmp_reg(RegClass::Gp, width_reg);
+                    self.emit(
+                        MirInstKind::Load {
+                            dst: tmp,
+                            base,
+                            index: None,
+                            disp,
+                            width: unit as u8,
+                            signed: false,
+                        },
+                        span,
+                    );
+                    let low_mask: u64 = if bw >= 64 { u64::MAX } else { (1u64 << bw) - 1 };
+                    let shifted = low_mask.checked_shl(bit_off).unwrap_or(0);
+                    let clear = !shifted as i64;
+                    self.emit(
+                        MirInstKind::Alu {
+                            op: AluOp::And,
+                            dst: tmp,
+                            src: Value::Imm(clear),
+                            width: width_reg,
+                        },
+                        span,
+                    );
+                    let vtmp = self.tmp_reg(RegClass::Gp, width_reg);
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: vtmp,
+                            src: v,
+                            width: width_reg,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Alu {
+                            op: AluOp::And,
+                            dst: vtmp,
+                            src: Value::Imm(low_mask as i64),
+                            width: width_reg,
+                        },
+                        span,
+                    );
+                    if bit_off > 0 {
+                        self.emit(
+                            MirInstKind::Shift {
+                                op: ShiftOp::Shl,
+                                dst: vtmp,
+                                count: Value::Imm(bit_off as i64),
+                                width: width_reg,
+                            },
+                            span,
+                        );
+                    }
+                    self.emit(
+                        MirInstKind::Alu {
+                            op: AluOp::Or,
+                            dst: tmp,
+                            src: Value::Reg(vtmp),
+                            width: width_reg,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Store {
+                            base,
+                            index: None,
+                            disp,
+                            src: Value::Reg(tmp),
+                            width: unit as u8,
+                        },
+                        span,
+                    );
+                } else {
+                    self.emit(
+                        MirInstKind::Store {
+                            base,
+                            index: None,
+                            disp,
+                            src: v,
+                            width: sc.width,
+                        },
+                        span,
+                    );
+                }
                 Some(())
             },
             InstKind::MemberAddr {
@@ -2780,10 +3328,7 @@ impl<'a> Lowerer<'a> {
                 let dst = self.dest_vreg(dest)?;
                 let base = self.member_base_addr(obj, obj_ty, *is_arrow, span)?;
                 let sty = struct_of_member_ty(obj_ty, *is_arrow)?;
-                let (_fty, off, bits) = field_layout(&sty, field)?;
-                if bits.is_some() {
-                    return None;
-                }
+                let (_fty, off, _bits) = field_layout(&sty, field, self.struct_defs)?;
                 if Self::disp_fits_i32(off) {
                     self.emit(
                         MirInstKind::Lea {
@@ -3007,15 +3552,41 @@ impl<'a> Lowerer<'a> {
             let bb = self.ssa.blocks.get(name)?;
             for phi in &bb.phis {
                 if scalar_of(&phi.dest.ty).is_none() && !aggregate_ty(&phi.dest.ty) {
+                    if std::env::var_os("DCC_MIR_DIAG").is_some() {
+                        eprintln!(
+                            "MIRDIAG phi dest unsupported fn={} ty={:?}",
+                            self.ssa.name, phi.dest.ty
+                        );
+                    }
                     return None;
                 }
-                if scalar_of(&phi.dest.ty).is_some() {
-                    self.vreg_for_var(&phi.dest)?;
+                if scalar_of(&phi.dest.ty).is_some() && self.vreg_for_var(&phi.dest).is_none() {
+                    if std::env::var_os("DCC_MIR_DIAG").is_some() {
+                        eprintln!(
+                            "MIRDIAG phi dest vreg failed fn={} var={}",
+                            self.ssa.name, phi.dest.base
+                        );
+                    }
+                    return None;
                 }
                 for (src, _) in &phi.incoming {
                     if scalar_of(&src.ty).is_some() {
-                        self.vreg_for_var(src)?;
+                        if self.vreg_for_var(src).is_none() {
+                            if std::env::var_os("DCC_MIR_DIAG").is_some() {
+                                eprintln!(
+                                    "MIRDIAG phi src vreg failed fn={} var={}",
+                                    self.ssa.name, src.base
+                                );
+                            }
+                            return None;
+                        }
                     } else {
+                        if std::env::var_os("DCC_MIR_DIAG").is_some() {
+                            eprintln!(
+                                "MIRDIAG phi src unsupported fn={} ty={:?}",
+                                self.ssa.name, src.ty
+                            );
+                        }
                         return None;
                     }
                 }
@@ -3198,7 +3769,43 @@ impl<'a> Lowerer<'a> {
                         self.mir.blocks[cur_id as usize].term = MirTerm::Jmp(checks[0]);
                     }
                 },
-                Terminator::Dispatch { .. } => return None,
+                Terminator::Dispatch { target, targets } => {
+                    let sc = Scalar {
+                        is_bool: false,
+                        is_float: false,
+                        width: 8,
+                        signed: false,
+                    };
+                    let tv = self.lower_operand_value(&target, Some(sc), &bb_span)?;
+                    let treg = match tv {
+                        Value::Reg(r) => r,
+                        Value::Imm(x) => self.materialize_imm(x, sc, &bb_span),
+                    };
+                    // A computed-goto Dispatch jumps to a runtime label address
+                    // from a static table; it cannot branch to per-target edge
+                    // blocks.  Emit the phi copies for every possible target
+                    // here, in the dispatching block itself.  Each target has
+                    // its own phi destination vregs, so writing all of them
+                    // before the indirect jump is safe; the chosen target then
+                    // reads the copy meant for it.  Targets with no phis (the
+                    // common case once each dispatch has its exact target set)
+                    // cost nothing.
+                    let mut succs: Vec<u32> = Vec::new();
+                    for tgt in &targets {
+                        let copies = self.phi_copies_for(tgt, &pred_name)?;
+                        if !copies.is_empty() {
+                            self.emit_parallel_copies(&copies, &bb_name);
+                        }
+                        let tid = self.block_id_named(tgt)?;
+                        succs.push(tid);
+                    }
+                    succs.sort_unstable();
+                    succs.dedup();
+                    self.mir.blocks[cur_id as usize].term = MirTerm::IndirectJump {
+                        target: treg,
+                        targets: succs,
+                    };
+                },
             }
         }
         Some(())
@@ -3227,28 +3834,85 @@ impl<'a> Lowerer<'a> {
     }
 
     fn phi_copies_for(&mut self, target: &str, pred: &str) -> Option<Vec<(Reg, Value)>> {
-        let bb = self.ssa.blocks.get(target)?;
+        let diag = std::env::var_os("DCC_MIR_DIAG").is_some();
+        let Some(bb) = self.ssa.blocks.get(target) else {
+            if diag {
+                eprintln!(
+                    "MIRDIAG phi target missing fn={} target={} pred={}",
+                    self.ssa.name, target, pred
+                );
+            }
+            return None;
+        };
         let mut out = Vec::new();
         for phi in &bb.phis {
             if aggregate_ty(&phi.dest.ty) {
+                if diag {
+                    eprintln!(
+                        "MIRDIAG phi aggregate dest fn={} target={} var={}",
+                        self.ssa.name, target, phi.dest.base
+                    );
+                }
                 return None;
             }
-            let dst = self.vreg_for_var(&phi.dest)?;
-            let src = phi
+            let dst = match self.vreg_for_var(&phi.dest) {
+                Some(r) => r,
+                None => {
+                    if diag {
+                        eprintln!(
+                            "MIRDIAG phi dest vreg fn={} target={} var={}",
+                            self.ssa.name, target, phi.dest.base
+                        );
+                    }
+                    return None;
+                },
+            };
+            let Some(src) = phi
                 .incoming
                 .iter()
                 .find(|(_, p)| p == pred)
-                .map(|(v, _)| v.clone())?;
-            let sc = scalar_of(&src.ty)?;
+                .map(|(v, _)| v.clone())
+            else {
+                // SSA label-phi construction omits variables that are not in
+                // the predecessor snapshot (uninitialised on that path or a
+                // dead/unreachable edge).  There is no value to copy on that
+                // edge; skip it instead of rejecting the whole function.
+                if diag && !self.reachable.contains(pred) {
+                    eprintln!(
+                        "MIRDIAG phi skip dead incoming fn={} target={} pred={} var={}",
+                        self.ssa.name, target, pred, phi.dest.base
+                    );
+                }
+                continue;
+            };
+            if scalar_of(&src.ty).is_none() {
+                if diag {
+                    eprintln!(
+                        "MIRDIAG phi src nonscalar fn={} target={} ty={:?}",
+                        self.ssa.name, target, src.ty
+                    );
+                }
+                return None;
+            }
             let val = if matches!(&src.ty, Type::Array(..) | Type::Struct(..) | Type::Union(..)) {
                 return None;
             } else {
-                Value::Reg(self.vreg_for_var(&src)?)
+                match self.vreg_for_var(&src) {
+                    Some(r) => Value::Reg(r),
+                    None => {
+                        if diag {
+                            eprintln!(
+                                "MIRDIAG phi src vreg fn={} target={} var={}",
+                                self.ssa.name, target, src.base
+                            );
+                        }
+                        return None;
+                    },
+                }
             };
             if dst != val.reg().unwrap_or(dst) {
                 out.push((dst, val));
             }
-            let _ = sc;
         }
         Some(out)
     }
@@ -3366,6 +4030,16 @@ pub struct ProgramSigs {
     pub(crate) func_names: HashSet<String>,
     pub(crate) global_names: HashSet<String>,
     pub(crate) func_params: HashMap<String, Vec<Type>>,
+    /// Function name -> (source name, mangled symbol, line, col) for static
+    /// locals.  The MIR path rewrites static-local declarations/references in
+    /// its private AST clone to the same mangled symbols the object emitter
+    /// already registers, so SSA/lowering sees ordinary global storage.
+    pub(crate) static_locals: HashMap<String, Vec<(String, String, u32, u32)>>,
+    /// MIR-mangled static table symbol -> source `&&label` names in its
+    /// initializer.  Used to give each computed-goto dispatch its exact target
+    /// set instead of the union of all label addresses in the function.
+    pub(crate) static_table_labels: HashMap<String, Vec<String>>,
+    pub(crate) struct_defs: HashMap<String, (Vec<crate::ast::Field>, bool)>,
 }
 
 impl ProgramSigs {
@@ -3388,16 +4062,811 @@ impl ProgramSigs {
                 _ => {},
             }
         }
+        fn collect_label_addrs(e: &crate::ast::Expr, out: &mut Vec<String>) {
+            use crate::ast::{Expr, InitItem};
+            match e {
+                Expr::LabelAddr { label, .. } => out.push(label.name.to_string()),
+                Expr::InitList { inits, .. } | Expr::CompoundLit { inits, .. } => {
+                    for it in inits {
+                        match it {
+                            InitItem::Expr(x) => collect_label_addrs(x, out),
+                            InitItem::Designated { value, .. } => collect_label_addrs(value, out),
+                        }
+                    }
+                },
+                Expr::Cast { e: x, .. } | Expr::AddrOf { e: x, .. } | Expr::Unary { e: x, .. } => {
+                    collect_label_addrs(x, out)
+                },
+                _ => {},
+            }
+        }
+        let mut static_locals: HashMap<String, Vec<(String, String, u32, u32)>> = HashMap::new();
+        let mut static_table_labels: HashMap<String, Vec<String>> = HashMap::new();
+        let sl = crate::static_locals::analyze_static_locals(prog);
+        for (fsym, list) in &sl.by_function {
+            let fname = fsym.as_str().to_string();
+            let mut entries = Vec::with_capacity(list.len());
+            for info in list {
+                globals.insert(info.mangled_name.clone());
+                if let Some(init) = &info.init {
+                    let mut labels = Vec::new();
+                    collect_label_addrs(init, &mut labels);
+                    if !labels.is_empty() {
+                        static_table_labels.insert(info.mangled_name.clone(), labels);
+                    }
+                }
+                entries.push((
+                    info.source_name.clone(),
+                    info.mangled_name.clone(),
+                    info.span_line,
+                    info.span_col,
+                ));
+            }
+            static_locals.insert(fname, entries);
+        }
+        let mut struct_defs: HashMap<String, (Vec<crate::ast::Field>, bool)> = HashMap::new();
+        fn scan_decls(
+            decls: &[crate::ast::Decl],
+            out: &mut HashMap<String, (Vec<crate::ast::Field>, bool)>,
+        ) {
+            for d in decls {
+                match d {
+                    crate::ast::Decl::StructDef(sd) | crate::ast::Decl::UnionDef(sd) => {
+                        out.insert(sd.name.name.to_string(), (sd.fields.clone(), sd.is_union));
+                    },
+                    crate::ast::Decl::Func(f) => {
+                        if let Some(body) = &f.body {
+                            scan_block(body, out);
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        fn scan_block(
+            b: &crate::ast::Block,
+            out: &mut HashMap<String, (Vec<crate::ast::Field>, bool)>,
+        ) {
+            for it in &b.items {
+                if let crate::ast::BlockItem::Decl(d) = it {
+                    scan_decls(std::slice::from_ref(d), out);
+                }
+            }
+        }
+        scan_decls(&prog.decls, &mut struct_defs);
         Self {
             func_names: names,
             global_names: globals,
             func_params: params,
+            static_locals,
+            static_table_labels,
+            struct_defs,
         }
     }
 }
 
 /// Cheap AST-level admission shared by the MIR entry point (before building
 /// SSA) and the lowering body.  Returns a stable reason string on rejection.
+fn mir_builtin_supported(name: &str) -> bool {
+    matches!(
+        name,
+        "__builtin_bswap16"
+            | "__builtin_bswap32"
+            | "__builtin_bswap64"
+            | "__builtin_expect"
+            | "__builtin_expect_with_probability"
+            | "__builtin_constant_p"
+            | "__builtin_object_size"
+            | "__atomic_load_n"
+            | "__atomic_store_n"
+            | "__sync_synchronize"
+            | "__builtin_clz"
+            | "__builtin_clzl"
+            | "__builtin_clzll"
+            | "__builtin_ctz"
+            | "__builtin_ctzl"
+            | "__builtin_ctzll"
+            | "__builtin_add_overflow"
+            | "__builtin_sub_overflow"
+            | "__builtin_mul_overflow"
+            | "__builtin_fabs"
+            | "__builtin_fabsf"
+            | "__builtin_ceil"
+            | "__builtin_ceilf"
+            | "__builtin_floor"
+            | "__builtin_floorf"
+            | "__builtin_trunc"
+            | "__builtin_truncf"
+    ) || mir_forward_builtin(name).is_some()
+}
+
+fn mir_forward_builtin(name: &str) -> Option<&str> {
+    const FORWARD: &[&str] = &[
+        "__builtin_log",
+        "__builtin_logf",
+        "__builtin_logl",
+        "__builtin_exp",
+        "__builtin_expf",
+        "__builtin_expl",
+        "__builtin_sin",
+        "__builtin_sinf",
+        "__builtin_sinl",
+        "__builtin_cos",
+        "__builtin_cosf",
+        "__builtin_cosl",
+        "__builtin_tan",
+        "__builtin_tanf",
+        "__builtin_tanl",
+        "__builtin_asin",
+        "__builtin_asinf",
+        "__builtin_asinl",
+        "__builtin_acos",
+        "__builtin_acosf",
+        "__builtin_acosl",
+        "__builtin_atan",
+        "__builtin_atanf",
+        "__builtin_atanl",
+        "__builtin_atan2",
+        "__builtin_atan2f",
+        "__builtin_atan2l",
+        "__builtin_pow",
+        "__builtin_powf",
+        "__builtin_powl",
+        "__builtin_sqrt",
+        "__builtin_sqrtf",
+        "__builtin_sqrtl",
+        "__builtin_roundeven",
+        "__builtin_roundevenf",
+        "__builtin_roundevenl",
+    ];
+    if FORWARD.contains(&name) {
+        Some(name.strip_prefix("__builtin_")?)
+    } else {
+        None
+    }
+}
+
+fn static_init_ok(init: &Option<Expr>) -> bool {
+    fn init_item_ok(it: &crate::ast::InitItem) -> bool {
+        match it {
+            crate::ast::InitItem::Expr(e) => expr_ok(e),
+            crate::ast::InitItem::Designated { designator, value } => {
+                designator_ok(designator) && expr_ok(value)
+            },
+        }
+    }
+    fn designator_ok(d: &crate::ast::Designator) -> bool {
+        match d {
+            crate::ast::Designator::Field(_) => true,
+            crate::ast::Designator::Index(e) | crate::ast::Designator::Range(e, _) => expr_ok(e),
+            crate::ast::Designator::Chain(list) => list.iter().all(designator_ok),
+        }
+    }
+    fn expr_ok(e: &Expr) -> bool {
+        match e {
+            Expr::String { .. }
+            | Expr::Int { .. }
+            | Expr::Char { .. }
+            | Expr::Float { .. }
+            | Expr::ComplexLit { .. }
+            | Expr::ComplexIntLit { .. }
+            | Expr::LabelAddr { .. } => true,
+            Expr::InitList { inits, .. } | Expr::CompoundLit { inits, .. } => {
+                inits.iter().all(init_item_ok)
+            },
+            Expr::AddrOf { e, .. } => match e.as_ref() {
+                Expr::Ident { .. } | Expr::LabelAddr { .. } => true,
+                other => expr_ok(other),
+            },
+            Expr::Ident { ty, .. } => {
+                matches!(ty, Type::Func(..) | Type::Array(..) | Type::Struct(..) | Type::Union(..))
+                    || crate::const_eval::is_constant(e)
+            },
+            Expr::Cast { e, .. }
+            | Expr::Unary { e, .. }
+            | Expr::Real { e, .. }
+            | Expr::Imag { e, .. } => expr_ok(e),
+            Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => expr_ok(l) && expr_ok(r),
+            Expr::Cond {
+                cond, then_, else_, ..
+            } => expr_ok(cond) && expr_ok(then_) && expr_ok(else_),
+            Expr::Call { .. } => false,
+            Expr::SizeofTy { .. } | Expr::AlignofTy { .. } | Expr::Offsetof { .. } => true,
+            Expr::SizeofExpr { e, .. } | Expr::AlignofExpr { e, .. } => expr_ok(e),
+            _ => crate::const_eval::is_constant(e),
+        }
+    }
+    match init {
+        None => true,
+        Some(e) => expr_ok(e),
+    }
+}
+
+/// Rewrite static-local declarations and their references in a private MIR
+/// AST clone into the mangled file-scope symbol names already registered by
+/// the object emitter.  Returns false when a static local needs a runtime
+/// initializer (left to the legacy AST emitter for now).
+pub(crate) fn rewrite_static_locals(f: &mut FuncDecl, sigs: &ProgramSigs) -> bool {
+    let fname = f.name.name.as_str().to_string();
+    let Some(entries) = sigs.static_locals.get(&fname) else {
+        return true;
+    };
+    if entries.is_empty() {
+        return true;
+    }
+    fn lookup(scopes: &[HashMap<String, Option<String>>], name: &str) -> Option<String> {
+        for scope in scopes.iter().rev() {
+            if let Some(v) = scope.get(name) {
+                return v.clone();
+            }
+        }
+        None
+    }
+    fn rewrite_expr(
+        e: &mut Expr,
+        scopes: &mut Vec<HashMap<String, Option<String>>>,
+        entries: &[(String, String, u32, u32)],
+    ) -> bool {
+        match e {
+            Expr::Ident { name, .. } => {
+                if let Some(mangled) = lookup(scopes, name.name.as_str()) {
+                    name.name = crate::symbol::Sym::intern(&mangled);
+                }
+                true
+            },
+            Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } | Expr::Assign { l, r, .. } => {
+                rewrite_expr(l, scopes, entries) && rewrite_expr(r, scopes, entries)
+            },
+            Expr::Unary { e, .. }
+            | Expr::Cast { e, .. }
+            | Expr::AddrOf { e, .. }
+            | Expr::Deref { e, .. }
+            | Expr::PostInc { e, .. }
+            | Expr::PostDec { e, .. }
+            | Expr::PreInc { e, .. }
+            | Expr::PreDec { e, .. }
+            | Expr::Real { e, .. }
+            | Expr::Imag { e, .. }
+            | Expr::SizeofExpr { e, .. }
+            | Expr::AlignofExpr { e, .. }
+            | Expr::VaArg { ap: e, .. } => rewrite_expr(e, scopes, entries),
+            Expr::Call { callee, args, .. } => {
+                rewrite_expr(callee, scopes, entries)
+                    && args.iter_mut().all(|a| rewrite_expr(a, scopes, entries))
+            },
+            Expr::Cond {
+                cond, then_, else_, ..
+            } => {
+                rewrite_expr(cond, scopes, entries)
+                    && rewrite_expr(then_, scopes, entries)
+                    && rewrite_expr(else_, scopes, entries)
+            },
+            Expr::Index { arr, idx, .. } => {
+                rewrite_expr(arr, scopes, entries) && rewrite_expr(idx, scopes, entries)
+            },
+            Expr::Member { expr, .. } => rewrite_expr(expr, scopes, entries),
+            Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => inits
+                .iter_mut()
+                .all(|it| rewrite_init_item(it, scopes, entries)),
+            Expr::StmtExpr { block, .. } => rewrite_block(block, scopes, entries),
+            Expr::AsmExpr { .. } => false,
+            _ => true,
+        }
+    }
+    fn rewrite_designator(
+        d: &mut crate::ast::Designator,
+        scopes: &mut Vec<HashMap<String, Option<String>>>,
+        entries: &[(String, String, u32, u32)],
+    ) -> bool {
+        match d {
+            crate::ast::Designator::Field(_) => true,
+            crate::ast::Designator::Index(e) | crate::ast::Designator::Range(e, _) => {
+                rewrite_expr(e, scopes, entries)
+            },
+            crate::ast::Designator::Chain(list) => list
+                .iter_mut()
+                .all(|x| rewrite_designator(x, scopes, entries)),
+        }
+    }
+    fn rewrite_init_item(
+        it: &mut crate::ast::InitItem,
+        scopes: &mut Vec<HashMap<String, Option<String>>>,
+        entries: &[(String, String, u32, u32)],
+    ) -> bool {
+        match it {
+            crate::ast::InitItem::Expr(e) => rewrite_expr(e, scopes, entries),
+            crate::ast::InitItem::Designated { designator, value } => {
+                rewrite_designator(designator, scopes, entries)
+                    && rewrite_expr(value, scopes, entries)
+            },
+        }
+    }
+    fn find_static(
+        v: &crate::ast::VarDecl,
+        entries: &[(String, String, u32, u32)],
+    ) -> Option<String> {
+        let line = v.name.span.line;
+        let col = v.name.span.col;
+        entries
+            .iter()
+            .find(|(src, _, l, c)| src == v.name.name.as_str() && *l == line && *c == col)
+            .or_else(|| {
+                let mut same = entries
+                    .iter()
+                    .filter(|(src, ..)| src == v.name.name.as_str());
+                let first = same.next()?;
+                if same.next().is_none() {
+                    Some(first)
+                } else {
+                    None
+                }
+            })
+            .map(|(_, mangled, ..)| mangled.clone())
+    }
+    fn rewrite_block(
+        b: &mut crate::ast::Block,
+        scopes: &mut Vec<HashMap<String, Option<String>>>,
+        entries: &[(String, String, u32, u32)],
+    ) -> bool {
+        scopes.push(HashMap::new());
+        let items = std::mem::take(&mut b.items);
+        let mut out = Vec::with_capacity(items.len());
+        let mut ok = true;
+        for mut item in items {
+            match &mut item {
+                crate::ast::BlockItem::Decl(crate::ast::Decl::Var(v)) => {
+                    if v.is_static {
+                        let Some(mangled) = find_static(v, entries) else {
+                            ok = false;
+                            break;
+                        };
+                        if !static_init_ok(&v.init) {
+                            ok = false;
+                            break;
+                        }
+                        scopes
+                            .last_mut()
+                            .unwrap()
+                            .insert(v.name.name.as_str().to_string(), Some(mangled));
+                        continue;
+                    }
+                    if let Some(init) = v.init.as_mut() {
+                        if !rewrite_expr(init, scopes, entries) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    scopes
+                        .last_mut()
+                        .unwrap()
+                        .insert(v.name.name.as_str().to_string(), None);
+                    out.push(item);
+                },
+                crate::ast::BlockItem::Decl(crate::ast::Decl::Func(_)) => {
+                    ok = false;
+                    break;
+                },
+                crate::ast::BlockItem::Stmt(s) => {
+                    if !rewrite_stmt(s, scopes, entries) {
+                        ok = false;
+                        break;
+                    }
+                    out.push(item);
+                },
+                crate::ast::BlockItem::Decl(_) => out.push(item),
+            }
+        }
+        scopes.pop();
+        b.items = out;
+        ok
+    }
+    fn rewrite_stmt(
+        s: &mut crate::ast::Stmt,
+        scopes: &mut Vec<HashMap<String, Option<String>>>,
+        entries: &[(String, String, u32, u32)],
+    ) -> bool {
+        match s {
+            crate::ast::Stmt::Expr { e, .. } => rewrite_expr(e, scopes, entries),
+            crate::ast::Stmt::Return { val, .. } => val
+                .as_mut()
+                .is_none_or(|e| rewrite_expr(e, scopes, entries)),
+            crate::ast::Stmt::If {
+                cond, then_, else_, ..
+            } => {
+                rewrite_expr(cond, scopes, entries)
+                    && rewrite_stmt(then_, scopes, entries)
+                    && else_
+                        .as_mut()
+                        .is_none_or(|e| rewrite_stmt(e, scopes, entries))
+            },
+            crate::ast::Stmt::While { cond, body, .. } => {
+                rewrite_expr(cond, scopes, entries) && rewrite_stmt(body, scopes, entries)
+            },
+            crate::ast::Stmt::Do { body, cond, .. } => {
+                rewrite_stmt(body, scopes, entries) && rewrite_expr(cond, scopes, entries)
+            },
+            crate::ast::Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+                ..
+            } => {
+                scopes.push(HashMap::new());
+                let ok = init
+                    .as_mut()
+                    .is_none_or(|s| rewrite_stmt(s, scopes, entries))
+                    && cond
+                        .as_mut()
+                        .is_none_or(|e| rewrite_expr(e, scopes, entries))
+                    && step
+                        .as_mut()
+                        .is_none_or(|e| rewrite_expr(e, scopes, entries))
+                    && rewrite_stmt(body, scopes, entries);
+                scopes.pop();
+                ok
+            },
+            crate::ast::Stmt::Block { b, .. } => rewrite_block(b, scopes, entries),
+            crate::ast::Stmt::Break { .. }
+            | crate::ast::Stmt::Continue { .. }
+            | crate::ast::Stmt::Goto { .. }
+            | crate::ast::Stmt::Fallthrough { .. } => true,
+            crate::ast::Stmt::GotoIndirect { expr, .. } => rewrite_expr(expr, scopes, entries),
+            crate::ast::Stmt::Label { stmt, .. } => rewrite_stmt(stmt, scopes, entries),
+            crate::ast::Stmt::Switch {
+                expr,
+                cases,
+                prelude,
+                ..
+            } => {
+                scopes.push(HashMap::new());
+                let mut ok = rewrite_expr(expr, scopes, entries);
+                if ok {
+                    ok = prelude.iter_mut().all(|it| match it {
+                        crate::ast::BlockItem::Stmt(s) => rewrite_stmt(s, scopes, entries),
+                        crate::ast::BlockItem::Decl(crate::ast::Decl::Var(v)) => {
+                            if let Some(init) = v.init.as_mut() {
+                                if !rewrite_expr(init, scopes, entries) {
+                                    return false;
+                                }
+                            }
+                            scopes
+                                .last_mut()
+                                .unwrap()
+                                .insert(v.name.name.as_str().to_string(), None);
+                            true
+                        },
+                        _ => true,
+                    });
+                }
+                if ok {
+                    ok = cases.iter_mut().all(|c| {
+                        let val_ok = c
+                            .val
+                            .as_mut()
+                            .is_none_or(|e| rewrite_expr(e, scopes, entries))
+                            && c.range_end
+                                .as_mut()
+                                .is_none_or(|e| rewrite_expr(e, scopes, entries));
+                        val_ok && rewrite_block(&mut c.body, scopes, entries)
+                    });
+                }
+                scopes.pop();
+                ok
+            },
+            crate::ast::Stmt::AsmGoto { .. }
+            | crate::ast::Stmt::Invoke { .. }
+            | crate::ast::Stmt::EhLandingPad { .. } => false,
+        }
+    }
+    let ok = {
+        let mut scopes: Vec<HashMap<String, Option<String>>> = vec![HashMap::new()];
+        for p in &f.params {
+            if let Some(n) = &p.name {
+                scopes[0].insert(n.name.as_str().to_string(), None);
+            }
+        }
+        match f.body.as_mut() {
+            Some(body) => rewrite_block(body, &mut scopes, entries),
+            None => true,
+        }
+    };
+    ok
+}
+
+/// Granular MIR admission diagnostics.  Returns the first unsupported AST
+/// feature in deterministic traversal order.
+pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
+    use crate::ast::{BlockItem, Decl, Expr, Stmt};
+    fn ty_bad(t: &Type) -> bool {
+        t.has_vla() || type_unsupported_leaf(t)
+    }
+    fn call_special(e: &Expr) -> Option<&'static str> {
+        if let Expr::Ident { name, .. } = e {
+            let n = name.name.as_str();
+            if (n.starts_with("__builtin_")
+                || n.starts_with("__atomic_")
+                || n.starts_with("__sync_"))
+                && !mir_builtin_supported(n)
+            {
+                if std::env::var_os("DCC_MIR_DIAG").is_some() {
+                    eprintln!("MIRDIAG reject underscore-call: {}", n);
+                }
+                return Some("underscore-call");
+            }
+            const SPECIAL: &[&str] = &[
+                "fesetround",
+                "fegetround",
+                "feclearexcept",
+                "feraiseexcept",
+                "fetestexcept",
+                "fegetenv",
+                "fesetenv",
+                "feholdexcept",
+                "feupdateenv",
+                "copysign",
+                "copysignf",
+                "copysignl",
+                "sqrt",
+                "sqrtf",
+                "sqrtl",
+                "fabs",
+                "fabsf",
+                "fabsl",
+                "fmin",
+                "fminf",
+                "fmax",
+                "fmaxf",
+                "floor",
+                "floorf",
+                "ceil",
+                "ceilf",
+                "trunc",
+                "truncf",
+                "round",
+                "roundf",
+                "roundeven",
+                "nearbyint",
+                "nearbyintf",
+                "fma",
+                "fmaf",
+                "fmod",
+                "fmodf",
+                "remainder",
+                "remainderf",
+                "ldexp",
+                "frexp",
+                "modf",
+                "ilogb",
+                "logb",
+                "scalbn",
+                "scalbnf",
+                "nextafter",
+                "nextafterf",
+            ];
+            if SPECIAL.contains(&n) {
+                return Some("special-call");
+            }
+        }
+        None
+    }
+    fn expr_bad(e: &Expr) -> Option<&'static str> {
+        match e {
+            Expr::AsmExpr { .. } => Some("asm-expr"),
+            Expr::CompoundLit { .. } => Some("compound-lit"),
+            Expr::InitList { .. } => Some("init-list"),
+            Expr::Call {
+                callee, args, ty, ..
+            } => {
+                if let Some(r) = call_special(callee) {
+                    return Some(r);
+                }
+                if type_unsupported_leaf(ty) {
+                    return Some("unsupported-call-type");
+                }
+                if type_aggregate_value(ty) {
+                    return Some("aggregate-call");
+                }
+                if let Expr::Ident { name, .. } = callee.as_ref() {
+                    let n = name.name.as_str();
+                    if n == "__builtin_alloca" || n == "alloca" {
+                        return Some("alloca");
+                    }
+                }
+                expr_bad(callee).or_else(|| {
+                    args.iter().find_map(|a| {
+                        let at = a.ty();
+                        if type_unsupported_leaf(&at) {
+                            return Some("unsupported-arg-type");
+                        }
+                        if type_aggregate_value(&at) {
+                            return Some("aggregate-arg");
+                        }
+                        expr_bad(a)
+                    })
+                })
+            },
+            Expr::Assign { l, r, ty, .. } => {
+                let lt = l.ty();
+                let rt = r.ty();
+                if type_unsupported_leaf(&lt)
+                    || type_unsupported_leaf(&rt)
+                    || type_unsupported_leaf(ty)
+                {
+                    return Some("unsupported-assign-type");
+                }
+                if type_aggregate_value(&lt)
+                    || type_aggregate_value(&rt)
+                    || matches!(lt, Type::Array(..))
+                    || matches!(rt, Type::Array(..))
+                {
+                    return Some("aggregate-assign");
+                }
+                expr_bad(l).or_else(|| expr_bad(r))
+            },
+            Expr::Binop { l, r, ty, .. } => {
+                if type_unsupported_leaf(&l.ty())
+                    || type_unsupported_leaf(&r.ty())
+                    || type_unsupported_leaf(ty)
+                {
+                    return Some("unsupported-binop-type");
+                }
+                if type_aggregate_value(&l.ty()) || type_aggregate_value(&r.ty()) {
+                    return Some("aggregate-binop");
+                }
+                expr_bad(l).or_else(|| expr_bad(r))
+            },
+            Expr::Unary { e, ty, .. } | Expr::Cast { e, ty, .. } => {
+                if type_unsupported_leaf(&e.ty()) || type_unsupported_leaf(ty) {
+                    return Some("unsupported-unary-type");
+                }
+                if type_aggregate_value(&e.ty()) || type_aggregate_value(ty) {
+                    return Some("aggregate-unary");
+                }
+                expr_bad(e)
+            },
+            Expr::AddrOf { e, .. } | Expr::Deref { e, .. } => expr_bad(e),
+            Expr::PostInc { e, .. }
+            | Expr::PostDec { e, .. }
+            | Expr::PreInc { e, .. }
+            | Expr::PreDec { e, .. }
+            | Expr::Real { e, .. }
+            | Expr::Imag { e, .. } => expr_bad(e),
+            Expr::Cond {
+                cond,
+                then_,
+                else_,
+                ty,
+                ..
+            } => {
+                if type_unsupported_leaf(ty) {
+                    return Some("unsupported-cond-type");
+                }
+                if type_aggregate_value(ty) {
+                    return Some("aggregate-cond");
+                }
+                expr_bad(cond)
+                    .or_else(|| expr_bad(then_))
+                    .or_else(|| expr_bad(else_))
+            },
+            Expr::Comma { l, r, ty, .. } => {
+                if type_unsupported_leaf(ty) {
+                    return Some("unsupported-comma-type");
+                }
+                if type_aggregate_value(ty) {
+                    return Some("aggregate-comma");
+                }
+                expr_bad(l).or_else(|| expr_bad(r))
+            },
+            Expr::Index { arr, idx, ty, .. } => {
+                if type_unsupported_leaf(&arr.ty())
+                    || type_unsupported_leaf(&idx.ty())
+                    || type_unsupported_leaf(ty)
+                {
+                    return Some("unsupported-index-type");
+                }
+                expr_bad(arr).or_else(|| expr_bad(idx))
+            },
+            Expr::Member { expr, ty, .. } => {
+                if type_unsupported_leaf(&expr.ty()) || type_unsupported_leaf(ty) {
+                    return Some("unsupported-member-type");
+                }
+                expr_bad(expr)
+            },
+            Expr::StmtExpr { block, .. } => block_bad(block),
+            _ => None,
+        }
+    }
+    fn stmt_bad(s: &Stmt) -> Option<&'static str> {
+        match s {
+            Stmt::Expr { e, .. } => expr_bad(e),
+            Stmt::Return { val, .. } => val.as_ref().and_then(|e| {
+                if type_unsupported_leaf(&e.ty()) {
+                    return Some("unsupported-return-type");
+                }
+                if type_aggregate_value(&e.ty()) {
+                    return Some("aggregate-return");
+                }
+                expr_bad(e)
+            }),
+            Stmt::If {
+                cond, then_, else_, ..
+            } => expr_bad(cond)
+                .or_else(|| stmt_bad(then_))
+                .or_else(|| else_.as_ref().and_then(|e| stmt_bad(e))),
+            Stmt::While { cond, body, .. } => expr_bad(cond).or_else(|| stmt_bad(body)),
+            Stmt::Do { body, cond, .. } => stmt_bad(body).or_else(|| expr_bad(cond)),
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+                ..
+            } => init
+                .as_ref()
+                .and_then(|s| stmt_bad(s))
+                .or_else(|| cond.as_ref().and_then(|e| expr_bad(e)))
+                .or_else(|| step.as_ref().and_then(|e| expr_bad(e)))
+                .or_else(|| stmt_bad(body)),
+            Stmt::Block { b, .. } => block_bad(b),
+            Stmt::Label { stmt, .. } => stmt_bad(stmt),
+            Stmt::Switch {
+                expr,
+                cases,
+                prelude,
+                ..
+            } => expr_bad(expr)
+                .or_else(|| prelude.iter().find_map(item_bad))
+                .or_else(|| cases.iter().find_map(|c| block_bad(&c.body))),
+            Stmt::Goto { .. } => None,
+            Stmt::GotoIndirect { .. } => None,
+            Stmt::AsmGoto { .. } => Some("asm-goto"),
+            Stmt::Invoke { .. } => Some("invoke"),
+            Stmt::EhLandingPad { .. } => Some("eh-landing-pad"),
+            _ => None,
+        }
+    }
+    fn item_bad(it: &BlockItem) -> Option<&'static str> {
+        match it {
+            BlockItem::Decl(Decl::Func(_)) => Some("nested-func"),
+            BlockItem::Decl(Decl::Var(v)) => {
+                if ty_bad(&v.ty) {
+                    return Some(if v.ty.has_vla() {
+                        "vla"
+                    } else {
+                        "unsupported-local-type"
+                    });
+                }
+                if v.register_name.is_some() && v.home.is_none() {
+                    return Some("register-asm");
+                }
+                if v.cleanup_fn.is_some() {
+                    return Some("cleanup-local");
+                }
+                if v.is_static {
+                    return None;
+                }
+                v.init.as_ref().and_then(expr_bad)
+            },
+            BlockItem::Decl(Decl::StructDef(sd)) | BlockItem::Decl(Decl::UnionDef(sd)) => {
+                sd.fields.iter().find_map(|f| {
+                    if ty_bad(&f.ty) {
+                        Some("unsupported-field-type")
+                    } else {
+                        None
+                    }
+                })
+            },
+            BlockItem::Decl(_) => None,
+            BlockItem::Stmt(s) => stmt_bad(s),
+        }
+    }
+    fn block_bad(b: &crate::ast::Block) -> Option<&'static str> {
+        b.items.iter().find_map(item_bad)
+    }
+    block_bad(b)
+}
+
 pub(crate) fn function_early_reject(f: &FuncDecl) -> Option<&'static str> {
     if f.body.is_none() {
         return Some("no-body");
@@ -3433,11 +4902,8 @@ pub(crate) fn function_early_reject(f: &FuncDecl) -> Option<&'static str> {
         }
     }
     let body = f.body.as_ref()?;
-    if body_has_nested_func_or_vla(body) {
-        return Some("nested-func-or-vla");
-    }
-    if body_has_nested_loop_or_continue(body) {
-        return Some("nested-loop-or-continue");
+    if let Some(reason) = body_first_reject(body) {
+        return Some(reason);
     }
     if body_has_noreturn_call_stmt(body) {
         return Some("noreturn-call-stmt");
@@ -3619,6 +5085,20 @@ pub(crate) fn lower_function(
         local_order.clear();
     }
 
+    let mut reachable: HashSet<String> = HashSet::new();
+    {
+        let mut stack = vec![ssa.entry.clone()];
+        while let Some(bname) = stack.pop() {
+            if !reachable.insert(bname.clone()) {
+                continue;
+            }
+            if let Some(bb) = ssa.blocks.get(&bname) {
+                for succ in crate::ssa::term_succs_pub(&bb.term) {
+                    stack.push(succ);
+                }
+            }
+        }
+    }
     let mut lw = Lowerer {
         mir,
         f,
@@ -3626,6 +5106,8 @@ pub(crate) fn lower_function(
         func_names: &sigs.func_names,
         global_names: &sigs.global_names,
         func_params: &sigs.func_params,
+        struct_defs: &sigs.struct_defs,
+        reachable: &reachable,
         local_slots: HashMap::new(),
         param_types,
         vregs: HashMap::new(),
@@ -3754,7 +5236,15 @@ pub(crate) fn lower_function(
     let arg_gp = gp_arg_regs();
     let params_clone: Vec<SsaVar> = lw.ssa.params.clone();
     for p in &params_clone {
-        let sc = scalar_of(&p.ty)?;
+        let sc = match scalar_of(&p.ty) {
+            Some(sc) => sc,
+            None => {
+                if std::env::var_os("DCC_MIR_DIAG").is_some() {
+                    eprintln!("MIRDIAG lower param scalar failed fn={} ty={:?}", lw.ssa.name, p.ty);
+                }
+                return None;
+            },
+        };
         if sc.is_float {
             if xmm_idx < 8 {
                 let dst = lw.vreg_for_var(p)?;
@@ -3846,18 +5336,24 @@ pub(crate) fn lower_function(
         let id = *name_to_id.get(name)?;
         lw.cur_block = id;
         for inst in &bb.insts {
-            lw.lower_inst(inst)?;
+            if lw.lower_inst(inst).is_none() {
+                if std::env::var_os("DCC_MIR_DIAG").is_some() {
+                    eprintln!(
+                        "MIRDIAG lower failed fn={} kind={:.240}",
+                        lw.ssa.name,
+                        format!("{:?}", inst.kind)
+                    );
+                }
+                return None;
+            }
         }
     }
 
-    lw.lower_phis_and_terms()?;
-    if std::env::var("DCC_MIR_DUMP")
-        .ok()
-        .as_deref()
-        .map(|v| v == "1" || v == f.name.name.as_str())
-        .unwrap_or(false)
-    {
-        eprintln!("==== MIR {} ====\n{:#?}", f.name.name, lw.mir);
+    if lw.lower_phis_and_terms().is_none() {
+        if std::env::var_os("DCC_MIR_DIAG").is_some() {
+            eprintln!("MIRDIAG lower phis/terms failed fn={}", lw.ssa.name);
+        }
+        return None;
     }
     Some(lw.mir)
 }

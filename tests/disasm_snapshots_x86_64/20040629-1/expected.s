@@ -1,95 +1,75 @@
 ret1:
-push %r13
-mov %rsp,%r13
 lea 0x0(%rip),%rax
 mov (%rax),%eax
-and $0x3f,%rax
+and $0x3f,%eax
 mov %eax,%eax
-pop %r13
 ret
-<nop padding>
+ret
 ret2:
-push %r13
-mov %rsp,%r13
 lea 0x0(%rip),%rax
 mov (%rax),%eax
-shr $0x6,%rax
-and $0x7ff,%rax
+shr $0x6,%eax
+and $0x7ff,%eax
 mov %eax,%eax
-pop %r13
+ret
 ret
 <nop padding>
 ret3:
-push %r13
-mov %rsp,%r13
 lea 0x0(%rip),%rax
 mov 0x2(%rax),%eax
-shr $0x1,%rax
-and $0x7fff,%rax
+shr $0x1,%eax
+and $0x7fff,%eax
 mov %eax,%eax
-pop %r13
+ret
 ret
 <nop padding>
 ret4:
-push %r13
-mov %rsp,%r13
 lea 0x0(%rip),%rax
 mov (%rax),%eax
-and $0x1f,%rax
+and $0x1f,%eax
 mov %eax,%eax
-pop %r13
 ret
-<nop padding>
+ret
 ret5:
-push %r13
-mov %rsp,%r13
 lea 0x0(%rip),%rax
 mov (%rax),%eax
-shr $0x5,%rax
-and $0x1,%rax
+shr $0x5,%eax
+and $0x1,%eax
 mov %eax,%eax
-pop %r13
+ret
 ret
 <nop padding>
 ret6:
-push %r13
-mov %rsp,%r13
 lea 0x0(%rip),%rax
 mov (%rax),%eax
-shr $0x6,%rax
-and $0x3ffffff,%rax
+shr $0x6,%eax
+and $0x3ffffff,%eax
 mov %eax,%eax
-pop %r13
+ret
 ret
 <nop padding>
 ret7:
-push %r13
-mov %rsp,%r13
 lea 0x0(%rip),%rax
 mov (%rax),%eax
-and $0xffff,%rax
+and $0xffff,%eax
 mov %eax,%eax
-pop %r13
+ret
 ret
 <nop padding>
 ret8:
-push %r13
-mov %rsp,%r13
 lea 0x0(%rip),%rax
 mov 0x2(%rax),%eax
-and $0xff,%rax
+and $0xff,%eax
 mov %eax,%eax
-pop %r13
+ret
 ret
 <nop padding>
 ret9:
-push %r13
-mov %rsp,%r13
 lea 0x0(%rip),%rax
 mov 0x3(%rax),%eax
-and $0xff,%rax
+and $0xff,%eax
 mov %eax,%eax
-pop %r13
+ret
 ret
 <nop padding>
 fn1_1:

@@ -12,7 +12,7 @@ use crate::ast::{BinOp, BlockItem, Decl, Expr, QualType, Stmt, Type};
 use crate::diagnostics::Span;
 
 use crate::ssa::build::Builder;
-use crate::ssa::cfg::{collect_all_preds, find_loop_body, ordered_block_names, term_succs};
+use crate::ssa::cfg::{collect_all_preds, ordered_block_names, term_succs};
 use crate::ssa::ir::{
     collect_uses_kind, rename_uses_in, rename_var_ssa, Function, Inst, InstKind, Operand,
     OrderedNameSet, Phi, SsaVar, Terminator,
@@ -606,6 +606,319 @@ fn collect_local_decls_expr(
 /// 即使生成了 phi, 体内引用仍指向进循环前的版本, 于是「每轮读上一轮的值」这件事
 /// 在 IR 里不存在。两者叠加使重建结果只在「基名塌缩」巧合下才对, 任何常量传播或
 /// 值编号一碰就错。
+/// Full CFG-based SSA reconstruction for the MIR path.
+pub(crate) fn repair_ssa_phis(func: &mut Function) {
+    use std::collections::{BTreeMap, BTreeSet};
+    let order = ordered_block_names(func);
+    if !func.blocks.contains_key(&func.entry) {
+        return;
+    }
+    for bb in func.blocks.values_mut() {
+        bb.phis.clear();
+    }
+    crate::ssa::cfg::refresh_cfg(func);
+    let doms = crate::ssa::dominators(func);
+    let reachable: Vec<String> = order
+        .iter()
+        .filter(|b| doms.is_reachable(b))
+        .cloned()
+        .collect();
+    if reachable.is_empty() {
+        return;
+    }
+    let mut children: HashMap<String, Vec<String>> = HashMap::new();
+    let mut max_version: HashMap<String, u32> = HashMap::new();
+    let mut base_ty: HashMap<String, Type> = HashMap::new();
+    let mut param_vars: HashMap<String, SsaVar> = HashMap::new();
+    for p in &func.params {
+        param_vars.insert(p.base.clone(), p.clone());
+        let e = max_version.entry(p.base.clone()).or_insert(0);
+        *e = (*e).max(p.version);
+        base_ty
+            .entry(p.base.clone())
+            .or_insert_with(|| p.ty.clone());
+    }
+    let mut base_defs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for b in &reachable {
+        if let Some(pid) = doms.idom_of(b) {
+            if pid != b.as_str() {
+                children.entry(pid.to_string()).or_default().push(b.clone());
+            }
+        }
+        if let Some(bb) = func.blocks.get(b) {
+            for inst in &bb.insts {
+                if let Some(d) = &inst.dest {
+                    base_defs
+                        .entry(d.base.clone())
+                        .or_default()
+                        .insert(b.clone());
+                    max_version
+                        .entry(d.base.clone())
+                        .and_modify(|e| *e = (*e).max(d.version))
+                        .or_insert(d.version);
+                    base_ty
+                        .entry(d.base.clone())
+                        .or_insert_with(|| d.ty.clone());
+                }
+            }
+        }
+    }
+    for base in param_vars.keys() {
+        base_defs
+            .entry(base.clone())
+            .or_default()
+            .insert(func.entry.clone());
+        if let Some(v) = param_vars.get(base) {
+            max_version
+                .entry(base.clone())
+                .and_modify(|e| *e = (*e).max(v.version))
+                .or_insert(v.version);
+        }
+    }
+    for v in children.values_mut() {
+        v.sort();
+    }
+    let reach_set: HashSet<String> = reachable.iter().cloned().collect();
+    // Pruned SSA liveness: only insert a phi for a base that is live-in at the
+    // merge block.  Without this, every compiler temporary defined inside a
+    // loop gets a dead phi at the loop header; lowering emits edge copies for
+    // those dead phi destinations, which can clobber live registers when the
+    // register allocator sees an unused definition.
+    let mut use_b: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut def_b: HashMap<String, HashSet<String>> = HashMap::new();
+    for b in &reachable {
+        let Some(bb) = func.blocks.get(b) else {
+            continue;
+        };
+        let mut uses: HashSet<String> = HashSet::new();
+        let mut defs: HashSet<String> = HashSet::new();
+        for inst in &bb.insts {
+            let mut local_uses: Vec<String> = Vec::new();
+            crate::ssa::ir::map_kind_vars_mut(&mut { inst.kind.clone() }, &mut |v| {
+                local_uses.push(v.base.clone());
+            });
+            for u in local_uses {
+                if !defs.contains(&u) {
+                    uses.insert(u);
+                }
+            }
+            if let Some(d) = &inst.dest {
+                defs.insert(d.base.clone());
+            }
+        }
+        let mut term_uses: Vec<String> = Vec::new();
+        {
+            let mut t = bb.term.clone();
+            crate::ssa::ir::map_term_vars_mut(&mut t, &mut |v| {
+                term_uses.push(v.base.clone());
+            });
+        }
+        for u in term_uses {
+            if !defs.contains(&u) {
+                uses.insert(u);
+            }
+        }
+        use_b.insert(b.clone(), uses);
+        def_b.insert(b.clone(), defs);
+    }
+    let mut live_in: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut live_out: HashMap<String, HashSet<String>> = HashMap::new();
+    for b in &reachable {
+        live_in.insert(b.clone(), use_b.get(b).cloned().unwrap_or_default());
+        live_out.insert(b.clone(), HashSet::new());
+    }
+    loop {
+        let mut changed = false;
+        for b in reachable.iter().rev() {
+            let Some(bb) = func.blocks.get(b) else {
+                continue;
+            };
+            let succs = crate::ssa::term_succs_pub(&bb.term);
+            let mut out: HashSet<String> = HashSet::new();
+            for s in succs {
+                if let Some(li) = live_in.get(&s) {
+                    out.extend(li.iter().cloned());
+                }
+            }
+            let defs = def_b.get(b).cloned().unwrap_or_default();
+            let uses = use_b.get(b).cloned().unwrap_or_default();
+            let mut new_in = uses;
+            for v in out.iter() {
+                if !defs.contains(v) {
+                    new_in.insert(v.clone());
+                }
+            }
+            if live_out.get(b) != Some(&out) {
+                live_out.insert(b.clone(), out);
+                changed = true;
+            }
+            if live_in.get(b) != Some(&new_in) {
+                live_in.insert(b.clone(), new_in);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut df: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for b in &reachable {
+        let preds: Vec<String> = func
+            .blocks
+            .get(b)
+            .map(|bb| {
+                bb.preds
+                    .iter()
+                    .filter(|p| reach_set.contains(*p))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if preds.len() < 2 {
+            continue;
+        }
+        let bidom = doms.idom_of(b).map(|s| s.to_string());
+        for p in preds {
+            let mut runner = p.clone();
+            while Some(runner.clone()) != bidom {
+                df.entry(runner.clone()).or_default().insert(b.clone());
+                match doms.idom_of(&runner) {
+                    Some(next) if next != runner => runner = next.to_string(),
+                    _ => break,
+                }
+            }
+        }
+    }
+    let mut phi_info: Vec<(String, String)> = Vec::new();
+    for (base, def_blocks) in &base_defs {
+        let mut work: Vec<String> = def_blocks.iter().cloned().collect();
+        work.sort();
+        let mut has_phi: BTreeSet<String> = BTreeSet::new();
+        while let Some(b) = work.pop() {
+            let Some(frontier) = df.get(&b) else {
+                continue;
+            };
+            for f in frontier {
+                if !reach_set.contains(f) {
+                    continue;
+                }
+                if !live_in.get(f).is_some_and(|s| s.contains(base)) {
+                    continue;
+                }
+                if has_phi.insert(f.clone()) {
+                    work.push(f.clone());
+                    phi_info.push((f.clone(), base.clone()));
+                }
+            }
+        }
+    }
+    phi_info.sort();
+    for (block_name, base) in phi_info {
+        let ver = max_version.entry(base.clone()).or_insert(0);
+        *ver += 1;
+        let ty = base_ty.get(&base).cloned().unwrap_or(Type::Int);
+        let span = func
+            .blocks
+            .get(&block_name)
+            .and_then(|b| b.insts.first().map(|i| i.span.clone()))
+            .unwrap_or_else(|| func.span.clone());
+        let dest = SsaVar {
+            base: base.clone(),
+            version: *ver,
+            ty,
+            span,
+        };
+        if let Some(bb) = func.blocks.get_mut(&block_name) {
+            bb.phis.push(Phi {
+                dest,
+                incoming: Vec::new(),
+            });
+        }
+    }
+    fn param_vars_for(func: &Function, base: &str) -> Option<SsaVar> {
+        func.params.iter().find(|p| p.base == base).cloned()
+    }
+    fn rename_block(
+        func: &mut Function,
+        b: &str,
+        children: &HashMap<String, Vec<String>>,
+        current: &mut HashMap<String, SsaVar>,
+        undo: &mut Vec<(String, Option<SsaVar>)>,
+    ) {
+        let mark = undo.len();
+        let (phis, succs) = {
+            let bb = match func.blocks.get(b) {
+                Some(bb) => bb,
+                None => return,
+            };
+            let succs = crate::ssa::term_succs_pub(&bb.term);
+            (bb.phis.len(), succs)
+        };
+        if let Some(bb) = func.blocks.get(b) {
+            for idx in 0..phis {
+                let dest = bb.phis[idx].dest.clone();
+                let old = current.insert(dest.base.clone(), dest);
+                undo.push((bb.phis[idx].dest.base.clone(), old));
+            }
+        }
+        {
+            let bb = func.blocks.get_mut(b).unwrap();
+            for inst in &mut bb.insts {
+                let cur = &*current;
+                crate::ssa::ir::map_kind_vars_mut(&mut inst.kind, &mut |v| {
+                    if let Some(nv) = cur.get(&v.base) {
+                        *v = nv.clone();
+                    }
+                });
+                if let Some(d) = inst.dest.clone() {
+                    let old = current.insert(d.base.clone(), d.clone());
+                    undo.push((d.base.clone(), old));
+                }
+            }
+            let cur = &*current;
+            crate::ssa::ir::map_term_vars_mut(&mut bb.term, &mut |v| {
+                if let Some(nv) = cur.get(&v.base) {
+                    *v = nv.clone();
+                }
+            });
+        }
+        for s in &succs {
+            if let Some(sbb) = func.blocks.get_mut(s) {
+                for phi in &mut sbb.phis {
+                    if let Some(v) = current.get(&phi.dest.base) {
+                        phi.incoming.push((v.clone(), b.to_string()));
+                    }
+                }
+            }
+        }
+        if let Some(kids) = children.get(b) {
+            for c in kids {
+                rename_block(func, c, children, current, undo);
+            }
+        }
+        while undo.len() > mark {
+            if let Some((base, old)) = undo.pop() {
+                match old {
+                    Some(v) => {
+                        current.insert(base, v);
+                    },
+                    None => {
+                        current.remove(&base);
+                    },
+                }
+            }
+        }
+    }
+    let mut current: HashMap<String, SsaVar> = HashMap::new();
+    for p in &func.params {
+        current.insert(p.base.clone(), p.clone());
+    }
+    let mut undo: Vec<(String, Option<SsaVar>)> = Vec::new();
+    let entry = func.entry.clone();
+    rename_block(func, &entry, &children, &mut current, &mut undo);
+    crate::ssa::cfg::refresh_cfg(func);
+}
+
 pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_rename: bool) {
     // Compute dominator tree for correct back-edge detection.
     // A back edge is an edge A→B where B dominates A.
@@ -700,11 +1013,19 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
         }
         block_last_defs.insert(bb_name.clone(), defs);
     }
-    for (latch, header) in back_edges.clone() {
-        // Collect loop body blocks: all blocks that can reach the latch
-        // without going through the header (simplified: blocks dominated
-        // by the header that can reach the latch).
-        let loop_bbs = find_loop_body(func, &header, &latch);
+    let mut back_by_header: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (latch, header) in &back_edges {
+        back_by_header
+            .entry(header.clone())
+            .or_default()
+            .push(latch.clone());
+    }
+    for (header, latches) in back_by_header {
+        let latch = latches[0].clone();
+        // Collect loop body blocks: all blocks that can reach any latch
+        // without going through the header.
+        let loop_bbs = crate::ssa::cfg::find_loop_body_multi(func, &header, &latches);
         let in_body: HashSet<String> = loop_bbs.iter().cloned().collect();
         // 体内基名 → 体内最后一个定义 (回边带回来的值)。
         let mut body_defs: HashMap<String, SsaVar> = HashMap::new();
@@ -777,6 +1098,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
         });
         let mut new_phis: Vec<Phi> = Vec::new();
         let mut renames: HashMap<String, SsaVar> = HashMap::new();
+        let mut loop_phi_info: Vec<(String, SsaVar, SsaVar)> = Vec::new();
         // 循环出口 phi
         //
         // 上面的 header phi 只修「循环体内」的循环携带值; builder 在循环之后仍沿用
@@ -791,7 +1113,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
         // 各前驱的入值: 循环头 (while 的 header) 取 header phi 的合并值, 其它体内
         // 前驱取体内最后版本, 体外前驱取进循环前的版本。随后把体外的使用改到出口
         // phi 上。多 latch / 多出口的形状用单一 `body_defs` 近似不可靠, 此处不建。
-        let header_back_edges = back_edges.iter().filter(|(_, h)| h == &header).count();
+        let header_back_edges = latches.len();
         // 循环体里所有「跳到体外的边」的目标。出口 phi 仍只在唯一出口时建；
         // 但 **rename 作用域** 要用它来排除「循环之后」的块（见文件末尾）。
         let mut exit_targets: Vec<String> = Vec::new();
@@ -894,6 +1216,9 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
                 if !seen.insert(b.clone()) {
                     break;
                 }
+                if !in_body.contains(&b) {
+                    break;
+                }
                 latch_chain.push(b.clone());
                 cur = doms.idom_of(&b).map(|s| s.to_string());
             }
@@ -949,17 +1274,39 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
             };
             bump_version(&mut max_version, base, phi_dest.version);
             defined_names.insert(phi_dest.name());
-            new_phis.push(Phi {
-                dest: phi_dest.clone(),
-                incoming: vec![
+            let mut incoming: Vec<(SsaVar, String)> = Vec::new();
+            let mut header_preds = all_preds.get(&header).cloned().unwrap_or_default();
+            header_preds.sort();
+            header_preds.dedup();
+            for p in &header_preds {
+                let v = version_at(&doms, func, p, base).or_else(|| {
+                    if Some(p) == preheader.as_ref() {
+                        Some(entry_var.clone())
+                    } else if p == &latch {
+                        Some(body_var.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(v) = v {
+                    incoming.push((v, p.clone()));
+                }
+            }
+            if incoming.len() < 2 {
+                incoming = vec![
                     (entry_var.clone(), preheader.clone().unwrap_or_else(|| "__entry".into())),
                     (body_var.clone(), latch.clone()),
-                ],
+                ];
+            }
+            new_phis.push(Phi {
+                dest: phi_dest.clone(),
+                incoming,
             });
             // 关键一步: 循环体内所有对该变量的读改写都指向 phi dest。不做这步,
             // 「每轮读上一轮的值」在 IR 里根本不存在, 任何常量传播/值编号都会
             // 把循环携带变量在进循环前的初值传进体里。
             renames.insert(entry_var.name(), phi_dest.clone());
+            loop_phi_info.push((base.clone(), body_var.clone(), phi_dest.clone()));
             // 出口 phi: 体内版本在体外被读 ⇒ 出口处必须有合并定义。
             if emit_exit_phis
                 && exit_block.is_some()
@@ -1083,6 +1430,35 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
                 in_body.clone()
             };
             rename_uses_in(func, &scope, &renames);
+            // Uses of the latch-side version inside the loop scope that are not
+            // dominated by that version's definition are stale (a rebuilt flat
+            // CFG can be lowered in a different textual order than CFG order).
+            // Route them through the loop header phi.
+            for (_base, body_var, phi_dest) in &loop_phi_info {
+                if body_var.name() == phi_dest.name() {
+                    continue;
+                }
+                let mut def_blocks: Vec<String> = Vec::new();
+                for (bname, bb) in &func.blocks {
+                    if bb.insts.iter().any(|inst| {
+                        inst.dest
+                            .as_ref()
+                            .is_some_and(|d| d.name() == body_var.name())
+                    }) {
+                        def_blocks.push(bname.clone());
+                    }
+                }
+                let mut map: HashMap<String, SsaVar> = HashMap::new();
+                map.insert(body_var.name(), phi_dest.clone());
+                for bname in &scope {
+                    if def_blocks.iter().any(|db| doms.dominates(db, bname)) {
+                        continue;
+                    }
+                    let mut one: HashSet<String> = HashSet::new();
+                    one.insert(bname.clone());
+                    rename_uses_in(func, &one, &map);
+                }
+            }
             if wide_rename {
                 // 汇合块本身可能在 scope 之外（循环出口/循环之后的块），但它的 phi
                 // 若有一行来自 scope 内的前驱（典型：`break` 边），那一行的值仍要跟着
@@ -1293,7 +1669,7 @@ fn insert_label_phis_legacy(func: &mut Function, label_bbs: &HashMap<String, Str
 fn insert_label_phis_strict(
     func: &mut Function,
     label_bbs: &HashMap<String, String>,
-    _label_var_snapshots: &HashMap<String, HashMap<String, SsaVar>>,
+    label_var_snapshots: &HashMap<String, HashMap<String, SsaVar>>,
 ) {
     if label_bbs.is_empty() {
         return;
@@ -1307,6 +1683,12 @@ fn insert_label_phis_strict(
     // 全局副作用型逻辑时重新引入 HashMap 迭代序泄漏。
     let mut label_bbs_sorted: Vec<&String> = label_bbs.values().collect();
     label_bbs_sorted.sort();
+    let mut snapshot_by_bb: HashMap<String, &HashMap<String, SsaVar>> = HashMap::new();
+    for (src, bb) in label_bbs {
+        if let Some(snap) = label_var_snapshots.get(src) {
+            snapshot_by_bb.insert(bb.clone(), snap);
+        }
+    }
     // 每个 label BB **自己**的改名表（被取代的版本名 → 该 BB 的 phi dest）。
     let mut own_renames: HashMap<String, HashMap<String, SsaVar>> = HashMap::new();
     // 全局每个基名的最大版本号: phi dest 必须取它 +1，否则 phi dest 的名字可能
@@ -1364,6 +1746,13 @@ fn insert_label_phis_strict(
         // 一样需要 phi。只看第一个前驱会把这一族整个漏掉：活动分析于是把旧版本
         // 当成在 label 处仍然活着，家分配读到的是一个「从未在此赋值」的版本。
         let mut all_bases: Vec<String> = Vec::new();
+        if let Some(snap) = snapshot_by_bb.get(bb_name) {
+            for base in snap.keys() {
+                if !all_bases.contains(base) {
+                    all_bases.push(base.clone());
+                }
+            }
+        }
         for (_, vars) in &pred_vars {
             for base in vars.keys() {
                 if !all_bases.contains(base) {
@@ -1376,6 +1765,9 @@ fn insert_label_phis_strict(
         all_bases.sort();
         let mut needs_phi: Vec<String> = Vec::new();
         for base in &all_bases {
+            if bb.phis.iter().any(|p| p.dest.base == *base) {
+                continue;
+            }
             // 该基名在**每条入边**上的版本（回溯支配链补上前驱自己没定义的那些）。
             // 只有一个版本 ⇒ 各路一致 ⇒ 不需要 phi。
             let mut versions: Vec<String> = pred_vars
@@ -1400,16 +1792,19 @@ fn insert_label_phis_strict(
                 // phi 目标版本：全局最大版本 + 1（不是「前驱里的最大版本 + 1」——
                 // 后者可能与本函数别处的定义重名，见 max_version_by_base 的说明）。
                 let max_version = max_version_by_base.get(base.as_str()).copied().unwrap_or(0);
-                let ty = pred_vars
+                let sample = pred_vars
                     .iter()
                     .filter_map(|(_, vars)| vars.get(base))
                     .next()
-                    .map(|v| v.ty.clone())
-                    .unwrap_or(Type::Int);
-                let span = pred_vars
-                    .iter()
-                    .filter_map(|(_, vars)| vars.get(base))
-                    .next()
+                    .cloned()
+                    .or_else(|| {
+                        bb.preds
+                            .iter()
+                            .find_map(|p| version_at(&doms, func, p, base))
+                    });
+                let ty = sample.as_ref().map(|v| v.ty.clone()).unwrap_or(Type::Int);
+                let span = sample
+                    .as_ref()
                     .map(|v| v.span.clone())
                     .unwrap_or_else(|| func.span.clone());
                 let phi_dest = SsaVar {

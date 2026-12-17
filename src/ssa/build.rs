@@ -103,6 +103,20 @@ fn if_cond_cfg_retry_for(f: &FuncDecl) -> bool {
             .is_some_and(|b| crate::ast_dispatch::collect(b).any_indirect_goto)
 }
 
+#[derive(Clone)]
+enum MirAggSeg {
+    Field(String, Type),
+    Index(usize, Type),
+}
+
+impl MirAggSeg {
+    fn ty(&self) -> &Type {
+        match self {
+            MirAggSeg::Field(_, t) | MirAggSeg::Index(_, t) => t,
+        }
+    }
+}
+
 pub(super) struct Builder {
     pub(super) func: Function,
     /// 当前 BB 名称
@@ -165,6 +179,8 @@ pub(super) struct Builder {
     /// 反过来，真正会丢掉 def/use 的退避（聚合赋值、认不出的左值、无法降级的
     /// 表达式）在两条通道上都保留 —— 那些会让分析本身失真。
     analysis_only: bool,
+    /// MIR 专用：允许用显式标量初始化降级聚合局部声明（不生成 PreservedDecl）。
+    mir_mode: bool,
 }
 
 impl Builder {
@@ -197,6 +213,7 @@ impl Builder {
             bail: None,
             bail_cond: false,
             analysis_only,
+            mir_mode: false,
         };
         b.func.blocks.get_mut(&b.cur).unwrap().term = Terminator::Unreachable;
         b
@@ -3847,6 +3864,481 @@ impl Builder {
     ///
     /// 拆出来而不是各自写一份：语句表达式的块靠它与普通块走**同一条**声明/语句
     /// 降级（`is_mem_only_object`、`PreservedDecl` 等旁路一处也不能少）。
+    fn agg_path_expr(base: Expr, path: &[MirAggSeg], span: &Span) -> Expr {
+        let mut cur = base;
+        for seg in path {
+            match seg {
+                MirAggSeg::Field(name, ty) => {
+                    cur = Expr::Member {
+                        expr: Box::new(cur),
+                        field: crate::ast::Ident {
+                            name: crate::symbol::Sym::intern(name),
+                            span: span.clone(),
+                        },
+                        span: span.clone(),
+                        ty: ty.clone(),
+                        is_arrow: false,
+                    };
+                },
+                MirAggSeg::Index(idx, ty) => {
+                    cur = Expr::Index {
+                        arr: Box::new(cur),
+                        idx: Box::new(Expr::Int {
+                            v: *idx as i128,
+                            span: span.clone(),
+                            ty: Type::Int,
+                        }),
+                        span: span.clone(),
+                        ty: ty.clone(),
+                    };
+                },
+            }
+        }
+        cur
+    }
+
+    fn agg_base_ident(name: &str, ty: &Type, span: &Span) -> Expr {
+        Expr::Ident {
+            name: crate::ast::Ident {
+                name: crate::symbol::Sym::intern(name),
+                span: span.clone(),
+            },
+            span: span.clone(),
+            ty: ty.clone(),
+        }
+    }
+
+    fn lower_synthetic_assign(
+        &mut self,
+        base_name: &str,
+        base_ty: &Type,
+        path: &[MirAggSeg],
+        rhs: Expr,
+        span: &Span,
+    ) -> bool {
+        let base = Self::agg_base_ident(base_name, base_ty, span);
+        let lhs = Self::agg_path_expr(base, path, span);
+        let lty = path
+            .last()
+            .map(|s| s.ty().clone())
+            .unwrap_or_else(|| base_ty.clone());
+        let assign = Expr::Assign {
+            op: BinOp::Add,
+            l: Box::new(lhs),
+            r: Box::new(rhs),
+            span: span.clone(),
+            ty: lty,
+        };
+        let _ = self.lower_expr(&assign);
+        true
+    }
+
+    fn lower_agg_zero(
+        &mut self,
+        name: &str,
+        base_ty: &Type,
+        ty: &Type,
+        path: &mut Vec<MirAggSeg>,
+        span: &Span,
+    ) -> bool {
+        match ty {
+            Type::Struct(_, fields, _, _, _) => {
+                for f in fields.iter() {
+                    if f.name.is_empty() {
+                        continue;
+                    }
+                    path.push(MirAggSeg::Field(f.name.clone(), f.ty.clone()));
+                    if !self.lower_agg_zero(name, base_ty, &f.ty, path, span) {
+                        return false;
+                    }
+                    path.pop();
+                }
+                true
+            },
+            Type::Union(_, fields, _, _, _) => {
+                let Some(f) = fields.iter().max_by_key(|f| f.ty.size()).cloned() else {
+                    return false;
+                };
+                if f.name.is_empty() {
+                    return false;
+                }
+                path.push(MirAggSeg::Field(f.name.clone(), f.ty.clone()));
+                let ok = self.lower_agg_zero(name, base_ty, &f.ty, path, span);
+                path.pop();
+                ok
+            },
+            Type::Array(elem, crate::ast::ArraySize::Const(n)) => {
+                if *n > 2048 {
+                    return false;
+                }
+                let ety = elem.base.clone();
+                for i in 0..*n {
+                    path.push(MirAggSeg::Index(i, ety.clone()));
+                    if !self.lower_agg_zero(name, base_ty, &ety, path, span) {
+                        return false;
+                    }
+                    path.pop();
+                }
+                true
+            },
+            Type::Array(..) => false,
+            _ => {
+                let zero = Expr::Cast {
+                    ty: ty.clone(),
+                    e: Box::new(Expr::Int {
+                        v: 0,
+                        span: span.clone(),
+                        ty: Type::Int,
+                    }),
+                    span: span.clone(),
+                };
+                self.lower_synthetic_assign(name, base_ty, path, zero, span)
+            },
+        }
+    }
+
+    fn resolve_agg_designator(
+        ty: &Type,
+        d: &crate::ast::Designator,
+        _span: &Span,
+    ) -> Option<(Vec<MirAggSeg>, Option<usize>)> {
+        use crate::ast::Designator;
+        match d {
+            Designator::Field(id) => {
+                let (fields, _) = match ty {
+                    Type::Struct(_, f, _, _, _) => (f, false),
+                    Type::Union(_, f, _, _, _) => (f, true),
+                    _ => return None,
+                };
+                let pos = fields.iter().position(|f| f.name == id.name.as_str())?;
+                let f = &fields[pos];
+                if f.name.is_empty() {
+                    return None;
+                }
+                Some((vec![MirAggSeg::Field(f.name.clone(), f.ty.clone())], Some(pos)))
+            },
+            Designator::Index(e) => {
+                let idx = match e {
+                    Expr::Int { v, .. } if *v >= 0 => *v as usize,
+                    _ => return None,
+                };
+                let elem_ty = match ty {
+                    Type::Array(elem, _) => elem.base.clone(),
+                    _ => return None,
+                };
+                Some((vec![MirAggSeg::Index(idx, elem_ty)], None))
+            },
+            Designator::Chain(list) => {
+                let mut out = Vec::new();
+                let mut cur = ty.clone();
+                let mut first_pos = None;
+                for (i, part) in list.iter().enumerate() {
+                    let (sub, pos) = Self::resolve_agg_designator(&cur, part, _span)?;
+                    if i == 0 {
+                        first_pos = pos;
+                    }
+                    let next = sub.last()?.ty().clone();
+                    out.extend(sub);
+                    cur = next;
+                }
+                Some((out, first_pos))
+            },
+            Designator::Range(..) => None,
+        }
+    }
+
+    fn apply_agg_init_list(
+        &mut self,
+        name: &str,
+        base_ty: &Type,
+        ty: &Type,
+        path: &mut Vec<MirAggSeg>,
+        inits: &[crate::ast::InitItem],
+        span: &Span,
+    ) -> bool {
+        use crate::ast::{ArraySize, InitItem};
+        match ty {
+            Type::Struct(_, fields, _, _, _) => {
+                let fields = fields.clone();
+                let mut cur = 0usize;
+                for it in inits {
+                    match it {
+                        InitItem::Expr(e) => {
+                            while cur < fields.len() && fields[cur].name.is_empty() {
+                                cur += 1;
+                            }
+                            if cur >= fields.len() {
+                                return false;
+                            }
+                            let f = fields[cur].clone();
+                            path.push(MirAggSeg::Field(f.name.clone(), f.ty.clone()));
+                            let ok = self.lower_agg_init_value(name, base_ty, &f.ty, path, e, span);
+                            path.pop();
+                            if !ok {
+                                return false;
+                            }
+                            cur += 1;
+                        },
+                        InitItem::Designated { designator, value } => {
+                            let Some((sub, pos)) =
+                                Self::resolve_agg_designator(ty, designator, span)
+                            else {
+                                return false;
+                            };
+                            let target_ty = sub
+                                .last()
+                                .map(|s| s.ty().clone())
+                                .unwrap_or_else(|| ty.clone());
+                            let old_len = path.len();
+                            path.extend(sub);
+                            let ok = self
+                                .lower_agg_init_value(name, base_ty, &target_ty, path, value, span);
+                            path.truncate(old_len);
+                            if !ok {
+                                return false;
+                            }
+                            if let Some(p) = pos {
+                                cur = cur.max(p + 1);
+                            }
+                        },
+                    }
+                }
+                true
+            },
+            Type::Union(_, fields, _, _, _) => {
+                let fields = fields.clone();
+                if inits.is_empty() {
+                    return true;
+                }
+                match &inits[0] {
+                    InitItem::Expr(e) => {
+                        let Some(f) = fields.iter().find(|f| !f.name.is_empty()) else {
+                            return false;
+                        };
+                        path.push(MirAggSeg::Field(f.name.clone(), f.ty.clone()));
+                        let ok = self.lower_agg_init_value(name, base_ty, &f.ty, path, e, span);
+                        path.pop();
+                        ok
+                    },
+                    InitItem::Designated { designator, value } => {
+                        let Some((sub, _)) = Self::resolve_agg_designator(ty, designator, span)
+                        else {
+                            return false;
+                        };
+                        let target_ty = sub
+                            .last()
+                            .map(|s| s.ty().clone())
+                            .unwrap_or_else(|| ty.clone());
+                        let old_len = path.len();
+                        path.extend(sub);
+                        let ok =
+                            self.lower_agg_init_value(name, base_ty, &target_ty, path, value, span);
+                        path.truncate(old_len);
+                        ok
+                    },
+                }
+            },
+            Type::Array(elem, ArraySize::Const(n)) => {
+                let ety = elem.base.clone();
+                let mut cur = 0usize;
+                for it in inits {
+                    match it {
+                        InitItem::Expr(e) => {
+                            if cur >= *n {
+                                return false;
+                            }
+                            path.push(MirAggSeg::Index(cur, ety.clone()));
+                            let ok = self.lower_agg_init_value(name, base_ty, &ety, path, e, span);
+                            path.pop();
+                            if !ok {
+                                return false;
+                            }
+                            cur += 1;
+                        },
+                        InitItem::Designated { designator, value } => {
+                            let Some((sub, _)) = Self::resolve_agg_designator(ty, designator, span)
+                            else {
+                                return false;
+                            };
+                            let target_ty = sub
+                                .last()
+                                .map(|s| s.ty().clone())
+                                .unwrap_or_else(|| ety.clone());
+                            let first_idx = match sub.first() {
+                                Some(MirAggSeg::Index(i, _)) => Some(*i),
+                                _ => None,
+                            };
+                            let old_len = path.len();
+                            path.extend(sub);
+                            let ok = self
+                                .lower_agg_init_value(name, base_ty, &target_ty, path, value, span);
+                            path.truncate(old_len);
+                            if !ok {
+                                return false;
+                            }
+                            if let Some(i) = first_idx {
+                                cur = cur.max(i + 1);
+                            }
+                        },
+                    }
+                }
+                true
+            },
+            _ => {
+                if inits.len() != 1 {
+                    return false;
+                }
+                match &inits[0] {
+                    InitItem::Expr(e) => {
+                        self.lower_synthetic_assign(name, base_ty, path, e.clone(), span)
+                    },
+                    _ => false,
+                }
+            },
+        }
+    }
+
+    fn lower_agg_copy(
+        &mut self,
+        dst_name: &str,
+        base_ty: &Type,
+        dst_ty: &Type,
+        src_expr: &Expr,
+        _src_ty: &Type,
+        path: &mut Vec<MirAggSeg>,
+        span: &Span,
+    ) -> bool {
+        match dst_ty {
+            Type::Struct(_, fields, _, _, _) => {
+                for f in fields.iter() {
+                    if f.name.is_empty() {
+                        return false;
+                    }
+                    path.push(MirAggSeg::Field(f.name.clone(), f.ty.clone()));
+                    let ok = self
+                        .lower_agg_copy(dst_name, base_ty, &f.ty, src_expr, _src_ty, path, span);
+                    path.pop();
+                    if !ok {
+                        return false;
+                    }
+                }
+                true
+            },
+            Type::Union(_, fields, _, _, _) => {
+                let Some(f) = fields.iter().max_by_key(|f| f.ty.size()).cloned() else {
+                    return false;
+                };
+                if f.name.is_empty() {
+                    return false;
+                }
+                path.push(MirAggSeg::Field(f.name.clone(), f.ty.clone()));
+                let ok =
+                    self.lower_agg_copy(dst_name, base_ty, &f.ty, src_expr, _src_ty, path, span);
+                path.pop();
+                ok
+            },
+            Type::Array(elem, crate::ast::ArraySize::Const(n)) => {
+                if *n > 2048 {
+                    return false;
+                }
+                let ety = elem.base.clone();
+                for i in 0..*n {
+                    path.push(MirAggSeg::Index(i, ety.clone()));
+                    let ok =
+                        self.lower_agg_copy(dst_name, base_ty, &ety, src_expr, _src_ty, path, span);
+                    path.pop();
+                    if !ok {
+                        return false;
+                    }
+                }
+                true
+            },
+            Type::Array(..) => false,
+            _ => {
+                let lhs_base = Self::agg_base_ident(dst_name, base_ty, span);
+                let lhs = Self::agg_path_expr(lhs_base, path, span);
+                let rhs = Self::agg_path_expr(src_expr.clone(), path, span);
+                let assign = Expr::Assign {
+                    op: BinOp::Add,
+                    l: Box::new(lhs),
+                    r: Box::new(rhs),
+                    span: span.clone(),
+                    ty: dst_ty.clone(),
+                };
+                let _ = self.lower_expr(&assign);
+                true
+            },
+        }
+    }
+
+    fn lower_agg_init_value(
+        &mut self,
+        name: &str,
+        base_ty: &Type,
+        ty: &Type,
+        path: &mut Vec<MirAggSeg>,
+        init: &Expr,
+        span: &Span,
+    ) -> bool {
+        if matches!(ty, Type::Struct(..) | Type::Union(..) | Type::Array(..)) {
+            match init {
+                Expr::InitList { inits, .. } | Expr::CompoundLit { inits, .. } => {
+                    self.apply_agg_init_list(name, base_ty, ty, path, inits, span)
+                },
+                Expr::String { data, .. } => {
+                    let Type::Array(elem, crate::ast::ArraySize::Const(n)) = ty else {
+                        return false;
+                    };
+                    if elem.base.size() != 1 {
+                        return false;
+                    }
+                    let ety = elem.base.clone();
+                    let take = (*n).min(data.len());
+                    for (i, b) in data.iter().take(take).enumerate() {
+                        path.push(MirAggSeg::Index(i, ety.clone()));
+                        let ch = Expr::Char {
+                            v: *b as i128,
+                            span: span.clone(),
+                            ty: ety.clone(),
+                        };
+                        let ok = self.lower_synthetic_assign(name, base_ty, path, ch, span);
+                        path.pop();
+                        if !ok {
+                            return false;
+                        }
+                    }
+                    true
+                },
+                Expr::Ident { .. }
+                | Expr::Member { .. }
+                | Expr::Index { .. }
+                | Expr::Deref { .. } => {
+                    let src_ty = init.ty();
+                    let mut p = path.clone();
+                    self.lower_agg_copy(name, base_ty, ty, init, &src_ty, &mut p, span)
+                },
+                _ => false,
+            }
+        } else {
+            self.lower_synthetic_assign(name, base_ty, path, init.clone(), span)
+        }
+    }
+
+    fn lower_agg_decl_init(&mut self, name: &str, ty: &Type, init: &Expr, span: &Span) -> bool {
+        let need_zero =
+            matches!(init, Expr::InitList { .. } | Expr::CompoundLit { .. } | Expr::String { .. });
+        let mut path = Vec::new();
+        if need_zero && !self.lower_agg_zero(name, ty, ty, &mut path, span) {
+            return false;
+        }
+        if matches!(init, Expr::InitList { .. } | Expr::CompoundLit { .. }) {
+            if let Expr::InitList { inits, .. } | Expr::CompoundLit { inits, .. } = init {
+                return self.apply_agg_init_list(name, ty, ty, &mut path, inits, span);
+            }
+        }
+        self.lower_agg_init_value(name, ty, ty, &mut path, init, span)
+    }
+
     fn lower_items(&mut self, items: &[BlockItem]) {
         for item in items {
             match item {
@@ -3855,6 +4347,23 @@ impl Builder {
                     // extern 声明引用全局符号, 不创建 SSA 局部变量
                     if v.is_extern {
                         continue;
+                    }
+                    let is_agg =
+                        matches!(v.ty, Type::Array(..) | Type::Struct(..) | Type::Union(..));
+                    if self.mir_mode && is_agg {
+                        if let Some(init) = v.init.as_ref() {
+                            let v_0 = SsaVar {
+                                base: v.name.name.to_string(),
+                                version: self.next_version(&v.name.name),
+                                ty: v.ty.clone(),
+                                span: v.span.clone(),
+                            };
+                            self.define(v_0);
+                            if !self.lower_agg_decl_init(&v.name.name, &v.ty, init, &v.span) {
+                                self.unsupported("聚合局部初始化无法在 MIR 模式下降级");
+                            }
+                            continue;
+                        }
                     }
                     // 检查初始化式是否包含 SSA 无法表示的模式 (复合字面量/初始化列表)
                     let has_complex_init = v.init.as_ref().is_some_and(|init| {
@@ -3939,12 +4448,101 @@ pub fn build_from_func_analysis(f: &FuncDecl) -> Option<Function> {
     build_from_func_mode(f, true)
 }
 
+/// MIR backend entry: like [`build_from_func`], but automatically retries
+/// impure `&&`/`||`/`?:` with explicit CFG lowering (and allows loops) because
+/// MIR consumes the CFG directly instead of rebuilding a structured AST.
+pub fn build_from_func_mir(f: &FuncDecl) -> Option<Function> {
+    build_from_func_mir_with_tables(f, None)
+}
+
+/// MIR entry with optional static jump-table label map (mangled symbol ->
+/// source `&&label` names) so each computed-goto dispatch only has its own
+/// table targets as CFG successors.
+pub fn build_from_func_mir_with_tables(
+    f: &FuncDecl,
+    table_labels: Option<&HashMap<String, Vec<String>>>,
+) -> Option<Function> {
+    let addr_taken: HashSet<String> = match crate::facts::escaped_names_for(f) {
+        Some(escaped) => escaped,
+        None => f
+            .body
+            .as_ref()
+            .map(crate::ast_gvn::addr_escaped_names)
+            .unwrap_or_default(),
+    };
+    let mut bail_cond = false;
+    if let Some(func) =
+        build_ssa_once(f, addr_taken.clone(), false, false, true, table_labels, &mut bail_cond)
+    {
+        return Some(func);
+    }
+    if bail_cond {
+        let mut retry_cond = false;
+        if let Some(func) =
+            build_ssa_once(f, addr_taken.clone(), false, true, true, table_labels, &mut retry_cond)
+        {
+            return Some(func);
+        }
+    }
+    // Retry on a private clone after fixing shapes that only the structured
+    // AST rebuilder cares about: same-name locals with different types and
+    // fallthrough switches.  MIR consumes the SSA CFG directly.
+    let mut owned = f.clone();
+    let mut changed = false;
+    let (all_conflicts, needs_switch_lower) = {
+        let body = owned.body.as_ref()?;
+        let mut names = crate::ssa::ir::OrderedNameSet::new();
+        let mut types = HashMap::new();
+        let mut quals = HashMap::new();
+        let mut regs = HashMap::new();
+        let mut first_conflict = None;
+        let mut all_conflicts: Vec<String> = Vec::new();
+        collect_local_decls(
+            &body.items,
+            &mut names,
+            &mut types,
+            &mut quals,
+            &mut regs,
+            &mut first_conflict,
+            &mut all_conflicts,
+        );
+        let needs_switch_lower = matches!(
+            crate::ssa::structure::structured_reject(body).as_deref(),
+            Some(why) if why.starts_with("switch")
+        );
+        (all_conflicts, needs_switch_lower)
+    };
+    let _ = &all_conflicts;
+    if needs_switch_lower {
+        crate::ssa::structure::lower_fallthrough_switches_for_ssa_in_func(&mut owned);
+        changed = true;
+    }
+    if !changed {
+        return None;
+    }
+    let mut bail_cond = false;
+    if let Some(func) =
+        build_ssa_once(&owned, addr_taken.clone(), false, false, true, table_labels, &mut bail_cond)
+    {
+        return Some(func);
+    }
+    if bail_cond {
+        let mut retry_cond = false;
+        if let Some(func) =
+            build_ssa_once(&owned, addr_taken, false, true, true, table_labels, &mut retry_cond)
+        {
+            return Some(func);
+        }
+    }
+    None
+}
+
 /// 测试/诊断入口：强制用「短路/三元 → 显式 CFG」的严格重试档构建一次。
 /// 生产路径只在 `DCC_IF_COND_CFG=1` 且首次严格构建因 cond bail 时调用。
 #[cfg(test)]
 pub(crate) fn build_from_func_cond_cfg(f: &FuncDecl) -> Option<Function> {
     let mut cond_bail = false;
-    build_ssa_once(f, HashSet::new(), false, true, &mut cond_bail)
+    build_ssa_once(f, HashSet::new(), false, true, false, None, &mut cond_bail)
 }
 
 fn build_from_func_mode(f: &FuncDecl, analysis_only: bool) -> Option<Function> {
@@ -3985,7 +4583,8 @@ fn expr_shape(e: &Expr) -> &'static str {
 
 fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> Option<Function> {
     let mut bail_cond = false;
-    if let Some(func) = build_ssa_once(f, addr_taken.clone(), analysis_only, false, &mut bail_cond)
+    if let Some(func) =
+        build_ssa_once(f, addr_taken.clone(), analysis_only, false, false, None, &mut bail_cond)
     {
         return Some(func);
     }
@@ -4007,7 +4606,7 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
         if allowed && (!loops || allow_loops) {
             let mut retry_cond = false;
             if let Some(mut func) =
-                build_ssa_once(f, addr_taken, analysis_only, true, &mut retry_cond)
+                build_ssa_once(f, addr_taken, analysis_only, true, false, None, &mut retry_cond)
             {
                 // 短路/三元现在是真 CFG（结果落在真局部 + 汇合 phi），结构化重建能
                 // 表达。只有显式实验档才退回平面化直译（用于 A/B 与定位）。
@@ -4054,11 +4653,62 @@ fn precise_dispatch_targets(f: &FuncDecl, builder: &Builder) -> Option<Vec<Strin
     Some(out)
 }
 
+/// Resolve the exact label-BB targets for one `goto *table[idx]` dispatch.
+/// Returns None to fall back to the conservative all-labels target set when
+/// the target expression does not directly index a known static label table.
+fn dispatch_targets_for(
+    func: &Function,
+    target: &Operand,
+    table_labels: &HashMap<String, Vec<String>>,
+    label_bbs: &HashMap<String, String>,
+) -> Option<Vec<String>> {
+    let Operand::Var(tv) = target else {
+        return None;
+    };
+    let mut labels: Option<&Vec<String>> = None;
+    for bb in func.blocks.values() {
+        for inst in &bb.insts {
+            if inst.dest.as_ref() != Some(tv) {
+                continue;
+            }
+            if let InstKind::IndexLoad {
+                arr: Operand::SymAddr(sym, _),
+                ..
+            } = &inst.kind
+            {
+                labels = table_labels.get(sym);
+            }
+        }
+    }
+    let labels = labels?;
+    let mut out: Vec<String> = Vec::with_capacity(labels.len());
+    for raw in labels {
+        let src = raw.strip_prefix(LABEL_BB_PREFIX).unwrap_or(raw.as_str());
+        let bb = label_bbs
+            .get(src)
+            .cloned()
+            .or_else(|| {
+                let cand = label_bb_name(src);
+                func.blocks.contains_key(&cand).then_some(cand)
+            })
+            .or_else(|| {
+                let pref = format!("{}{}", LABEL_BB_PREFIX, raw);
+                func.blocks.contains_key(&pref).then_some(pref)
+            })?;
+        out.push(bb);
+    }
+    out.sort();
+    out.dedup();
+    Some(out)
+}
+
 fn build_ssa_once(
     f: &FuncDecl,
     mut addr_taken: HashSet<String>,
     analysis_only: bool,
     if_cond_cfg: bool,
+    mir_mode: bool,
+    table_labels: Option<&HashMap<String, Vec<String>>>,
     bail_cond: &mut bool,
 ) -> Option<Function> {
     // 诊断探针：`DCC_SSA_BUILD_COUNT=1` 时按函数名统计本函数被构建了几次 IR
@@ -4164,7 +4814,7 @@ fn build_ssa_once(
     // 本身已经把「遮蔽且类型不同」的基名拒绑（`shadowed-with-different-type`）。
     // 在这里连 analysis-only 一起拦，会让 `luaV_execute` 这种 computed-goto 大函数
     // 丢掉整份家信息（实测 Lua heavy 负载 +11%）。
-    if let Some(name) = decl_type_conflict.filter(|_| !analysis_only) {
+    if let Some(name) = decl_type_conflict.filter(|_| !analysis_only && !mir_mode) {
         if std::env::var("DCC_SSA_BAIL").is_ok() {
             eprintln!(
                 "[SSA] {} 不进管线：局部 `{name}` 被不同类型重复声明（遮蔽），SSA 按基名无法共存",
@@ -4202,6 +4852,7 @@ fn build_ssa_once(
     }
     let mut builder = Builder::new(func, addr_taken, analysis_only);
     builder.if_cond_cfg = if_cond_cfg;
+    builder.mir_mode = mir_mode;
     for p in &f.params {
         if let Some(n) = &p.name {
             let v = SsaVar {
@@ -4245,23 +4896,28 @@ fn build_ssa_once(
     let early_dispatch_attach = !analysis_only
         && crate::ssa::structure::dispatch_struct_rebuild_enabled()
         && !builder.pending_dispatch.is_empty();
-    let dispatch_targets: Option<Vec<String>> = early_dispatch_attach.then(|| {
+    let global_targets: Vec<String> = {
         let mut targets: Vec<String> = precise_targets
             .clone()
             .unwrap_or_else(|| builder.label_bbs.values().cloned().collect());
         targets.sort();
         targets.dedup();
         targets
-    });
+    };
+    let dispatch_targets: Option<Vec<String>> =
+        early_dispatch_attach.then(|| global_targets.clone());
     let _s_post = crate::pass_probe::span("run_ssa_passes#build_post");
     let mut func = builder.func;
     func.cond_retry = if_cond_cfg;
-    if let Some(targets) = &dispatch_targets {
+    if dispatch_targets.is_some() {
         for (bb, target) in &builder.pending_dispatch {
+            let targets = table_labels
+                .and_then(|tbl| dispatch_targets_for(&func, target, tbl, &builder.label_bbs))
+                .unwrap_or_else(|| global_targets.clone());
             if let Some(b) = func.blocks.get_mut(bb) {
                 b.term = Terminator::Dispatch {
                     target: target.clone(),
-                    targets: targets.clone(),
+                    targets,
                 };
             }
         }
@@ -4293,7 +4949,7 @@ fn build_ssa_once(
     // 只对**本轮新放行的 switch 函数**生效；其它 goto/label 函数保持原样，
     // 产物逐字节不变。`DCC_ANALYSIS_PHIS=1` 强制保留（A/B 与定位）。
     let skip_analysis_phis = analysis_only && switch_analysis && analysis_phis_enabled();
-    if !skip_analysis_phis {
+    if !skip_analysis_phis && !mir_mode {
         {
             let _s_phi = crate::pass_probe::span("run_ssa_passes#build_phi_loop");
             insert_loop_phis(
@@ -4320,18 +4976,23 @@ fn build_ssa_once(
         // L3：间接派发的后继收窄到跳表表项引用的真实标号。只有「全部间接跳转
         // 都是 `goto *表[idx]`」且每个 `&&label` 都有对应 label BB 时才收窄；
         // 任一前提不成立就回退到全标号（保守）。`DCC_DISPATCH_TARGETS=0` 关闭。
-        let mut targets: Vec<String> =
-            precise_targets.unwrap_or_else(|| builder.label_bbs.values().cloned().collect());
-        targets.sort();
-        targets.dedup();
         for (bb, target) in &builder.pending_dispatch {
+            let targets = table_labels
+                .and_then(|tbl| dispatch_targets_for(&func, target, tbl, &builder.label_bbs))
+                .unwrap_or_else(|| global_targets.clone());
             if let Some(b) = func.blocks.get_mut(bb) {
                 b.term = Terminator::Dispatch {
                     target: target.clone(),
-                    targets: targets.clone(),
+                    targets,
                 };
             }
         }
+    }
+    // MIR consumes the CFG directly.  Run the exact pruned-SSA reconstruction
+    // after computed-goto dispatch edges are attached so the switch targets are
+    // part of the CFG and their merge blocks receive phis.
+    if !skip_analysis_phis && mir_mode {
+        crate::ssa::lower::repair_ssa_phis(&mut func);
     }
     // 上面的 phi 插入与构建期的循环旋转都改过 terminator, 此处统一刷新 CFG 缓存:
     // `find_loop_body_multi` 等分析沿 `preds` 反向走, 看到旧边就会把循环体算错。

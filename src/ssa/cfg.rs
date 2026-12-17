@@ -382,7 +382,7 @@ pub(super) fn duplicate_ssa_defs(func: &Function) -> Vec<String> {
 /// `for (...) { if (i==1) continue; ... }` 的回边被发成空的 `if (i<n) {}`, 循环一次也不跑。
 /// 本模块开头 `term_succs` / `collect_all_preds` 的注释早就写明「preds 会陈旧」,
 /// 但没人负责让它不陈旧 —— 现在有两个读取点就有一份真源。
-pub(super) fn refresh_cfg(func: &mut Function) {
+pub(crate) fn refresh_cfg(func: &mut Function) {
     // 显式失效：CFG 刚被改写或即将被规范化，旁路分析全部作废。
     // 即使这里漏了，`analysis::cfg_fingerprint` 也会在下次读取时兜住。
     super::invalidate_analysis(func);
@@ -397,7 +397,7 @@ pub(super) fn refresh_cfg(func: &mut Function) {
 }
 
 /// 从终结符派生后继的共享入点 (与 `term_succs` 同一真源, 供 `ssa` 内的 pass 使用)。
-pub(super) fn term_succs_pub(term: &Terminator) -> Vec<String> {
+pub(crate) fn term_succs_pub(term: &Terminator) -> Vec<String> {
     term_succs(term)
         .into_iter()
         .map(|s| s.to_string())
@@ -424,7 +424,7 @@ pub(super) fn find_loop_body(func: &Function, header: &str, latch: &str) -> Vec<
 /// 反向 DFS: 只从单个 latch 出发会漏掉其它 latch 所在的分支区域, SSA→AST
 /// 重建时那部分会被误判为“循环外后继”而发成 `break` (continue 语义丢失,
 /// 循环提前终止)。
-pub(super) fn find_loop_body_multi(
+pub(crate) fn find_loop_body_multi(
     func: &Function,
     header: &str,
     latches: &[String],

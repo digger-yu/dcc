@@ -55,6 +55,199 @@ impl PhysReg {
     }
 }
 
+/// Explicit register width / sub-register class.  x86-64 writes to a 32-bit
+/// GP register zero-extend into the full 64-bit register, while 8/16-bit
+/// writes preserve the upper bits; making the class explicit lets later
+/// passes reason about partial definitions instead of treating every GP value
+/// as an opaque 64-bit colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RegWidthClass {
+    Gp8,
+    Gp16,
+    Gp32,
+    Gp64,
+    Xmm32,
+    Xmm64,
+}
+
+impl RegWidthClass {
+    pub fn from_class_width(class: RegClass, width: u8) -> Self {
+        match class {
+            RegClass::Gp => match width {
+                1 => Self::Gp8,
+                2 => Self::Gp16,
+                4 => Self::Gp32,
+                _ => Self::Gp64,
+            },
+            RegClass::Xmm => {
+                if width == 4 {
+                    Self::Xmm32
+                } else {
+                    Self::Xmm64
+                }
+            },
+        }
+    }
+
+    pub fn width(self) -> u8 {
+        match self {
+            Self::Gp8 => 1,
+            Self::Gp16 => 2,
+            Self::Gp32 | Self::Xmm32 => 4,
+            Self::Gp64 | Self::Xmm64 => 8,
+        }
+    }
+
+    pub fn is_gp(self) -> bool {
+        matches!(self, Self::Gp8 | Self::Gp16 | Self::Gp32 | Self::Gp64)
+    }
+
+    /// x86-64: a 32-bit GP write clears the high 32 bits (full-width def).
+    pub fn zero_extends_32(self) -> bool {
+        matches!(self, Self::Gp32)
+    }
+}
+
+/// EFLAGS is a synthetic physical register with implicit def/use edges.  It
+/// is deliberately not part of `Reg` allocation; the descriptor table below
+/// exposes its liveness to machine passes without letting the colouring pass
+/// treat it as a general-purpose vreg.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Eflags;
+
+/// Lightweight operand modifiers carried by every MIR instruction.  The
+/// allocator and machine passes read these instead of re-deriving them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OperandFlags {
+    /// Destination overlaps a use that is read after the write would be
+    /// visible (e.g. x86 division's implicit %rdx), or an ABI constraint
+    /// that must be treated as early-clobbering.
+    pub early_clobber: bool,
+    /// Two-address tied definition (`dst` is also the first source operand).
+    pub tied_def: bool,
+    /// The source value dies at this instruction.
+    pub killed: bool,
+    /// The instruction's result is dead and removable when side-effect free.
+    pub dead: bool,
+    /// Fixed-register / flags semantics are implicit in the encoding.
+    pub implicit: bool,
+}
+
+/// Memory operand shared by loads, stores and fused memory-form ALU/compare
+/// instructions: `[base + index*scale + disp]`, width in bytes and signedness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemOperand {
+    pub base: Reg,
+    pub index: Option<(Reg, u8)>,
+    pub disp: i64,
+    pub width: u8,
+    pub signed: bool,
+}
+
+impl MemOperand {
+    pub fn new(base: Reg, index: Option<(Reg, u8)>, disp: i64, width: u8, signed: bool) -> Self {
+        Self {
+            base,
+            index,
+            disp,
+            width,
+            signed,
+        }
+    }
+
+    pub fn regs(&self) -> Vec<Reg> {
+        let mut v = vec![self.base];
+        if let Some((r, _)) = self.index {
+            v.push(r);
+        }
+        v
+    }
+
+    pub fn map_regs(&mut self, f: &mut dyn FnMut(&mut Reg)) {
+        f(&mut self.base);
+        if let Some((r, _)) = self.index.as_mut() {
+            f(r);
+        }
+    }
+}
+
+/// Explicit EFLAGS effect metadata used by verifier / machine passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlagEffect {
+    pub reads_eflags: bool,
+    pub writes_eflags: bool,
+    pub may_trap: bool,
+    pub side_effect: bool,
+    /// Pure (no memory/volatile/flag side effects) and safe to DCE when all
+    /// defined values are dead.
+    pub pure: bool,
+}
+
+impl FlagEffect {
+    pub const NONE: Self = Self {
+        reads_eflags: false,
+        writes_eflags: false,
+        may_trap: false,
+        side_effect: false,
+        pure: true,
+    };
+}
+
+/// Physical-register call clobber mask (bit N = register N).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CallRegMask {
+    pub gp: u16,
+    pub xmm: u16,
+}
+
+impl CallRegMask {
+    pub fn contains(&self, p: PhysReg) -> bool {
+        match p.class {
+            RegClass::Gp => p.num < 16 && (self.gp & (1u16 << p.num)) != 0,
+            RegClass::Xmm => p.num < 16 && (self.xmm & (1u16 << p.num)) != 0,
+        }
+    }
+
+    pub fn insert(&mut self, p: PhysReg) {
+        match p.class {
+            RegClass::Gp if p.num < 16 => self.gp |= 1u16 << p.num,
+            RegClass::Xmm if p.num < 16 => self.xmm |= 1u16 << p.num,
+            _ => {},
+        }
+    }
+
+    pub fn from_clobbers(clobbers: &[PhysReg]) -> Self {
+        let mut m = Self::default();
+        for &p in clobbers {
+            m.insert(p);
+        }
+        m
+    }
+}
+
+/// Frame / ABI metadata attached after the frame pass.  It is explicit on
+/// `MirFunction` so printers, verifiers and future call lowering recipes share
+/// one source of truth for callee-saved sets and stack-object classes.
+#[derive(Clone, Debug, Default)]
+pub struct FrameInfo {
+    pub has_calls: bool,
+    pub uses_frame_pointer: bool,
+    pub stack_align: u64,
+    pub call_count: usize,
+    pub callee_saved: Vec<PhysReg>,
+    pub stack_objects: Vec<(u32, StackObjectKind, i64, u64)>,
+    pub call_masks: std::collections::BTreeMap<u32, CallRegMask>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StackObjectKind {
+    Spill,
+    Local,
+    Incoming,
+    Fixed,
+    Byval,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Reg {
     Virt(u32),
@@ -111,6 +304,8 @@ pub struct VRegInfo {
     pub class: RegClass,
     /// Storage width in bytes: 1/2/4/8 (GP) or 4/8 (XMM).
     pub width: u8,
+    /// Explicit width/sub-register class derived from class+width.
+    pub reg_class: RegWidthClass,
     pub ty: Option<Type>,
     /// Original variable name for DWARF location facts.
     pub debug_name: Option<String>,
@@ -121,6 +316,7 @@ pub struct StackSlot {
     pub size: i64,
     pub align: u64,
     pub name: Option<String>,
+    pub kind: StackObjectKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +326,13 @@ pub enum AluOp {
     And,
     Or,
     Xor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverflowOpKind {
+    Add,
+    Sub,
+    Mul,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,6 +442,30 @@ pub enum MirInstKind {
         src: Value,
         width: u8,
     },
+    /// Fused load+ALU memory form: `dst = dst op [mem]` (x86 `alu r, r/m`).
+    AluMem {
+        op: AluOp,
+        dst: Reg,
+        mem: MemOperand,
+    },
+    /// Fused load+compare+setcc memory form: `dst = cc(lhs, [mem])`.
+    CmpSetMem {
+        dst: Reg,
+        lhs: Value,
+        mem: MemOperand,
+        width: u8,
+        signed: bool,
+        cc: Cc,
+    },
+    /// Fused load+conditional-move memory form: `dst = cond ? [mem] : else_`.
+    CmovMem {
+        dst: Reg,
+        cond: Value,
+        cond_width: u8,
+        mem: MemOperand,
+        else_: Value,
+        width: u8,
+    },
     /// Two-address integer ALU: `dst = dst op src`.
     Alu {
         op: AluOp,
@@ -295,6 +522,40 @@ pub enum MirInstKind {
     FloatNeg {
         dst: Reg,
         width: u8,
+    },
+    /// Byte swap of a general-purpose register (width 2/4/8).
+    Bswap {
+        dst: Reg,
+        width: u8,
+    },
+    /// Full memory barrier (`mfence`) for atomic builtins with seq_cst order.
+    Fence,
+    /// Two-address bit scan (`bsr`/`bsf`) into `dst`.
+    BitScan {
+        leading: bool,
+        dst: Reg,
+        width: u8,
+    },
+    /// Arithmetic with overflow flag, writing both result and overflow boolean.
+    OverflowOp {
+        op: OverflowOpKind,
+        result: Reg,
+        overflow: Reg,
+        lhs: Value,
+        rhs: Value,
+        width: u8,
+        signed: bool,
+    },
+    /// Unary floating-point absolute value (clear sign bit).
+    FloatAbs {
+        dst: Reg,
+        width: u8,
+    },
+    /// SSE scalar rounding: mode 1=floor, 2=ceil, 3=trunc.
+    FloatRound {
+        dst: Reg,
+        width: u8,
+        mode: u8,
     },
     Convert {
         dst: Reg,
@@ -382,6 +643,8 @@ pub enum MirInstKind {
 pub struct MirInst {
     pub kind: MirInstKind,
     pub span: Span,
+    /// Operand/encoding modifiers shared with regalloc and machine passes.
+    pub flags: OperandFlags,
     /// Set on definitions that can be recomputed cheaply instead of spilled.
     pub remat: Option<RematKind>,
     /// A compare whose result is consumed solely by the following branch can
@@ -398,6 +661,7 @@ impl MirInst {
         Self {
             kind,
             span,
+            flags: OperandFlags::default(),
             remat: None,
             branch_only: false,
             call_group: None,
@@ -411,6 +675,11 @@ impl MirInst {
 
     pub fn with_call_group(mut self, group: u32) -> Self {
         self.call_group = Some(group);
+        self
+    }
+
+    pub fn with_flags(mut self, flags: OperandFlags) -> Self {
+        self.flags = flags;
         self
     }
 }
@@ -427,6 +696,12 @@ pub enum MirTerm {
     Ret {
         val: Option<Value>,
         ret_ty: Type,
+    },
+    /// Indirect jump (`jmp *reg`, e.g. computed-goto dispatch).  `targets` is
+    /// the conservative successor set used for liveness/layout/verification.
+    IndirectJump {
+        target: Reg,
+        targets: Vec<u32>,
     },
     Unreachable,
 }
@@ -466,6 +741,8 @@ pub struct MirFunction {
     /// User-visible locals/params for DWARF location emission.
     pub debug_slots: Vec<(String, Type, u32)>,
     pub debug_vars: Vec<(String, Type)>,
+    /// Populated by the frame pass (callee-saved set, stack objects, call mask facts).
+    pub frame_info: Option<FrameInfo>,
 }
 
 impl MirFunction {
@@ -482,6 +759,7 @@ impl MirFunction {
             stack_slots: Vec::new(),
             debug_slots: Vec::new(),
             debug_vars: Vec::new(),
+            frame_info: None,
         }
     }
 
@@ -490,6 +768,7 @@ impl MirFunction {
         self.vregs.push(VRegInfo {
             class,
             width,
+            reg_class: RegWidthClass::from_class_width(class, width),
             ty,
             debug_name: None,
         });
@@ -514,9 +793,35 @@ impl MirFunction {
         }
     }
 
+    pub fn vreg_regclass(&self, r: Reg) -> RegWidthClass {
+        match r {
+            Reg::Virt(v) => self
+                .vregs
+                .get(v as usize)
+                .map(|i| i.reg_class)
+                .unwrap_or(RegWidthClass::Gp64),
+            Reg::Phys(p) => RegWidthClass::from_class_width(p.class, p.class_width()),
+        }
+    }
+
     pub fn new_stack_slot(&mut self, size: i64, align: u64, name: Option<String>) -> u32 {
+        self.new_stack_slot_kind(size, align, name, StackObjectKind::Local)
+    }
+
+    pub fn new_stack_slot_kind(
+        &mut self,
+        size: i64,
+        align: u64,
+        name: Option<String>,
+        kind: StackObjectKind,
+    ) -> u32 {
         let id = self.stack_slots.len() as u32;
-        self.stack_slots.push(StackSlot { size, align, name });
+        self.stack_slots.push(StackSlot {
+            size,
+            align,
+            name,
+            kind,
+        });
         id
     }
 
@@ -538,6 +843,7 @@ impl MirFunction {
                 }
                 v
             },
+            MirTerm::IndirectJump { targets, .. } => targets.clone(),
             MirTerm::Ret { .. } | MirTerm::Unreachable => Vec::new(),
         }
     }
@@ -549,6 +855,10 @@ impl PhysReg {
             RegClass::Gp => 8,
             RegClass::Xmm => 8,
         }
+    }
+
+    pub fn reg_class_width(self, width: u8) -> RegWidthClass {
+        RegWidthClass::from_class_width(self.class, width)
     }
 }
 
@@ -611,6 +921,318 @@ pub fn call_clobber_phys() -> Vec<PhysReg> {
 
 pub fn gp_arg_regs() -> [u8; 6] {
     [7, 6, 2, 1, 8, 9]
+}
+
+impl MirInstKind {
+    /// Memory description shared by load/store/fused memory forms.
+    pub fn mem_operand(&self) -> Option<MemOperand> {
+        match self {
+            MirInstKind::Load {
+                base,
+                index,
+                disp,
+                width,
+                signed,
+                ..
+            } => Some(MemOperand::new(*base, *index, *disp, *width, *signed)),
+            MirInstKind::Store {
+                base,
+                index,
+                disp,
+                width,
+                ..
+            } => Some(MemOperand::new(*base, *index, *disp, *width, false)),
+            MirInstKind::AluMem { mem, .. }
+            | MirInstKind::CmpSetMem { mem, .. }
+            | MirInstKind::CmovMem { mem, .. } => Some(*mem),
+            _ => None,
+        }
+    }
+
+    pub fn call_regmask(&self) -> Option<CallRegMask> {
+        match self {
+            MirInstKind::Call { clobbers, .. } => Some(CallRegMask::from_clobbers(clobbers)),
+            _ => None,
+        }
+    }
+
+    /// Unified EFLAGS/implicit-register effect table.  Kept as a standalone
+    /// accessor so verifier, printer and machine passes agree on flag semantics.
+    pub fn flag_effect(&self) -> FlagEffect {
+        use MirInstKind::*;
+        let writes_eflags = matches!(
+            self,
+            CmpSet { .. }
+                | CmpSetMem { .. }
+                | CmovCmp { .. }
+                | OverflowOp { .. }
+                | Alu { .. }
+                | AluMem { .. }
+                | Imul { .. }
+                | Unary { .. }
+                | Shift { .. }
+                | Bswap { .. }
+                | BitScan { .. }
+                | Div { .. }
+                | SetRdxSign { .. }
+                | CallRaw { .. }
+                | Call { .. }
+        );
+        let side_effect = matches!(
+            self,
+            Store { .. }
+                | StoreOutgoing { .. }
+                | SpillStore { .. }
+                | Fence
+                | Div { .. }
+                | CallRaw { .. }
+                | Call { .. }
+                | Load { .. }
+                | SpillLoad { .. }
+        );
+        let pure = matches!(
+            self,
+            Mov { .. }
+                | AddrOf { .. }
+                | StringAddr { .. }
+                | FrameAddr { .. }
+                | Lea { .. }
+                | FloatConst { .. }
+                | Alu { .. }
+                | AluMem { .. }
+                | Unary { .. }
+                | Imul { .. }
+                | Shift { .. }
+                | CmpSet { .. }
+                | CmpSetMem { .. }
+                | CmovMem { .. }
+                | FloatAlu { .. }
+                | FloatNeg { .. }
+                | Bswap { .. }
+                | BitScan { .. }
+                | OverflowOp { .. }
+                | FloatAbs { .. }
+                | FloatRound { .. }
+                | Convert { .. }
+                | Cmov { .. }
+                | CmovCmp { .. }
+                | Select { .. }
+                | Nop
+        );
+        FlagEffect {
+            reads_eflags: matches!(self, Select { .. } | Cmov { .. } | CmovMem { .. }),
+            writes_eflags,
+            may_trap: matches!(self, Div { .. }),
+            side_effect,
+            pure,
+        }
+    }
+
+    /// Mark implicit fixed-register uses/defs and tied two-address defs.
+    pub fn derive_operand_flags(&self) -> OperandFlags {
+        use MirInstKind::*;
+        let tied_def = matches!(
+            self,
+            Alu { .. }
+                | AluMem { .. }
+                | Imul { .. }
+                | Shift { .. }
+                | Unary { .. }
+                | FloatAlu { .. }
+                | FloatNeg { .. }
+                | FloatAbs { .. }
+                | FloatRound { .. }
+                | Bswap { .. }
+                | BitScan { .. }
+        );
+        let implicit =
+            matches!(self, Div { .. } | SetRdxSign { .. } | Call { .. } | CallRaw { .. });
+        let early_clobber = matches!(self, Div { .. });
+        OperandFlags {
+            early_clobber,
+            tied_def,
+            killed: false,
+            dead: false,
+            implicit,
+        }
+    }
+}
+
+/// Replace every explicit register operand in `kind` from `old` to `new`.
+pub(crate) fn replace_reg_in_kind(kind: &mut MirInstKind, old: Reg, new: Reg) {
+    fn r(x: &mut Reg, old: Reg, new: Reg) {
+        if *x == old {
+            *x = new;
+        }
+    }
+    fn v(x: &mut Value, old: Reg, new: Reg) {
+        if let Value::Reg(reg) = x {
+            r(reg, old, new);
+        }
+    }
+    use MirInstKind::*;
+    match kind {
+        Mov { dst, src, .. } => {
+            r(dst, old, new);
+            v(src, old, new);
+        },
+        AddrOf { dst, .. }
+        | StringAddr { dst, .. }
+        | FrameAddr { dst, .. }
+        | FloatConst { dst, .. } => r(dst, old, new),
+        Lea {
+            dst, base, index, ..
+        } => {
+            r(dst, old, new);
+            r(base, old, new);
+            if let Some((i, _)) = index.as_mut() {
+                r(i, old, new);
+            }
+        },
+        Load {
+            dst, base, index, ..
+        } => {
+            r(dst, old, new);
+            r(base, old, new);
+            if let Some((i, _)) = index.as_mut() {
+                r(i, old, new);
+            }
+        },
+        Store {
+            base, index, src, ..
+        } => {
+            r(base, old, new);
+            if let Some((i, _)) = index.as_mut() {
+                r(i, old, new);
+            }
+            v(src, old, new);
+        },
+        AluMem { dst, mem, .. } => {
+            r(dst, old, new);
+            mem.map_regs(&mut |x| r(x, old, new));
+        },
+        CmpSetMem { dst, lhs, mem, .. } => {
+            r(dst, old, new);
+            v(lhs, old, new);
+            mem.map_regs(&mut |x| r(x, old, new));
+        },
+        CmovMem {
+            dst,
+            cond,
+            mem,
+            else_,
+            ..
+        } => {
+            r(dst, old, new);
+            v(cond, old, new);
+            mem.map_regs(&mut |x| r(x, old, new));
+            v(else_, old, new);
+        },
+        Alu { dst, src, .. } | Imul { dst, src, .. } => {
+            r(dst, old, new);
+            v(src, old, new);
+        },
+        Unary { dst, .. }
+        | FloatNeg { dst, .. }
+        | Bswap { dst, .. }
+        | FloatAbs { dst, .. }
+        | FloatRound { dst, .. }
+        | BitScan { dst, .. } => r(dst, old, new),
+        OverflowOp {
+            result,
+            overflow,
+            lhs,
+            rhs,
+            ..
+        } => {
+            r(result, old, new);
+            r(overflow, old, new);
+            v(lhs, old, new);
+            v(rhs, old, new);
+        },
+        Fence => {},
+        Shift { dst, count, .. } => {
+            r(dst, old, new);
+            v(count, old, new);
+        },
+        Div { divisor, .. } => r(divisor, old, new),
+        SetRdxSign { .. } => {},
+        CmpSet { dst, lhs, rhs, .. } => {
+            r(dst, old, new);
+            v(lhs, old, new);
+            v(rhs, old, new);
+        },
+        FloatAlu { dst, src, .. } => {
+            r(dst, old, new);
+            r(src, old, new);
+        },
+        Convert { dst, src, .. } => {
+            r(dst, old, new);
+            v(src, old, new);
+        },
+        Cmov {
+            dst,
+            cond,
+            then_,
+            else_,
+            ..
+        } => {
+            r(dst, old, new);
+            v(cond, old, new);
+            v(then_, old, new);
+            v(else_, old, new);
+        },
+        CmovCmp {
+            dst,
+            lhs,
+            rhs,
+            then_,
+            else_,
+            ..
+        } => {
+            r(dst, old, new);
+            v(lhs, old, new);
+            v(rhs, old, new);
+            v(then_, old, new);
+            v(else_, old, new);
+        },
+        Select {
+            dst,
+            cond,
+            then_,
+            else_,
+        } => {
+            r(dst, old, new);
+            r(cond, old, new);
+            v(then_, old, new);
+            v(else_, old, new);
+        },
+        CallRaw {
+            dst,
+            indirect,
+            args,
+            ..
+        } => {
+            if let Some(d) = dst.as_mut() {
+                r(d, old, new);
+            }
+            if let Some(i) = indirect.as_mut() {
+                r(i, old, new);
+            }
+            for (a, _) in args.iter_mut() {
+                v(a, old, new);
+            }
+        },
+        Call { indirect, .. } => {
+            if let Some(i) = indirect.as_mut() {
+                r(i, old, new);
+            }
+        },
+        StoreOutgoing { src, .. } => v(src, old, new),
+        SpillLoad { dst, .. } => r(dst, old, new),
+        SpillStore { src, .. } => v(src, old, new),
+        Nop => {},
+    }
 }
 
 /// Compare condition code for ordered/unsigned/signed predicates.

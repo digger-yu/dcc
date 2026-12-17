@@ -866,6 +866,75 @@ pub(crate) fn rename_operand(o: &mut Operand, map: &HashMap<String, SsaVar>) {
     }
 }
 
+pub(crate) fn map_operand_var_mut(o: &mut Operand, f: &mut dyn FnMut(&mut SsaVar)) {
+    if let Operand::Var(v) = o {
+        f(v);
+    }
+}
+
+pub(crate) fn map_kind_vars_mut(k: &mut InstKind, f: &mut dyn FnMut(&mut SsaVar)) {
+    match k {
+        InstKind::VaArg { ap, .. } => map_operand_var_mut(ap, f),
+        InstKind::Bin { l, r, .. } => {
+            map_operand_var_mut(l, f);
+            map_operand_var_mut(r, f);
+        },
+        InstKind::Un { e, .. } | InstKind::Cast { e, .. } => map_operand_var_mut(e, f),
+        InstKind::AddrOf { .. } => {},
+        InstKind::Load { e, .. } => map_operand_var_mut(e, f),
+        InstKind::Store { e, src, .. } => {
+            map_operand_var_mut(e, f);
+            map_operand_var_mut(src, f);
+        },
+        InstKind::IndexLoad { arr, idx, .. } | InstKind::IndexAddr { arr, idx, .. } => {
+            map_operand_var_mut(arr, f);
+            map_operand_var_mut(idx, f);
+        },
+        InstKind::IndexStore { arr, idx, src, .. } => {
+            map_operand_var_mut(arr, f);
+            map_operand_var_mut(idx, f);
+            map_operand_var_mut(src, f);
+        },
+        InstKind::Call { callee, args, .. } | InstKind::Invoke { callee, args, .. } => {
+            map_operand_var_mut(callee, f);
+            for a in args {
+                map_operand_var_mut(a, f);
+            }
+        },
+        InstKind::MemberLoad { obj, .. } | InstKind::MemberAddr { obj, .. } => {
+            map_operand_var_mut(obj, f)
+        },
+        InstKind::MemberStore { obj, src, .. } => {
+            map_operand_var_mut(obj, f);
+            map_operand_var_mut(src, f);
+        },
+        InstKind::Select {
+            cond, then_, else_, ..
+        } => {
+            map_operand_var_mut(cond, f);
+            map_operand_var_mut(then_, f);
+            map_operand_var_mut(else_, f);
+        },
+        InstKind::InlineAsm { inputs, .. } => {
+            for i in inputs {
+                map_operand_var_mut(i, f);
+            }
+        },
+        InstKind::PreservedDecl { .. } => {},
+        InstKind::EhLandingPad { selector } => f(selector),
+    }
+}
+
+pub(crate) fn map_term_vars_mut(t: &mut Terminator, f: &mut dyn FnMut(&mut SsaVar)) {
+    match t {
+        Terminator::Ret { val: Some(v) } => map_operand_var_mut(v, f),
+        Terminator::Ret { val: None } | Terminator::Unreachable | Terminator::Jump(_) => {},
+        Terminator::Branch { cond, .. } => map_operand_var_mut(cond, f),
+        Terminator::SwitchTable { idx, .. } => map_operand_var_mut(idx, f),
+        Terminator::Dispatch { target, .. } => map_operand_var_mut(target, f),
+    }
+}
+
 /// 穷举: 新增 `InstKind` 形态时本函数编译失败, 强制同步。
 pub(crate) fn rename_kind_uses(k: &mut InstKind, map: &HashMap<String, SsaVar>) {
     match k {
@@ -959,9 +1028,16 @@ pub(crate) fn rename_uses_in(
         return;
     }
     for bb in func.blocks.values_mut() {
-        if !blocks.contains(&bb.name) {
-            continue;
+        let in_scope = blocks.contains(&bb.name);
+        if in_scope {
+            for inst in &mut bb.insts {
+                rename_kind_uses(&mut inst.kind, map);
+            }
+            rename_term_uses(&mut bb.term, map);
         }
+        // Phi incoming values are uses on the predecessor edge: the
+        // predecessor's end point decides whether the rename applies, even
+        // when the phi's destination block is outside the dominated scope.
         for phi in &mut bb.phis {
             for (v, pred) in &mut phi.incoming {
                 if blocks.contains(pred) {
@@ -969,10 +1045,6 @@ pub(crate) fn rename_uses_in(
                 }
             }
         }
-        for inst in &mut bb.insts {
-            rename_kind_uses(&mut inst.kind, map);
-        }
-        rename_term_uses(&mut bb.term, map);
     }
 }
 

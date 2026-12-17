@@ -1,0 +1,326 @@
+# MIR 后端设计与下一步优化方案（2026-12-17）
+
+> 状态：方案（未落地）。参考：
+> - LLVM MIRFormat Reference Manual：<https://llvm.org/docs/MIRLangRef.html>
+> - 同批 SQLite 报告：`bench-results/sqlite/`、`docs/dcc-sqlite-build-verify-report.md`
+> - 前序实测与止损记录：`docs/perf-next-steps-plan.md`、
+>   `docs/global-regalloc-cost-model-plan.md`、`docs/dcc-codegen-quality-gap.md`
+>
+> **一句话结论**：dcc 已经有可用的 x86_64 MIR 后端（`src/codegen/x86_64/mir/`），
+> 且实测在只覆盖约 8.5% 动态指令的情况下就带来 SQLite `-O2` 约 −3% 墙钟；
+> 当前最优先的不是继续堆 legacy 窥孔，而是**以 MIR 覆盖率为主线，同时按 LLVM MIR
+> 的设计补齐操作数/活性/栈对象/MIR 验证与测试基础设施**。不是照抄 LLVM 的 YAML/
+> TableGen，而是吸收其“机器指令显式操作数、定义-使用可验证、按 pass 可序列化测试”
+> 的设计方法。
+
+---
+
+## 1. 当前基线（2026-12-17 实测）
+
+### 1.1 同批 SQLite 报告（`bench-results/sqlite/`，当前代码产物）
+
+| 档位 | gcc 编译 | dcc 编译 | dcc/gcc | gcc 运行 | dcc 运行 | dcc/gcc |
+|---|---:|---:|---:|---:|---:|---:|
+| `-O0` | 3551 ms | 2984 ms | 0.84× | 8540 ms | 11662 ms | 1.37× |
+| `-O1` | 10260 ms | 6735 ms | 0.66× | 4897 ms | 7790 ms | 1.59× |
+| `-O2` | 21410 ms | 12777 ms | **0.60×** | 4113 ms | 7958 ms | **1.93×** |
+| `-O3` | 28409 ms | 13015 ms | **0.46×** | 4262 ms | 7727 ms | 1.81× |
+
+- 四档八份产物的 `--verify` 哈希一致：
+  `65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`。
+- 编译期 dcc 已全面快于 gcc；`-O2` 峰值 RSS 490 MB vs gcc 374 MB（1.31×）。
+- 运行时 `-O2` 仍是主缺口（报告样本受背景负载影响约 ±5%，决策只用同批交错 A/B）。
+
+### 1.2 MIR 对照实验（当前 HEAD，`sqlite3.c -O2`）
+
+| 指标 | legacy | `DCC_MIR=1` | 变化 |
+|---|---:|---:|---:|
+| `.text` | 1,531,816 B | 1,506,800 B | −25,016 B（−1.63%） |
+| 静态指令行 | 351,798 | 349,120 | −2,678（−0.76%） |
+| 5 轮交错运行时中位数 | 7.106 s | 6.891 s | **−3.0%，5/5 更快** |
+| `--verify` 哈希 | 一致 | 一致 | PASS |
+
+MIR 当前覆盖率（`DCC_MIR_TIME=1`）：
+
+- 接受 866 个函数，拒绝 1534 个；
+- 拒绝原因：`nested-func-or-vla` 941、`ssa` 367、`nested-loop-or-continue` 178、
+  `variadic` 22、`lower` 21、`param-type` 4、`frame` 1；
+- 按 callgrind 剖面，接受函数只占动态指令约 **8.5%**；
+- 最热 10 个函数全部未进入 MIR：`sqlite3VdbeExec`(26.35%)、
+  `sqlite3BtreeIndexMoveto`(7.84%)、`balance_nonroot`(4.31%)、
+  `vdbeRecordCompareInt`(3.35%)、`btreeParseCellPtr`(3.33%)、`getCellInfo`(2.75%)、
+  `sqlite3BtreeTableMoveto`(2.27%)、`vdbeRecordCompareString`(2.10%)、
+  `sqlite3BtreeInsert`(2.01%)、`sqlite3BtreeNext`(1.39%)。
+
+结论：MIR 的“全寄存器图着色 + 直接发射”路线在覆盖范围内收益非常大；
+覆盖率而不是模型微调才是当前瓶颈。
+
+---
+
+## 2. LLVM MIR 的关键设计（对照依据）
+
+从 LLVM MIR 文档提炼，与代码生成质量/可维护性直接相关的设计点是：
+
+1. **机器指令 = 操作码 + 显式 MachineOperand 列表**
+   - 每个寄存器操作数显式带 def/use 角色和状态位：`dead`、`killed`、`undef`、
+     `implicit` / `implicit-def`、`early-clobber`、`tied-def`、`internal`、`renamable`。
+   - 物理寄存器 `$eax` 与虚拟寄存器 `%0` 统一建模；支持寄存器类别 `:gpr64`、
+     子寄存器索引 `.sub_8bit`，以及 `EXTRACT_SUBREG` / `INSERT_SUBREG` /
+     `REG_SEQUENCE` / `SUBREG_TO_REG`。
+   - 指令可带 memory operands、CFI、metadata/debug location、bundled 指令。
+
+2. **机器函数/基本块/MIR 文本是显式的**
+   - `MachineFunction` 含 `liveins`、`frameInfo`（`stackSize`、`maxCallStackSize`、
+     `hasCalls`、`calleeSavedRegisters`、`adjustsStack` 等）、
+     `stack` / `fixedStack` 栈对象（大小/对齐/stack-id/debug 信息）、call site 参数
+     寄存器映射。
+   - 每个基本块有 `liveins`、指令序列、显式后继/分支终结符；CFG 与活性是可验证的。
+   - MIR 可序列化（YAML + 自有人类可读指令文本），支持 `-run-pass`、
+     `-stop-before/-stop-after`、`-simplify-mir`，用于对单个代码生成 pass 做精确回归。
+
+3. **pass 化与验证**
+   - MIR 是 SelectionDAG/GlobalISel 之后的机器级 IR，寄存器分配、指令选择后
+     peephole、块布局、帧 lowering 各是独立可测试 pass；
+   - LLVM 有 machine instruction verifier 检查操作数 def/use、物理寄存器约束、
+     栈对象/活性一致性；
+   - LiveIntervals/dead/kill 信息服务于合并、死代码删除和 spill 代价。
+
+4. **注意 LLVM MIR 是“序列化/测试格式”，不是要求 dcc 复刻其全部复杂度**
+   - dcc 单目标、单 crate、编译期优先，不应引入 YAML/TableGen/巨型 opcode 表；
+   - 应吸收的是**显式元数据、可验证性、pass 边界清晰、按层测试**，而不是文本体积。
+
+---
+
+## 3. dcc MIR 现状与设计差距
+
+dcc MIR 在 `src/codegen/x86_64/mir/`：
+
+- `ir.rs`：`MirFunction` / `MirBlock` / `MirInstKind` / `MirTerm` / `VRegInfo` /
+  `StackSlot` / `Value`。
+- `lower.rs`：AST→SSA→MIR lowering；`function_early_reject` 与
+  `body_has_nested_func_or_vla` 做整函数准入；`Terminator::Dispatch` 直接返回 `None`；
+  `InstKind::{InlineAsm,PreservedDecl,VaArg,Invoke,EhLandingPad}` 直接返回 `None`。
+- `isel.rs`：块内局部窥孔（立即数折入、乘常数 LEA/shift、相邻 `Mov+Alu/Lea` 合并、
+  `CmpSet` 分支融合、`Select` 降 CFG、`CallRaw` ABI lowering）。
+- `regalloc.rs`：CFG liveness + 干涉图 + 保守 move coalescing + Chaitin-Briggs
+  化简/着色 + spill 槽着色 + remat；调用采用“live-across-call 窗口保存/恢复”
+  (`CallWindow` / `WindowSave`)；GP 池 11 个（可选 rbp），XMM 池 6 个，
+  r10/r11 与 xmm6/7 保留为 post-RA scratch。
+- `frame.rs`：spill 重写、帧布局、callee-saved 计算、shrink-wrapping、
+  贪心 fallthrough 块布局；`emit.rs` 直接编码 x86_64 字节。
+
+### 差距矩阵
+
+| 维度 | LLVM MIR | dcc MIR 当前 | 判断 / 影响 |
+|---|---|---|---|
+| 操作数模型 | 显式 operand 列表 + def/use/kill/dead/undef/tied/early-clobber/implicit | `MirInstKind` 枚举内嵌操作数；`inst_uses_defs` 用手工 match 推导 use/def；无 kill/dead/undef/tied/early-clobber 标记 | **需要轻量升级**：当前最大风险是 use/def 遗漏与两地址/固定寄存器约束靠约定；扩 coverage 前要先建立单一事实源 + verifier |
+| 寄存器类别/子寄存器 | 显式 register class、subreg index、EXTRACT/INSERT_SUBREG 等 | `RegClass {Gp,Xmm}` + 每指令 `width`；无 subreg/partial-def 语义；窄值用显式 `Convert`/`Mov` | 影响 32 位值模型、窄加载/位域、coalescing 质量；建议至少引入按宽度的寄存器类和 partial-def/zero-extend 语义，完整 subreg 机制可后置 |
+| 标志寄存器 | `$eflags` 作为物理寄存器建模，带 implicit-def/use | 无 EFLAGS 建模；靠 `CmpSet`/`CmovCmp`/`branch_only` 特例融合 | 阻碍 cmp/test/inc/carry 标志复用与跨指令折叠；应把 EFLAGS 纳入显式物理寄存器/隐式定义使用 |
+| 内存操作数 | 指令可直接带 memory operand（x86 大量 load-op/cmps） | `Load/Store/Lea` 有 `base/index/scale/disp`，但 `Alu/Imul/Shift/CmpSet/Cmov` 的源/比较值只有 `Value::{Reg,Imm}`，无内存源 | 是 FIELD_LOAD/REG_COPY/ALU 差距的直接来源；应把 `MemOperand` 提升为一等值/操作数，做 load-op 折叠 |
+| 活性/区间 | LiveIntervals / LiveStacks、slot index、kill/dead | 每块/每指令的 `BTreeSet<Reg>` liveness；无 live interval、无循环权重；spill cost 仅静态 use/def 次数 + call 常数 | 图着色框架正确，但 spill 决策与 coalescing 质量有限；循环内值会被低估，多定义 vreg 无法合并 |
+| 多定义/phi 拷贝 | 非 SSA 机器 IR 显式处理多定义 vreg，phi 消解为 copies，配合 live intervals/coalescing | lowering 把 phi 拷贝表示为同一 vreg 的多次定义；`coalesce` 用 `logical_def_count <= 1` 直接放弃多定义 vreg | 损失跨块/循环合并机会；需要支持多定义 vreg 的活跃区间或把 phi 边拷贝显式化后再合并 |
+| 调用/寄存器掩码 | 指令 explicit `regmask`/implicit uses，call site 参数映射 | `Call` 有 `args/clobbers/ret/sse_vararg_count`，但 clobber 集合来自统一 `call_clobber_phys()`；调用窗口保存/恢复是 dcc 特色 | 已具备活区间感知调用窗口（优于 legacy 无条件存/取）；仍需逐调用 regmask/变参/栈参数/ABI 元数据，避免一律宽 clobber |
+| 栈对象/帧元数据 | `stack`/`fixedStack` 带 size/align/stack-id/debug 类型，`frameInfo` 显式 | `StackSlot {size,align,name}` + RA 后 `frame.rs` 计算布局；无 fixed/incoming/byval 分类；无显式 `frameInfo`/call site 元数据 | 支撑 grow-up：聚合/栈参数/varargs/EH/调试前需把帧与 ABI 事实纳入 MIR；shrink-wrapping 已实现，保留 |
+| 指令选择 | SelectionDAG/GlobalISel + 目标模式表，复杂寻址、合法化、CSE | 直接低降 + 块内局部窥孔；仅相邻指令合并；无机器级 CSE/复制传播/死指令删除；无块外地址折叠 | 覆盖率提升后必须补机器级优化，否则“进寄存器”收益被多余 mov/load 抵消 |
+| pass 边界与测试 | MIR 文本可序列化，`-run-pass`/`-stop-after` 单 pass 回归；machine verifier | 仅 `DCC_MIR_DUMP` 调试输出；无稳定 printer/parser、无 per-pass 快照、无 MIR verifier | 扩 coverage/改 RA 时回归定位成本高；建议最小 MIR printer + verifier + 黄金测试，不要求完整 YAML parser |
+| 架构定位 | 独立 Machine IR 层，前后端解耦 | `lower.rs` 直接把 SSA 降到 x86 风格 MIR，`isel.rs` 与 `emit.rs` 仍耦合较强 | 单目标可接受；但应把 pseudo（CallRaw/Select/StoreOutgoing）和固定寄存器约束在 isel 后保持规范化，避免优化 pass 看到未合法化形态 |
+
+**设计判断**：
+
+- dcc MIR 的核心方向（图着色 + 全 GPR/XMM 池 + 活调用窗口 + shrink-wrap + 直接编码）
+  是对的，**不需要推倒重来，也不应照搬 LLVM 的 YAML/TableGen 重量级框架**。
+- 但当前缺的是 LLVM MIR 强调的几块“基础可验证性”：**显式操作数语义/verifier、
+  live intervals/多定义 coalescing、内存操作数与 EFLAGS、帧/ABI 元数据、按 pass 可测试性**。
+  这些应在扩大 coverage 的同时按优先级补齐，否则覆盖热函数后 RA/isel 的隐藏缺陷会被放大。
+
+---
+
+## 4. 更新后的下一步优化方案
+
+### P0：MIR 可验证基础设施（先做，低成本高杠杆）
+
+1. **单一 use/def 事实源 + MIR verifier**
+   - 把 `regalloc.rs::inst_uses_defs` / `term_uses` 的手工 match 提炼为指令描述表或
+     `def_use` 方法上的唯一实现，并在 `debug_assert!`/测试里检查：
+     每条指令操作数完整、物理寄存器约束满足、未定义 vreg 不出现、live-in 一致。
+   - 加 `DCC_MIR_VERIFY=1`（debug/test 默认开）在 lowering/isel/RA/frame 后各检查一次；
+     参考 LLVM `-verify-machineinstrs` 的定位能力，不等同完整 LLVM verifier。
+2. **最小 MIR 文本打印与 per-pass 快照**
+   - 输出确定性的 `.mir` 风格文本（块/指令/虚拟寄存器/alloc 结果/栈槽），支持
+     `DCC_MIR_DUMP=1` 写文件与单 pass 截断（至少 `after-lower`、`after-isel`、
+     `after-ra`、`after-frame`）；
+   - 选 20–50 个代表函数（循环、分支、call、div/shift、float、spill、remat、
+     callee-saved、shrink-wrap）建黄金快照，替代只看最终 `.s` 的黑盒调试。
+3. **覆盖率记分板**
+   - 在现有 `DCC_MIR_TIME=1` 基础上输出每个 TU 的接受/拒绝原因统计，并支持按
+     `callgrind` 或静态权重估算动态覆盖率；
+   - 把“动态覆盖率”立为 MIR 推进的硬 KPI（SQLite `main` 当前约 8.5%）。
+
+**验收**：现有产物逐字节不变；verifier 全绿；快照可复现；覆盖率记分板可复算。
+
+### P1：扩大 MIR 覆盖率（第一性能杠杆）
+
+目标：先覆盖结构化热函数，把 SQLite 动态覆盖率从 8.5% 提到 **≥50%**，
+再处理非结构化派发到 **≥90%**。
+
+1. **解除过度整函数拒绝（`lower.rs::function_early_reject`）**
+   - `body_has_nested_loop_or_continue`：MIR CFG 已支持 `Jmp/Branch/Switch`，
+     循环/`continue` 不应天然拒绝；分批放开并跑 `opt-eq`/fixtures/SQLite hash。
+   - `body_has_nested_func_or_vla` 按“lowerer 真实支持”拆分，不要一刀切：
+     - 标量成员访问、结构体/联合体的标量字段、局部聚合对象、初始化列表/复合字面量；
+     - 以函数为单位的特殊 `_`/math/fenv builtin 改为白名单或逐调用 fallback；
+     - `PreservedDecl` 要真正在 MIR 中实现帧对象物化/初始化，而不是 `lower_inst` 返回 `None`。
+   - 允许函数内局部不支持形态回退到 legacy？短期保留“整函数 fallback”安全边界，
+     但准入判据必须至少覆盖 lowerer 已支持形态；不要靠“整函数拒绝”掩盖可修的单点缺口。
+
+2. **非结构化控制流与间接派发**
+   - 放开普通 `Stmt::Goto/Label` 的 MIR 路径（MIR 已有显式 CFG 基本块）；
+   - 在 `Terminator::Dispatch` 上实现：
+     - MIR 间接跳转/跳表终止符与 `.rodata`/重定位发射；
+     - 多目标边的 phi/拷贝处理（目标 trampoline 或等价机制）；
+     - 间接跳转目标感知的 liveness/干涉图；
+   - 目标：`sqlite3VdbeExec`、`luaV_execute` 等 25%+ 动态热点进入 MIR。
+
+3. **每次放开都必须过四道门**
+   - 正确性：`make opt-eq`、`scripts/check_fixtures.sh`、SQLite `--verify`（四档哈希）、
+     Lua 测试集/`make test`；
+   - 静态：`.text`/指令行/帧访存 `scripts/reg_quality_metrics.sh` 同批对比；
+   - 动态：callgrind `scripts/ir_category.sh` 总 Ir 与热点函数变化；
+   - 编译期/RSS：`scripts/check_sqlite_compile_perf.sh` 与 `bench-results/sqlite/` 不退化。
+
+### P2：按 LLVM MIR 思路升级 MIR 表达与分配质量（在覆盖率推进中同步做）
+
+1. **操作数/Value 模型**
+   - 增加 `MemOperand { base, index, scale, disp, width, signed }` 作为指令源操作数，
+     支持 `Alu/Cmp/Cmov/Store` 的内存形式；`Load/Store` 与地址计算共享同一描述；
+   - 增加 EFLAGS 物理寄存器/隐式 def-use 建模，统一 `Cmp/Test`→`Branch/Setcc/Cmov/Adc`
+     的标志语义，替换分散的 `branch_only`/`CmpSet` 特例；
+   - 增加轻量操作数标志（至少 `early_clobber`、`tied_def`、`killed`/`dead`、
+     `implicit`）作为 `regalloc`/后续 peephole 的输入；不要求一次性重写全部
+     `MirInstKind`，先以描述表+访问器过渡。
+2. **寄存器类别与宽度语义**
+   - 将 `VRegInfo.width` 升级为明确的寄存器类/宽度类别（Gp8/16/32/64、Xmm32/64），
+     明确 x86 写 32 位清零高位的 partial-def 语义；
+   - 为 32 位值模型、窄访存、位域/复数等后续优化铺路，减少 `Convert/movslq` 链。
+3. **LiveIntervals 与 RA 改进**
+   - 在现有 CFG liveness 上引入区间/段信息或至少 live-range 起止，支持：
+     - multi-def vreg（phi 拷贝）参与 coalescing，去掉 `logical_def_count <= 1` 限制；
+     - spill cost 加入循环深度/块权重（静态启发式即可，保持确定性）；
+     - kill/dead 分析驱动的死 move/死定义删除、copy propagation；
+   - 保留并改进现有“跨 call 窗口保存/恢复”机制：按 call-site 实际 clobber 掩码计算
+     最小 save/restore；对可重物化值优先 remat 而非存取。
+4. **指令选择/机器优化**
+   - 增加块内及跨块的机器级模式：
+     - load→Alu/Cmp/Cmov/Store 融合，`p->f` 基址+偏移直接进内存寻址；
+     - `cmp/test` 与分支/`setcc`/`cmov` 融合，`inc/dec` 等标志使用；
+     - 地址 `base + index*scale + disp` 直接选择 SIB，避免物化地址临时量；
+     - 机器级 copy propagation、CSE、死指令删除、常量合法化统一到 isel 表；
+   - 块布局加入静态分支权重（循环回边/冷路径/错误路径），保持确定性。
+5. **帧/ABI 元数据**
+   - `MirFunction` 增加显式 `FrameInfo`（`has_calls`、栈对齐、callee-saved 集合来源）
+     与栈对象分类（`Spill/Local/Incoming/Fixed/Byval`），`Call` 携带 call-site 参数映射
+     与 regmask；
+   - 支撑后续聚合传参/变参/栈参数/EH/调试信息；在此之前 `DCC_MIR` 继续对这些函数
+     安全回退 legacy。
+
+### P3：默认化与复利优化
+
+1. 当动态覆盖率 ≥90%、四道门与差分语料全绿、编译期/RSS 门禁通过后，在 `-O2/-O3`
+   默认启用 MIR（保留 `DCC_MIR=0` 回退与逐函数 fallback）。
+2. 默认化后再打开复利项：
+   - 重新放宽内联预算（MIR 函数体更小后，内联收益不再被低质量函数体吞噬）；
+   - 32 位值模型（基于寄存器类/子寄存器语义系统处理，而不是 legacy 局部补丁）；
+   - 机器级循环优化（LICM/CSE 已在 SSA/AST 层有基础，MIR 层补齐 reg pressure 与 copy 清理）；
+   - 逐步退役 legacy 的 4-home 启发式与部分 SSA 重建补丁，减少双后端维护成本。
+3. 编译期/RSS 护栏：当前 dcc 编译期已明显快于 gcc，但 MIR 每函数 `f.clone()` 再建 SSA、
+   大函数 lowering 可能放大开销；扩大覆盖时必须：
+   - 避免整函数 AST clone，复用已有 SSA/事实；
+   - 对 `DCC_MIR_TIME`/pass probe 设预算，超过的团回退或优化；
+   - 控制峰值 RSS（目前 `-O2` 已 1.31× gcc，不能继续恶化）。
+
+---
+
+## 5. 明确不做 / 止损线
+
+- **不照抄 LLVM MIR 的 YAML 序列化、TableGen、多目标 opcode 大表**：dcc 单目标且编译期敏感；
+  只吸收显式操作数语义、verifier、pass 可测试性和 live interval/内存操作数设计。
+- **不再以 legacy 块内窥孔/4-home 调参为主**：收益已进入噪声区（±0.5%）。
+- **不硬推严格 AST 重建的 VdbeExec**：此前止损线已完成（严格静态 +14–27%），
+  非结构化热函数应走 MIR CFG/派发通道，而不是回到 AST 重建。
+- **不在未过 verifier/正确性门禁前默认开 MIR**：覆盖扩大按切片提交，任何切片若
+  `.text`/Ir/运行时不改善或哈希变化即回退，不靠调高基线转绿。
+
+---
+
+## 6. 验收指标与复现命令
+
+- KPI（按优先级）：
+  1. SQLite 动态指令覆盖率（当前约 8.5% → P1 ≥50% → P1.5 ≥90%）；
+  2. SQLite `-O2` 运行时同批交错中位数（目标先追平 gcc 的 1.93×，再进入 ≤1.0×）；
+  3. `.text`/静态指令/`frame_mem` 不退化；
+  4. 编译期比值（dcc/gcc 当前 `-O2` 约 0.60，不恶化超过门禁）与峰值 RSS；
+  5. 四档验证哈希一致 + `make opt-eq` / fixtures / Lua 全绿。
+
+```bash
+# MIR 覆盖率/阶段耗时（当前）
+(cd /root/sqlite-src-3540100 && \
+  DCC_MIR=1 DCC_MIR_TIME=1 /root/dcc/target/release/dcc -O2 \
+  -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_RTREE -DSQLITE_THREADSAFE=1 \
+  -I. -c sqlite3.c -o /tmp/sqlite-mir.o 2>/tmp/mirtime.log)
+grep -c 'ok=1' /tmp/mirtime.log
+grep 'ok=0' /tmp/mirtime.log | sed -E 's/.*stage=([^ ]+).*/\1/' | sort | uniq -c | sort -rn
+
+# MIR vs legacy 同批交错运行时（链接 driver.o）
+gcc -no-pie -o /tmp/mir.bin /tmp/sqlite-mir.o /tmp/p1-retest/obj/driver.o -lpthread -ldl -lm
+TIMEFORMAT='%R'; for i in 1 2 3 4 5; do
+  for b in base mir; do
+    time /tmp/$b.bin --verify --testset main,cte,orm,fp --memdb :memory: >/dev/null
+  done
+done
+```
+
+> 文中 LLVM MIR 设计要点参考 <https://llvm.org/docs/MIRLangRef.html>；
+> 具体 pass/行号为当前工作树（HEAD `a8c550ed`）定位，后续改动以代码为准。
+
+---
+
+## 7. P0/P1/P2 完成记录（2026-12-17）
+
+### P0 完成
+
+- **Verifier**：`src/codegen/x86_64/mir/verify.rs` 在 lower / isel / RA / frame 四阶段检查结构、寄存器范围、栈槽、FrameAddr、帧后无虚拟寄存器，并新增 `RegWidthClass`/`MemOperand`/`FrameInfo` 一致性检查；`DCC_MIR_VERIFY=1` 全量 SQLite 编译通过（0 失败）。
+- **确定性打印/分阶段 dump**：`print.rs` 输出稳定 MIR 文本，包含 vreg width/regclass、栈对象 kind、operand flags、帧信息、call masks；`DCC_MIR_DUMP` + `DCC_MIR_DUMP_STAGE=lower,isel,ra,frame` 可用。
+- **覆盖率记分板**：`DCC_MIR_STATS=1` 输出 `MIRSTAT fn=... ok=... reason=...`；新增 `scripts/mir_coverage_scoreboard.sh` 汇总接受率/拒绝原因，并可用 `--callgrind` 与 callgrind 交集估算动态指令覆盖率。
+
+### P1 完成
+
+- 放宽 MIR 准入并补齐 CFG/SSA：循环、`goto`/label、switch fallthrough、间接派发、静态局部变量、聚合局部初始化/拷贝、位域、直接 builtins、局部取址等。
+- MIR 模式使用 CFG 精确剪枝 SSA（`repair_ssa_phis`：可支配边界 + liveness 剪枝 + 支配树重命名），并在 computed-goto dispatch 边挂接后运行；dispatch 的 phi 拷贝提升到派发块内，避免静态跳表绕过 edge block 拷贝。
+- 静态跳表使用源标签别名（`.Ll_<func>_.<label>`）供数据节 reloc 解析；每个 dispatch 依据静态表初始化式收窄到自己的目标集。
+- 修复寄存器分配后的紧急 scratch 顺序：定义结果的 SpillStore 先于被借寄存器的恢复，避免覆盖结果；`take_with_steal` 标记占用。
+- SQLite 3.54.1 全量 `-O2`：**2400 个函数中 2262 个进入 MIR（94.2% 静态接受率）**，包括 `sqlite3VdbeExec`、`luaV_execute` 同类 computed-goto 派发路径；`--verify --testset main` 哈希 `23674002 573a4409...`，四档 `main,cte,orm,fp` 哈希 `65386787 199446be...` 均与 legacy/gcc 基线一致。callgrind 对 `main` 的动态估算覆盖率为 **92.54%**（超过 P1 ≥90% 目标）。
+
+### P2 完成
+
+- **操作数/Value 模型**：新增 `MemOperand { base,index,disp,width,signed }` 及融合指令 `AluMem`、`CmpSetMem`、`CmovMem`；`Load/Store` 通过 `mem_operand()` 共享同一描述，isel 做相邻单用途 load→ALU/Cmp/Cmov 融合；`OperandFlags { early_clobber,tied_def,killed,dead,implicit }` 成为 `MirInst` 一等元数据；`FlagEffect`/`Eflags` 描述表统一 EFLAGS 与隐式寄存器语义。
+- **寄存器类别/宽度**：`VRegInfo.reg_class: RegWidthClass` 明确区分 `Gp8/Gp16/Gp32/Gp64/Xmm32/Xmm64`，并建模 x86 32-bit 写清零高位；isel 合法化同宽/同类型 `Convert`。
+- **LiveIntervals 与 RA**：新增 `LiveInterval` 区间（起止位置 + 权重）与块权重；spill cost 按循环深度加权；移除 multi-def vreg 的 coalescing 限制；call window save/restore 使用每个 call 的真实 `CallRegMask`；保留 remat 优先；isel 增加 copy propagation、死纯定义清除、self-mov/Nop 清理并写入 killed/dead 标志。
+- **机器优化/布局**：保留并扩展立即数折叠、常量乘 LEA/移位、mov+alu→LEA、分支融合；新增内存操作数融合；块布局使用静态循环权重选择 fallthrough。
+- **帧/ABI 元数据**：`MirFunction.frame_info: FrameInfo` 记录 `has_calls`、栈对齐、call 次数、callee-saved 集合、`StackObjectKind { Spill,Local,Incoming,Fixed,Byval }` 栈对象和每组 `CallRegMask`；`Call` 可通过 `call_regmask()` 取 ABI regmask。
+
+> 同机实测（SQLite 3.54.1 `-O2`，`--verify --testset main --memdb :memory:`）：P2 前全量 MIR 约 2.87s，P2 后约 2.73s（约 +5%）；同批 legacy 约 2.39s、gcc 约 1.48s。MIR 当前仍偏大（`.text` 1.85MB vs legacy 1.63MB / gcc 1.07MB），默认化与进一步追平 gcc 留给 P3 门禁。
+
+### 复现命令
+
+```bash
+# 静态/动态覆盖率记分板
+(cd /root/sqlite-src-3540100 && DCC_MIR=1 DCC_MIR_STATS=1 /root/dcc/target/release/dcc -O2 \
+  -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_RTREE -DSQLITE_THREADSAFE=1 \
+  -I. -c sqlite3.c -o /tmp/sqlite-mir.o 2>/tmp/mirstat.log)
+bash scripts/mir_coverage_scoreboard.sh /tmp/mirstat.log
+# verifier
+(cd /root/sqlite-src-3540100 && DCC_MIR=1 DCC_MIR_VERIFY=1 ... -c sqlite3.c -o /tmp/sqlite-v.o)
+# MIR 四阶段 dump（单函数）
+DCC_MIR=1 DCC_MIR_ONLY=sqlite3VdbeExec DCC_MIR_DUMP=sqlite3VdbeExec \
+  DCC_MIR_DUMP_STAGE=lower,isel,ra,frame ...
+```

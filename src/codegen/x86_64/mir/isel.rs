@@ -33,7 +33,383 @@ pub(crate) fn select(mir: &mut MirFunction, _frame_pointer: bool) {
     lower_selects(mir);
     lower_calls(mir);
     select_instructions(mir);
+    cleanup_machine(mir);
     mark_branch_only_cmps(mir);
+    fuse_memory_ops(mir);
+    finalize_operand_flags(mir);
+}
+
+fn reg_use_def_counts(
+    mir: &MirFunction,
+) -> (std::collections::HashMap<Reg, usize>, std::collections::HashMap<Reg, usize>) {
+    let mut uses = std::collections::HashMap::new();
+    let mut defs = std::collections::HashMap::new();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            let (u, d) = super::regalloc::inst_uses_defs(mir, inst);
+            for r in u {
+                *uses.entry(r).or_insert(0) += 1;
+            }
+            for r in d {
+                *defs.entry(r).or_insert(0) += 1;
+            }
+        }
+        match &bb.term {
+            MirTerm::Branch { cond, .. } => {
+                *uses.entry(*cond).or_insert(0) += 1;
+            },
+            MirTerm::Ret {
+                val: Some(Value::Reg(r)),
+                ..
+            } => {
+                *uses.entry(*r).or_insert(0) += 1;
+            },
+            MirTerm::IndirectJump { target, .. } => {
+                *uses.entry(*target).or_insert(0) += 1;
+            },
+            _ => {},
+        }
+    }
+    (uses, defs)
+}
+
+/// Machine-level cleanup pass: no-op Convert legalisation, self-move removal,
+/// conservative single-use copy propagation, and dead pure-def elimination.
+/// All rewrites are block-local and only touch value registers, never memory
+/// or ABI-visible side effects.
+fn cleanup_machine(mir: &mut MirFunction) {
+    // 1. Legalise identical-type Convert to plain Mov; remove self-moves.
+    for bb in &mut mir.blocks {
+        let mut insts = std::mem::take(&mut bb.insts);
+        for inst in &mut insts {
+            if let MirInstKind::Convert { dst, src, from, to } = &inst.kind {
+                if from == to {
+                    inst.kind = MirInstKind::Mov {
+                        dst: *dst,
+                        src: src.clone(),
+                        width: to.width.max(4),
+                    };
+                    inst.remat = None;
+                }
+            }
+        }
+        insts.retain(|inst| {
+            !matches!(
+                inst.kind,
+                MirInstKind::Mov {
+                    dst,
+                    src: Value::Reg(s),
+                    ..
+                } if dst == s
+            ) && !matches!(inst.kind, MirInstKind::Nop)
+        });
+        bb.insts = insts;
+    }
+    // 2. Adjacent single-use copy propagation.
+    let (uses, defs) = reg_use_def_counts(mir);
+    let vreg_meta: Vec<(u8, RegClass)> = mir.vregs.iter().map(|v| (v.width, v.class)).collect();
+    for bb in &mut mir.blocks {
+        let mut insts = std::mem::take(&mut bb.insts);
+        let mut i = 0usize;
+        while i < insts.len() {
+            if let MirInstKind::Mov {
+                dst: Reg::Virt(d),
+                src: Value::Reg(Reg::Virt(s)),
+                width,
+            } = insts[i].kind
+            {
+                if d != s
+                    && i + 1 < insts.len()
+                    && uses.get(&Reg::Virt(d)).copied().unwrap_or(0) == 1
+                    && defs.get(&Reg::Virt(d)).copied().unwrap_or(0) == 1
+                    && insts[i + 1].call_group.is_none()
+                    && insts[i].call_group.is_none()
+                    && !matches!(
+                        insts[i + 1].kind,
+                        MirInstKind::CallRaw { .. }
+                            | MirInstKind::Call { .. }
+                            | MirInstKind::Store { .. }
+                    )
+                {
+                    let (nu, nd) = super::regalloc::inst_uses_defs_raw(&insts[i + 1]);
+                    let next_uses = nu.contains(&Reg::Virt(d));
+                    let next_defs_s = nd.contains(&Reg::Virt(s));
+                    let w = vreg_meta.get(d as usize).map(|x| x.0).unwrap_or(8);
+                    let same_class = vreg_meta.get(d as usize).map(|x| x.1)
+                        == vreg_meta.get(s as usize).map(|x| x.1);
+                    if next_uses && !next_defs_s && same_class && w == width {
+                        super::ir::replace_reg_in_kind(
+                            &mut insts[i + 1].kind,
+                            Reg::Virt(d),
+                            Reg::Virt(s),
+                        );
+                        insts.remove(i);
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        bb.insts = insts;
+    }
+    // 3. Dead pure-definition elimination (recompute uses after copyprop).
+    let (uses2, _) = reg_use_def_counts(mir);
+    for bb in &mut mir.blocks {
+        let mut insts = std::mem::take(&mut bb.insts);
+        insts.retain(|inst| {
+            if matches!(inst.kind, MirInstKind::Nop) {
+                return false;
+            }
+            if inst.call_group.is_some() || !inst.kind.flag_effect().pure {
+                return true;
+            }
+            let (_u, ds) = super::regalloc::inst_uses_defs_raw(inst);
+            if ds.is_empty() {
+                return true;
+            }
+            !ds.iter()
+                .all(|d| d.virt().is_some() && uses2.get(d).copied().unwrap_or(0) == 0)
+        });
+        bb.insts = insts;
+    }
+}
+
+/// Fuse adjacent single-use loads into ALU / compare operations using the
+/// shared `MemOperand` addressing description.
+fn fuse_memory_ops(mir: &mut MirFunction) {
+    let (uses, defs) = reg_use_def_counts(mir);
+    let mut gp_regs: std::collections::HashSet<Reg> = std::collections::HashSet::new();
+    for (i, info) in mir.vregs.iter().enumerate() {
+        if info.class == RegClass::Gp {
+            gp_regs.insert(Reg::Virt(i as u32));
+        }
+    }
+    for n in 0..16u8 {
+        if n != 4 {
+            gp_regs.insert(Reg::Phys(PhysReg::gp(n)));
+        }
+    }
+    for bb in &mut mir.blocks {
+        let mut out: Vec<MirInst> = Vec::with_capacity(bb.insts.len());
+        let mut i = 0usize;
+        while i < bb.insts.len() {
+            if i + 1 < bb.insts.len() {
+                let can_fuse = match (&bb.insts[i].kind, &bb.insts[i + 1].kind) {
+                    (
+                        MirInstKind::Load {
+                            dst: tmp,
+                            base,
+                            index,
+                            disp,
+                            width: lw,
+                            signed,
+                        },
+                        MirInstKind::Alu {
+                            op,
+                            dst,
+                            src: Value::Reg(s),
+                            width: aw,
+                        },
+                    ) => {
+                        let ok = *s == *tmp
+                            && *dst != *s
+                            && *lw == *aw
+                            && (*lw == 4 || *lw == 8)
+                            && uses.get(tmp).copied().unwrap_or(0) == 1
+                            && defs.get(tmp).copied().unwrap_or(0) == 1
+                            && bb.insts[i].call_group.is_none()
+                            && bb.insts[i + 1].call_group.is_none()
+                            && !bb.insts[i + 1].branch_only
+                            && gp_regs.contains(base)
+                            && index.is_none_or(|(r, _)| gp_regs.contains(&r));
+                        if ok {
+                            Some(MirInstKind::AluMem {
+                                op: *op,
+                                dst: *dst,
+                                mem: MemOperand::new(*base, *index, *disp, *lw, *signed),
+                            })
+                        } else {
+                            None
+                        }
+                    },
+                    (
+                        MirInstKind::Load {
+                            dst: tmp,
+                            base,
+                            index,
+                            disp,
+                            width: lw,
+                            signed,
+                        },
+                        MirInstKind::CmpSet {
+                            dst,
+                            lhs,
+                            rhs,
+                            width: cw,
+                            signed: csigned,
+                            is_float: false,
+                            cc,
+                        },
+                    ) => {
+                        let ok = *lw == *cw
+                            && (*lw == 4 || *lw == 8)
+                            && uses.get(tmp).copied().unwrap_or(0) == 1
+                            && defs.get(tmp).copied().unwrap_or(0) == 1
+                            && bb.insts[i].call_group.is_none()
+                            && bb.insts[i + 1].call_group.is_none()
+                            && !bb.insts[i + 1].branch_only
+                            && gp_regs.contains(base)
+                            && index.is_none_or(|(r, _)| gp_regs.contains(&r));
+                        if !ok {
+                            None
+                        } else if *lhs == Value::Reg(*tmp) {
+                            match rhs {
+                                Value::Reg(r) => swap_cc(*cc).map(|sc| MirInstKind::CmpSetMem {
+                                    dst: *dst,
+                                    lhs: Value::Reg(*r),
+                                    mem: MemOperand::new(*base, *index, *disp, *lw, *signed),
+                                    width: *cw,
+                                    signed: *csigned,
+                                    cc: sc,
+                                }),
+                                _ => None,
+                            }
+                        } else if *rhs == Value::Reg(*tmp) {
+                            match lhs {
+                                Value::Reg(r) => Some(MirInstKind::CmpSetMem {
+                                    dst: *dst,
+                                    lhs: Value::Reg(*r),
+                                    mem: MemOperand::new(*base, *index, *disp, *lw, *signed),
+                                    width: *cw,
+                                    signed: *csigned,
+                                    cc: *cc,
+                                }),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    },
+                    (
+                        MirInstKind::Load {
+                            dst: tmp,
+                            base,
+                            index,
+                            disp,
+                            width: lw,
+                            signed,
+                        },
+                        MirInstKind::Cmov {
+                            dst,
+                            cond,
+                            cond_width,
+                            then_,
+                            else_,
+                            width: mw,
+                        },
+                    ) => {
+                        let ok = *then_ == Value::Reg(*tmp)
+                            && *lw == *mw
+                            && (*lw == 4 || *lw == 8)
+                            && uses.get(tmp).copied().unwrap_or(0) == 1
+                            && defs.get(tmp).copied().unwrap_or(0) == 1
+                            && bb.insts[i].call_group.is_none()
+                            && bb.insts[i + 1].call_group.is_none()
+                            && gp_regs.contains(base)
+                            && index.is_none_or(|(r, _)| gp_regs.contains(&r))
+                            && *base != *dst
+                            && !index.is_some_and(|(r, _)| r == *dst);
+                        if ok {
+                            Some(MirInstKind::CmovMem {
+                                dst: *dst,
+                                cond: cond.clone(),
+                                cond_width: *cond_width,
+                                mem: MemOperand::new(*base, *index, *disp, *lw, *signed),
+                                else_: else_.clone(),
+                                width: *mw,
+                            })
+                        } else {
+                            None
+                        }
+                    },
+                    _ => None,
+                };
+                if let Some(kind) = can_fuse {
+                    let mut n = bb.insts[i + 1].clone();
+                    n.kind = kind;
+                    n.remat = None;
+                    out.push(n);
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push(bb.insts[i].clone());
+            i += 1;
+        }
+        bb.insts = out;
+    }
+}
+
+fn invert_cc(cc: Cc) -> Cc {
+    match cc {
+        Cc::E => Cc::Ne,
+        Cc::Ne => Cc::E,
+        Cc::L => Cc::Ge,
+        Cc::Le => Cc::G,
+        Cc::G => Cc::Le,
+        Cc::Ge => Cc::L,
+        Cc::B => Cc::Ae,
+        Cc::Ae => Cc::B,
+        Cc::A => Cc::Be,
+        Cc::Be => Cc::A,
+        Cc::S => Cc::Ns,
+        Cc::Ns => Cc::S,
+        Cc::O => Cc::No,
+        Cc::No => Cc::O,
+        Cc::P => Cc::Np,
+        Cc::Np => Cc::P,
+    }
+}
+
+/// Condition code for `cc(a,b)` rewritten as `cc'(b,a)`.  Unlike
+/// `invert_cc` (logical negation), this preserves equality and reverses
+/// ordering predicates; conditions not expressible on swapped operands return
+/// None and keep the unfused load+compare form.
+fn swap_cc(cc: Cc) -> Option<Cc> {
+    Some(match cc {
+        Cc::E => Cc::E,
+        Cc::Ne => Cc::Ne,
+        Cc::L => Cc::G,
+        Cc::Le => Cc::Ge,
+        Cc::G => Cc::L,
+        Cc::Ge => Cc::Le,
+        Cc::B => Cc::A,
+        Cc::Be => Cc::Ae,
+        Cc::A => Cc::B,
+        Cc::Ae => Cc::Be,
+        _ => return None,
+    })
+}
+
+fn finalize_operand_flags(mir: &mut MirFunction) {
+    let (uses, _defs) = reg_use_def_counts(mir);
+    for bb in &mut mir.blocks {
+        for inst in &mut bb.insts {
+            let derived = inst.kind.derive_operand_flags();
+            inst.flags.early_clobber |= derived.early_clobber;
+            inst.flags.tied_def |= derived.tied_def;
+            inst.flags.implicit |= derived.implicit;
+            let (u, d) = super::regalloc::inst_uses_defs_raw(inst);
+            let killed = u
+                .iter()
+                .any(|r| r.virt().is_some() && uses.get(r).copied().unwrap_or(0) == 1);
+            let dead = !d.is_empty()
+                && d.iter()
+                    .all(|r| r.virt().is_some() && uses.get(r).copied().unwrap_or(0) == 0);
+            inst.flags.killed = killed;
+            inst.flags.dead = dead && inst.kind.flag_effect().pure;
+        }
+    }
 }
 
 fn is_gp_index_reg(mir: &MirFunction, r: Reg) -> bool {

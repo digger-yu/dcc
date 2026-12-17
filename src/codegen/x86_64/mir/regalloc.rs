@@ -49,6 +49,17 @@ pub struct AllocStats {
     pub calls: usize,
 }
 
+/// Linear live-interval summary for a virtual register.  Positions are
+/// (block id in layout order, instruction index) and `weight` accumulates
+/// static loop/block hotness for spill decisions and diagnostics.
+#[derive(Clone, Debug)]
+pub struct LiveInterval {
+    pub vreg: u32,
+    pub start: (u32, usize),
+    pub end: (u32, usize),
+    pub weight: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct RegAllocResult {
     pub locs: Vec<AllocLoc>,
@@ -62,6 +73,9 @@ pub struct RegAllocResult {
     /// Physical registers actually written by the function (including fixed
     /// ABI uses), used by frame layout to save callee-saved registers.
     pub used_phys: HashSet<PhysReg>,
+    pub live_intervals: Vec<LiveInterval>,
+    pub block_weights: Vec<f64>,
+    pub call_masks: BTreeMap<u32, CallRegMask>,
 }
 
 fn reg_class(mir: &MirFunction, r: Reg) -> RegClass {
@@ -75,7 +89,12 @@ fn push_value_reg(v: &Value, out: &mut Vec<Reg>) {
 }
 
 /// Returns (uses, defs) for one instruction.
-pub(crate) fn inst_uses_defs(mir: &MirFunction, inst: &MirInst) -> (Vec<Reg>, Vec<Reg>) {
+pub(crate) fn inst_uses_defs(_mir: &MirFunction, inst: &MirInst) -> (Vec<Reg>, Vec<Reg>) {
+    inst_uses_defs_raw(inst)
+}
+
+/// Pure instruction use/def accessor that does not need a `MirFunction`.
+pub(crate) fn inst_uses_defs_raw(inst: &MirInst) -> (Vec<Reg>, Vec<Reg>) {
     use MirInstKind::*;
     let mut uses = Vec::new();
     let mut defs = Vec::new();
@@ -117,15 +136,55 @@ pub(crate) fn inst_uses_defs(mir: &MirFunction, inst: &MirInst) -> (Vec<Reg>, Ve
             }
             push_value_reg(src, &mut uses);
         },
+        AluMem { dst, mem, .. } => {
+            uses.push(*dst);
+            uses.extend(mem.regs());
+            defs.push(*dst);
+        },
+        CmpSetMem { dst, lhs, mem, .. } => {
+            push_value_reg(lhs, &mut uses);
+            uses.extend(mem.regs());
+            defs.push(*dst);
+        },
+        CmovMem {
+            dst,
+            cond,
+            mem,
+            else_,
+            ..
+        } => {
+            push_value_reg(cond, &mut uses);
+            uses.extend(mem.regs());
+            push_value_reg(else_, &mut uses);
+            defs.push(*dst);
+        },
         Alu { dst, src, .. } | Imul { dst, src, .. } => {
             uses.push(*dst);
             push_value_reg(src, &mut uses);
             defs.push(*dst);
         },
-        Unary { dst, .. } | FloatNeg { dst, .. } => {
+        Unary { dst, .. }
+        | FloatNeg { dst, .. }
+        | Bswap { dst, .. }
+        | FloatAbs { dst, .. }
+        | FloatRound { dst, .. }
+        | BitScan { dst, .. } => {
             uses.push(*dst);
             defs.push(*dst);
         },
+        OverflowOp {
+            result,
+            overflow,
+            lhs,
+            rhs,
+            ..
+        } => {
+            push_value_reg(lhs, &mut uses);
+            push_value_reg(rhs, &mut uses);
+            defs.push(*result);
+            defs.push(*overflow);
+        },
+        Fence => {},
         Shift { dst, count, .. } => {
             uses.push(*dst);
             push_value_reg(count, &mut uses);
@@ -240,7 +299,6 @@ pub(crate) fn inst_uses_defs(mir: &MirFunction, inst: &MirInst) -> (Vec<Reg>, Ve
         SpillStore { src, .. } => push_value_reg(src, &mut uses),
         Nop => {},
     }
-    let _ = mir;
     (uses, defs)
 }
 
@@ -248,6 +306,7 @@ fn term_uses(term: &MirTerm, out: &mut Vec<Reg>) {
     match term {
         MirTerm::Branch { cond, .. } => out.push(*cond),
         MirTerm::Ret { val: Some(v), .. } => push_value_reg(v, out),
+        MirTerm::IndirectJump { target, .. } => out.push(*target),
         MirTerm::Jmp(_) | MirTerm::Ret { val: None, .. } | MirTerm::Unreachable => {},
     }
 }
@@ -492,8 +551,66 @@ fn collect_remat_candidates(mir: &MirFunction) -> HashMap<Reg, RematKind> {
     cand
 }
 
+/// Static loop/block hotness: back edges discovered by DFS add a weight bonus
+/// to every block in the natural loop.  Deterministic and linear in CFG size.
+fn compute_block_weights(mir: &MirFunction) -> Vec<f64> {
+    let n = mir.blocks.len();
+    let mut weights = vec![1.0f64; n];
+    if n == 0 || (mir.entry as usize) >= n {
+        return weights;
+    }
+    let mut color = vec![0u8; n];
+    let mut back_edges: Vec<(u32, u32)> = Vec::new();
+    fn dfs(u: u32, mir: &MirFunction, color: &mut [u8], back_edges: &mut Vec<(u32, u32)>) {
+        color[u as usize] = 1;
+        for v in mir.succs(u) {
+            if (v as usize) >= color.len() {
+                continue;
+            }
+            match color[v as usize] {
+                0 => dfs(v, mir, color, back_edges),
+                1 => back_edges.push((u, v)),
+                _ => {},
+            }
+        }
+        color[u as usize] = 2;
+    }
+    dfs(mir.entry, mir, &mut color, &mut back_edges);
+    back_edges.sort_unstable();
+    back_edges.dedup();
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for b in 0..n {
+        for s in mir.succs(b as u32) {
+            if (s as usize) < n {
+                preds[s as usize].push(b as u32);
+            }
+        }
+    }
+    for &(latch, header) in &back_edges {
+        let mut seen = vec![false; n];
+        let mut stack = vec![latch];
+        while let Some(b) = stack.pop() {
+            if (b as usize) >= n || seen[b as usize] || b == header {
+                continue;
+            }
+            seen[b as usize] = true;
+            weights[b as usize] += 8.0;
+            for &p in &preds[b as usize] {
+                if !seen[p as usize] && p != header {
+                    stack.push(p);
+                }
+            }
+        }
+        if (header as usize) < n {
+            weights[header as usize] += 8.0;
+        }
+    }
+    weights
+}
+
 pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult {
     let nblocks = mir.blocks.len();
+    let block_weights = compute_block_weights(mir);
     let mut block_use: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
     let mut block_def: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
     let mut inst_uses: Vec<Vec<(Vec<Reg>, Vec<Reg>)>> = vec![Vec::new(); nblocks];
@@ -584,11 +701,17 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
     // virtual registers it uses/defines, so caller-saved live windows can be
     // recognised during interference construction.
     let mut group_ranges: BTreeMap<u32, (usize, usize, usize)> = BTreeMap::new();
+    let mut group_call_masks: BTreeMap<u32, CallRegMask> = BTreeMap::new();
     let mut used_in_group: HashMap<u32, HashSet<Reg>> = HashMap::new();
     let mut defined_in_group: HashMap<u32, HashSet<Reg>> = HashMap::new();
     for (bid, bb) in mir.blocks.iter().enumerate() {
         for (idx, inst) in bb.insts.iter().enumerate() {
             let Some(g) = inst.call_group else { continue };
+            if let Some(mask) = inst.kind.call_regmask() {
+                let e = group_call_masks.entry(g).or_default();
+                e.gp |= mask.gp;
+                e.xmm |= mask.xmm;
+            }
             let e = group_ranges.entry(g).or_insert((bid, idx, idx));
             e.1 = e.1.min(idx);
             e.2 = e.2.max(idx);
@@ -653,11 +776,16 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
             let (_, defs) = inst_uses_defs(mir, inst);
             let two_addr = match &inst.kind {
                 MirInstKind::Alu { dst, .. }
+                | MirInstKind::AluMem { dst, .. }
                 | MirInstKind::Imul { dst, .. }
                 | MirInstKind::Shift { dst, .. }
                 | MirInstKind::Unary { dst, .. }
                 | MirInstKind::FloatAlu { dst, .. }
-                | MirInstKind::FloatNeg { dst, .. } => defs.first() == Some(dst),
+                | MirInstKind::FloatNeg { dst, .. }
+                | MirInstKind::Bswap { dst, .. }
+                | MirInstKind::FloatAbs { dst, .. }
+                | MirInstKind::FloatRound { dst, .. }
+                | MirInstKind::BitScan { dst, .. } => defs.first() == Some(dst),
                 MirInstKind::Lea {
                     dst, base, index, ..
                 } => {
@@ -688,6 +816,7 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
                 live.insert(u);
             }
         }
+        let bw = block_weights[bid];
         for idx in (0..bb.insts.len()).rev() {
             let inst = &bb.insts[idx];
             let (uses, defs) = &inst_uses[bid][idx];
@@ -695,10 +824,10 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
                 if let Reg::Phys(p) = u {
                     let _ = p;
                 }
-                *spill_cost.entry(*u).or_insert(0.0) += 1.0;
+                *spill_cost.entry(*u).or_insert(0.0) += bw;
             }
             for d in defs {
-                *spill_cost.entry(*d).or_insert(0.0) += 1.0;
+                *spill_cost.entry(*d).or_insert(0.0) += bw;
                 *def_count.entry(*d).or_insert(0) += 1;
                 if let Reg::Phys(p) = d {
                     used_phys.insert(*p);
@@ -769,7 +898,7 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         let mut tu = Vec::new();
         term_uses(&bb.term, &mut tu);
         for u in tu {
-            *spill_cost.entry(u).or_insert(0.0) += 1.0;
+            *spill_cost.entry(u).or_insert(0.0) += bw;
             live.insert(u);
         }
         // A live-in register naturally belongs to the predecessor edge; the
@@ -783,24 +912,21 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
     // spills still prefer short-lived values, but keep callee-saved colours
     // preferred for them at select time.
     for cw in &call_windows {
+        let bw = block_weights.get(cw.block as usize).copied().unwrap_or(1.0);
         for r in &cw.live {
             if matches!(r, Reg::Virt(_)) {
-                *spill_cost.entry(*r).or_insert(0.0) += 1.5;
+                *spill_cost.entry(*r).or_insert(0.0) += 1.5 * bw;
             }
         }
     }
     graph.moves.sort();
     graph.moves.dedup();
-    // Our CFG lowering represents phi copies as multiple definitions of one
-    // virtual register.  Only single-definition virtual values have the SSA
-    // property that move coalescing relies on.
-    graph.moves.retain(|(a, b)| {
-        let ok = |r: &Reg| match r {
-            Reg::Virt(_) => logical_def_count.get(r).copied().unwrap_or(0) <= 1,
-            Reg::Phys(_) => true,
-        };
-        ok(a) && ok(b)
-    });
+    // Multi-definition virtual registers (phi copies) are allowed to take
+    // part in coalescing: the interference graph already adds an edge between
+    // every definition point and the values live across it, so a merged node
+    // only loses a move when no live range can collide.  `logical_def_count`
+    // remains useful diagnostic metadata but is no longer a hard filter.
+    let _ = &logical_def_count;
 
     let remat_all = collect_remat_candidates(mir);
     // Remat candidates are effectively free to spill: give them a low cost so
@@ -1130,10 +1256,15 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
     // window and therefore need a save before / restore after that window.
     let mut save_set: BTreeSet<(u32, PhysReg)> = BTreeSet::new();
     for (&g, set) in &window_vregs {
+        let clobber_mask = group_call_masks.get(&g).copied();
         for r in set {
             let Some(v) = r.virt() else { continue };
             if let Some(AllocLoc::Phys(p)) = locs.get(v as usize) {
-                if is_caller_saved_phys(*p) {
+                let clobbered = match clobber_mask {
+                    Some(m) => m.contains(*p),
+                    None => is_caller_saved_phys(*p),
+                };
+                if clobbered {
                     save_set.insert((g, *p));
                 }
             }
@@ -1160,6 +1291,53 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         let _ = m;
         coalesced += 1;
     }
+    // Build compact live intervals from def/use positions and block weights.
+    let mut interval_ranges: Vec<Option<(u32, usize, u32, usize, f64)>> =
+        vec![None; mir.vregs.len()];
+    let nn = mir.vregs.len();
+    let mut touch = |r: Reg, bid: u32, idx: usize, bw: f64| {
+        if let Reg::Virt(v) = r {
+            if v as usize >= nn {
+                return;
+            }
+            let e = interval_ranges[v as usize].get_or_insert((bid, idx, bid, idx, 0.0));
+            if (bid, idx) < (e.0, e.1) {
+                e.0 = bid;
+                e.1 = idx;
+            }
+            if (bid, idx) > (e.2, e.3) {
+                e.2 = bid;
+                e.3 = idx;
+            }
+            e.4 += bw;
+        }
+    };
+    for bid in 0..nblocks {
+        let bw = block_weights[bid];
+        for (idx, (u, d)) in inst_uses[bid].iter().enumerate() {
+            for &r in u.iter().chain(d.iter()) {
+                touch(r, bid as u32, idx, bw);
+            }
+        }
+        let mut tu = Vec::new();
+        term_uses(&mir.blocks[bid].term, &mut tu);
+        for r in tu {
+            touch(r, bid as u32, mir.blocks[bid].insts.len(), bw);
+        }
+    }
+    let live_intervals: Vec<LiveInterval> = interval_ranges
+        .into_iter()
+        .enumerate()
+        .filter_map(|(v, opt)| {
+            let (sb, si, eb, ei, w) = opt?;
+            Some(LiveInterval {
+                vreg: v as u32,
+                start: (sb, si),
+                end: (eb, ei),
+                weight: w,
+            })
+        })
+        .collect();
     let stats = AllocStats {
         vregs: mir.vregs.len(),
         coalesced_moves: coalesced,
@@ -1188,5 +1366,8 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         live_after: live_after_rec,
         stats,
         used_phys,
+        live_intervals,
+        block_weights,
+        call_masks: group_call_masks,
     }
 }

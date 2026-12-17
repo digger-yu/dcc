@@ -3,21 +3,15 @@ mov $0x0,%edx
 mov $0x0,%ecx
 cmp %esi,%ecx
 jl <sum>
-mov %edx,%eax
+mov %rdx,%rax
 ret
-movslq %r8d,%rcx
-movslq (%rdi,%rcx,4),%rcx
-lea (%rcx,%rax,1),%edx
-mov %r8d,%eax
-lea 0x1(%rax),%ecx
+movslq %ecx,%rax
+movslq (%rdi,%rax,4),%rax
+lea (%rax,%rdx,1),%edx
+lea 0x1(%rcx),%ecx
 cmp %esi,%ecx
-jl <sum>
-mov %edx,%eax
+jge <sum>
 jmp <sum>
-mov %ecx,%r8d
-mov %edx,%eax
 jmp <sum>
-mov %ecx,%r8d
-mov %edx,%eax
 jmp <sum>
 ret

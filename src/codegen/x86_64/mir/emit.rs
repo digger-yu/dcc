@@ -359,6 +359,60 @@ fn emit_store(
     emit(cg, &out);
 }
 
+fn emit_load_mem(cg: &mut Codegen, dst: Reg, mem: &MemOperand) {
+    emit_load(cg, dst, mem.base, mem.index, mem.disp, mem.width, mem.signed);
+}
+
+fn emit_store_mem(cg: &mut Codegen, mem: &MemOperand, src: &Value) {
+    emit_store(cg, mem.base, mem.index, mem.disp, src, mem.width);
+}
+
+/// Memory-form ALU: `dst = dst op [mem]` (`op r, r/m`).
+fn emit_alu_mem(cg: &mut Codegen, op: AluOp, dst: Reg, mem: &MemOperand) {
+    let Some(d) = gp_of(dst) else { return };
+    let Some(digit) = alu_digit(op) else { return };
+    let base = gp_of(mem.base).unwrap_or(RSP);
+    let idx = mem.index.and_then(|(r, s)| gp_of(r).map(|n| (n, s)));
+    let x = idx.map(|(n, _)| n).unwrap_or(0);
+    let w = mem.width;
+    let mut out = Vec::new();
+    if w == 2 {
+        out.push(0x66);
+    }
+    push_rex(&mut out, w == 8, d, x, base, w == 1 && d >= 4);
+    out.push(0x03 + digit * 8);
+    push_modrm_mem(&mut out, d, base, idx, mem.disp);
+    emit(cg, &out);
+}
+
+fn emit_cmp_set_mem(
+    cg: &mut Codegen,
+    dst: Reg,
+    lhs: &Value,
+    mem: &MemOperand,
+    width: u8,
+    signed: bool,
+    cc_in: Cc,
+) {
+    let Some(lhs_n) = lhs.reg().and_then(gp_of) else {
+        return;
+    };
+    let base = gp_of(mem.base).unwrap_or(RSP);
+    let idx = mem.index.and_then(|(r, s)| gp_of(r).map(|n| (n, s)));
+    let x = idx.map(|(n, _)| n).unwrap_or(0);
+    let mut out = Vec::new();
+    if width == 2 {
+        out.push(0x66);
+    }
+    push_rex(&mut out, width == 8, lhs_n, x, base, false);
+    // cmp r, r/m  (0x3B r32/64, r/m; 0x38 r8, r/m; 0x3B with 66 prefix for r16)
+    out.push(if width == 1 { 0x3A } else { 0x3B });
+    push_modrm_mem(&mut out, lhs_n, base, idx, mem.disp);
+    emit(cg, &out);
+    let cc = cc_for_cmp(false, signed, cc_in);
+    emit_setcc(cg, cc, dst);
+}
+
 fn alu_digit(op: AluOp) -> Option<u8> {
     match op {
         AluOp::Add => Some(0),
@@ -556,6 +610,19 @@ fn emit_jcc(cg: &mut Codegen, cc: Cc, target: &str) {
             next_ip: at + 6,
             is_push_imm: false,
         });
+}
+
+fn emit_indirect_jmp(cg: &mut Codegen, target: Reg) {
+    let Some(r) = gp_of(target) else {
+        return;
+    };
+    let mut out = Vec::new();
+    if r >= 8 {
+        out.push(0x41);
+    }
+    out.push(0xFF);
+    out.push(0xE0 | (r & 7)); // jmp *r64
+    emit(cg, &out);
 }
 
 fn emit_push(cg: &mut Codegen, reg: u8) {
@@ -778,6 +845,129 @@ fn emit_float_alu(cg: &mut Codegen, op: FloatAluOp, dst: Reg, src: Reg, width: u
     out.push(if width == 4 { 0xF3 } else { 0xF2 });
     push_rex(&mut out, false, d, 0, s, false);
     out.extend_from_slice(&[0x0F, opc, modrm_reg(d, s)]);
+    emit(cg, &out);
+}
+
+fn emit_bswap(cg: &mut Codegen, dst: Reg, width: u8) {
+    let Some(d) = gp_of(dst) else {
+        return;
+    };
+    let mut out = Vec::new();
+    match width {
+        2 => {
+            out.push(0x66);
+            if d >= 8 {
+                out.push(0x41);
+            }
+            out.push(0xC1);
+            out.push(0xC0 | (d & 7));
+            out.push(0x08);
+            if d >= 8 {
+                out.push(0x45);
+            }
+            out.push(0x0F);
+            out.push(0xB7);
+            out.push(0xC0 | ((d & 7) << 3) | (d & 7));
+        },
+        4 => {
+            if d >= 8 {
+                out.push(0x41);
+            }
+            out.push(0x0F);
+            out.push(0xC8 + (d & 7));
+        },
+        _ => {
+            out.push(if d >= 8 { 0x49 } else { 0x48 });
+            out.push(0x0F);
+            out.push(0xC8 + (d & 7));
+        },
+    }
+    emit(cg, &out);
+}
+
+fn emit_fence(cg: &mut Codegen) {
+    emit(cg, &[0x0F, 0xAE, 0xF0]);
+}
+
+fn emit_bit_scan(cg: &mut Codegen, dst: Reg, width: u8, leading: bool) {
+    let Some(d) = gp_of(dst) else { return };
+    let mut out = Vec::new();
+    push_rex(&mut out, width == 8, 0, 0, d, false);
+    out.extend_from_slice(&[0x0F, if leading { 0xBD } else { 0xBC }]);
+    out.push(modrm_reg(d, d));
+    emit(cg, &out);
+}
+
+fn emit_overflow_op(
+    cg: &mut Codegen,
+    op: OverflowOpKind,
+    result: Reg,
+    overflow: Reg,
+    lhs: &Value,
+    rhs: &Value,
+    width: u8,
+    signed: bool,
+) {
+    let Some(d) = gp_of(result) else { return };
+    let Some(ovf) = gp_of(overflow) else { return };
+    match lhs {
+        Value::Reg(r) => {
+            if let Some(s) = gp_of(*r) {
+                emit_mov_rr(cg, d, s, width);
+            }
+        },
+        Value::Imm(v) => emit_mov_imm(cg, d, *v, width),
+    }
+    match op {
+        OverflowOpKind::Add | OverflowOpKind::Sub => {
+            let aop = if matches!(op, OverflowOpKind::Add) {
+                AluOp::Add
+            } else {
+                AluOp::Sub
+            };
+            match rhs {
+                Value::Imm(v) => emit_alu_imm(cg, aop, d, *v, width),
+                Value::Reg(r) => {
+                    if let Some(s) = gp_of(*r) {
+                        emit_alu_reg(cg, aop, d, s, width);
+                    }
+                },
+            }
+        },
+        OverflowOpKind::Mul => {
+            emit_imul(cg, Reg::Phys(PhysReg::gp(d)), rhs, width);
+        },
+    }
+    let cc = if signed { Cc::O } else { Cc::B };
+    emit_setcc(cg, cc, Reg::Phys(PhysReg::gp(ovf)));
+}
+
+fn emit_float_abs(cg: &mut Codegen, dst: Reg, width: u8) {
+    let Some(d) = xmm_of(dst) else { return };
+    let mut out = Vec::new();
+    if width == 4 {
+        out.extend_from_slice(&[0x66, 0x41, 0x0F, 0x7E, modrm_reg(d, 10)]);
+        out.extend_from_slice(&[0x41, 0x81, 0xE2]);
+        out.extend_from_slice(&0x7fff_ffffu32.to_le_bytes());
+        out.extend_from_slice(&[0x66, 0x41, 0x0F, 0x6E, modrm_reg(d, 10)]);
+    } else {
+        out.extend_from_slice(&[0x66, 0x49, 0x0F, 0x7E, modrm_reg(d, 10)]);
+        out.extend_from_slice(&[0x49, 0x0F, 0xBA, 0xF2, 0x3F]); // btr r10, 63
+        out.extend_from_slice(&[0x66, 0x49, 0x0F, 0x6E, modrm_reg(d, 10)]);
+    }
+    emit(cg, &out);
+}
+
+fn emit_float_round(cg: &mut Codegen, dst: Reg, width: u8, mode: u8) {
+    let Some(d) = xmm_of(dst) else { return };
+    let mut out = Vec::new();
+    out.push(if width == 4 { 0xF3 } else { 0xF2 });
+    if d >= 8 {
+        out.push(0x44);
+    }
+    out.extend_from_slice(&[0x0F, 0x3A, if width == 4 { 0x0A } else { 0x0B }]);
+    out.push(modrm_reg(d, d));
+    out.push(mode);
     emit(cg, &out);
 }
 
@@ -1196,6 +1386,18 @@ fn emit_cmov_rr(cg: &mut Codegen, cc: Cc, dst: u8, src: u8, width: u8) {
     emit(cg, &out);
 }
 
+fn emit_cmov_mem(cg: &mut Codegen, cc: Cc, dst: u8, mem: &MemOperand) {
+    let base = gp_of(mem.base).unwrap_or(RSP);
+    let idx = mem.index.and_then(|(r, s)| gp_of(r).map(|n| (n, s)));
+    let x = idx.map(|(n, _)| n).unwrap_or(0);
+    let mut out = Vec::new();
+    push_rex(&mut out, mem.width == 8, dst, x, base, false);
+    out.push(0x0F);
+    out.push(0x40 | (cc_code(cc) - 0x90));
+    push_modrm_mem(&mut out, dst, base, idx, mem.disp);
+    emit(cg, &out);
+}
+
 fn emit_cmov_value(cg: &mut Codegen, dst: Reg, cc: Cc, then_: &Value, else_: &Value, width: u8) {
     let Some(d) = gp_of(dst) else { return };
     let opw = if width == 8 { 8 } else { 4 };
@@ -1328,6 +1530,21 @@ fn emit_function_body(
     for (order_idx, &bid) in order.iter().enumerate() {
         let bb = &mir.blocks[bid as usize];
         cg.label(&bb.label);
+        // Source-level label blocks (`label.<name>` after SSA linearisation) may
+        // be referenced from static jump tables via `&&label` (pre-registered
+        // by the ELF backend under `.Ll_<func>_.<label>`).  Register that alias
+        // at the same code offset so data->text relocations resolve.
+        if let Some(src_label) = bb.name.strip_prefix("label.") {
+            if let Some(&off) = cg.labels.get(&bb.label) {
+                // Depending on whether the AST label rewrite ran before static
+                // local analysis, `&&label` initializers reference either the
+                // original source name or the `label.`-prefixed block name.
+                cg.labels
+                    .insert(format!(".Ll_{}_.{}", mir.name, bb.name), off);
+                cg.labels
+                    .insert(format!(".Ll_{}_.{}", mir.name, src_label), off);
+            }
+        }
         if !prologue_done && layout.prologue_block == Some(bid) {
             let _ = emit_prologue(cg, layout);
             prologue_end = cg.pos().saturating_sub(func_start);
@@ -1432,6 +1649,12 @@ fn emit_function_body(
                 }
                 emit_ret(cg);
             },
+            MirTerm::IndirectJump { target, .. } => {
+                if layout.restore_blocks.contains(&bid) {
+                    emit_epilogue(cg, layout);
+                }
+                emit_indirect_jmp(cg, *target);
+            },
             MirTerm::Unreachable => {
                 if layout.restore_blocks.contains(&bid) {
                     emit_epilogue(cg, layout);
@@ -1505,14 +1728,61 @@ fn emit_inst(
             disp,
             width,
             signed,
-        } => emit_load(cg, *dst, *base, *index, *disp, *width, *signed),
+        } => emit_load_mem(cg, *dst, &MemOperand::new(*base, *index, *disp, *width, *signed)),
         Store {
             base,
             index,
             disp,
             src,
             width,
-        } => emit_store(cg, *base, *index, *disp, src, *width),
+        } => emit_store_mem(cg, &MemOperand::new(*base, *index, *disp, *width, false), src),
+        AluMem { op, dst, mem } => emit_alu_mem(cg, *op, *dst, mem),
+        CmpSetMem {
+            dst,
+            lhs,
+            mem,
+            width,
+            signed,
+            cc,
+        } => emit_cmp_set_mem(cg, *dst, lhs, mem, *width, *signed, *cc),
+        CmovMem {
+            dst,
+            cond,
+            cond_width,
+            mem,
+            else_,
+            width,
+        } => {
+            let Some(d) = gp_of(*dst) else { return };
+            let opw = if *width == 8 { 8 } else { 4 };
+            if let Value::Reg(r) = cond {
+                emit_test_self(cg, *r, *cond_width);
+            } else if let Value::Imm(x) = cond {
+                // Constant condition: selected branch is known statically.
+                if *x != 0 {
+                    emit_load_mem(cg, *dst, mem);
+                } else {
+                    match else_ {
+                        Value::Reg(r) => {
+                            if let Some(s) = gp_of(*r) {
+                                emit_mov_rr(cg, d, s, opw);
+                            }
+                        },
+                        Value::Imm(v) => emit_mov_imm(cg, d, *v, opw),
+                    }
+                }
+                return;
+            }
+            match else_ {
+                Value::Reg(r) => {
+                    if let Some(s) = gp_of(*r) {
+                        emit_mov_rr(cg, d, s, opw);
+                    }
+                },
+                Value::Imm(x) => emit_mov_imm(cg, d, *x, opw),
+            }
+            emit_cmov_mem(cg, Cc::Ne, d, mem);
+        },
         Alu {
             op,
             dst,
@@ -1558,6 +1828,24 @@ fn emit_inst(
             width,
         } => emit_float_alu(cg, *op, *dst, *src, *width),
         FloatNeg { dst, width } => emit_float_neg(cg, *dst, *width),
+        Bswap { dst, width } => emit_bswap(cg, *dst, *width),
+        Fence => emit_fence(cg),
+        BitScan {
+            leading,
+            dst,
+            width,
+        } => emit_bit_scan(cg, *dst, *width, *leading),
+        OverflowOp {
+            op,
+            result,
+            overflow,
+            lhs,
+            rhs,
+            width,
+            signed,
+        } => emit_overflow_op(cg, *op, *result, *overflow, lhs, rhs, *width, *signed),
+        FloatAbs { dst, width } => emit_float_abs(cg, *dst, *width),
+        FloatRound { dst, width, mode } => emit_float_round(cg, *dst, *width, *mode),
         Convert { dst, src, from, to } => emit_convert(cg, *dst, src, *from, *to),
         Cmov {
             dst,
@@ -1895,9 +2183,99 @@ fn strip_auto_homes(f: &mut FuncDecl) {
     }
 }
 
+fn mir_verify_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_MIR_VERIFY")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
+}
+
+fn mir_stage_dump(
+    mir: &MirFunction,
+    fname: &str,
+    stage: &str,
+    locs: Option<&[super::regalloc::AllocLoc]>,
+) {
+    let Some(sel) = mir_dump_env("DCC_MIR_DUMP") else {
+        return;
+    };
+    if !(sel == "1" || sel == fname) {
+        return;
+    }
+    let stages = std::env::var("DCC_MIR_DUMP_STAGE").unwrap_or_else(|_| "all".to_string());
+    let wanted = stages
+        .split(',')
+        .map(str::trim)
+        .any(|s| s == "all" || s == stage);
+    if wanted {
+        eprintln!(
+            "==== MIR {} [{}] ====\n{}",
+            fname,
+            stage,
+            super::print::print_function(mir, locs)
+        );
+    }
+}
+
+fn mir_check(mir: &MirFunction, fname: &str, stage: &str) -> Result<(), String> {
+    if !mir_verify_enabled() {
+        return Ok(());
+    }
+    super::verify::check(mir, stage).map_err(|e| {
+        eprintln!("MIR verify failed fn={} stage={}: {}", fname, stage, e);
+        e
+    })
+}
+
+fn mir_fn_filter(name: &str) -> bool {
+    static ONLY: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    static SKIP: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    let parse = |v: Option<Vec<String>>| v;
+    let only = parse(
+        ONLY.get_or_init(|| {
+            std::env::var("DCC_MIR_ONLY").ok().map(|s| {
+                s.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+        })
+        .clone(),
+    );
+    if let Some(list) = only {
+        if !list.iter().any(|n| n == name) {
+            return false;
+        }
+    }
+    let skip = parse(
+        SKIP.get_or_init(|| {
+            std::env::var("DCC_MIR_SKIP").ok().map(|s| {
+                s.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+        })
+        .clone(),
+    );
+    if let Some(list) = skip {
+        if list.iter().any(|n| n == name) {
+            return false;
+        }
+    }
+    true
+}
+
 fn mir_time_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DCC_MIR_TIME").is_some())
+}
+
+fn mir_stats_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DCC_MIR_STATS").is_some())
 }
 
 fn mir_dump_env(name: &'static str) -> Option<String> {
@@ -1907,6 +2285,10 @@ fn mir_dump_env(name: &'static str) -> Option<String> {
             CACHE.get_or_init(|| std::env::var(name).ok()).clone()
         },
         "DCC_MIR_SSA_DUMP" => {
+            static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            CACHE.get_or_init(|| std::env::var(name).ok()).clone()
+        },
+        "DCC_MIR_DUMP" => {
             static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
             CACHE.get_or_init(|| std::env::var(name).ok()).clone()
         },
@@ -1924,6 +2306,9 @@ pub(crate) fn is_enabled() -> bool {
 /// Cheap pre-filter for functions that may be handled by MIR.  Functions
 /// rejected here never need a MIR probe before the legacy L1 path.
 pub(crate) fn function_candidate(cg: &Codegen, f: &FuncDecl) -> bool {
+    if !mir_fn_filter(&f.name.name) {
+        return false;
+    }
     if cg.mir_tu_eligible != Some(true) {
         return false;
     }
@@ -1931,11 +2316,22 @@ pub(crate) fn function_candidate(cg: &Codegen, f: &FuncDecl) -> bool {
         if mir_time_enabled() {
             eprintln!("MIRTIME fn={} ok=0 stage=admission({r}) us=0", f.name.name);
         }
+        if mir_stats_enabled() {
+            eprintln!("MIRSTAT fn={} ok=0 reason=admission({r}) us=0", f.name.name);
+        }
         return false;
     }
     if let Some(r) = lower::function_early_reject(f) {
+        if std::env::var_os("DCC_MIR_DIAG").is_some()
+            && (r == "underscore-call" || r.contains("aggregate") || r.contains("init"))
+        {
+            eprintln!("MIRDIAG early reject fn={} reason={}", f.name.name, r);
+        }
         if mir_time_enabled() {
             eprintln!("MIRTIME fn={} ok=0 stage={r} us=0", f.name.name);
+        }
+        if mir_stats_enabled() {
+            eprintln!("MIRSTAT fn={} ok=0 reason={r} us=0", f.name.name);
         }
         return false;
     }
@@ -2039,6 +2435,9 @@ pub(crate) fn try_emit_function(
     if !is_enabled() {
         return false;
     }
+    if !mir_fn_filter(&f.name.name) {
+        return false;
+    }
     if cg.mir_tu_eligible.is_none() || cg.mir_program_sigs.is_none() {
         prepare_tu(cg, prog);
     }
@@ -2053,6 +2452,14 @@ pub(crate) fn try_emit_function(
     let t_start = std::time::Instant::now();
     macro_rules! mir_bail {
         ($stage:expr) => {{
+            if timeit || mir_stats_enabled() {
+                eprintln!(
+                    "MIRSTAT fn={} ok=0 reason={} us={}",
+                    f.name.name,
+                    $stage,
+                    t_start.elapsed().as_micros()
+                );
+            }
             if timeit {
                 eprintln!(
                     "MIRTIME fn={} ok=0 stage={} us={}",
@@ -2069,6 +2476,11 @@ pub(crate) fn try_emit_function(
         mir_bail!("admission");
     }
     if let Some(reason) = lower::function_early_reject(f) {
+        if (reason == "underscore-call" || reason.contains("aggregate") || reason.contains("init"))
+            && std::env::var_os("DCC_MIR_DIAG").is_some()
+        {
+            eprintln!("MIRDIAG early reject fn={} reason={}", f.name.name, reason);
+        }
         mir_bail!(reason);
     }
     let precheck_us = t_start.elapsed().as_micros();
@@ -2079,6 +2491,9 @@ pub(crate) fn try_emit_function(
     let t = std::time::Instant::now();
     let mut cf = f.clone();
     strip_auto_homes(&mut cf);
+    if !lower::rewrite_static_locals(&mut cf, &sigs) {
+        mir_bail!("static-local-init");
+    }
     if mir_dump_env("DCC_MIR_AST_DUMP")
         .as_deref()
         .is_some_and(|v| v == "1" || v == f.name.name.as_str())
@@ -2087,11 +2502,17 @@ pub(crate) fn try_emit_function(
     }
     let clone_us = t.elapsed().as_micros();
     let t = std::time::Instant::now();
-    let mut ssa = crate::ssa::build_from_func(&cf);
+    let mut ssa = crate::ssa::build_from_func_mir_with_tables(&cf, Some(&sigs.static_table_labels));
     if ssa.is_none() {
         let mut sw = cf.clone();
-        if crate::ssa::structure::lower_switches_in_func(&mut sw) {
-            if let Some(s) = crate::ssa::build_from_func(&sw) {
+        let mut lowered = crate::ssa::structure::lower_switches_in_func(&mut sw);
+        if !lowered {
+            lowered = crate::ssa::structure::lower_fallthrough_switches_for_ssa_in_func(&mut sw);
+        }
+        if lowered {
+            if let Some(s) =
+                crate::ssa::build_from_func_mir_with_tables(&sw, Some(&sigs.static_table_labels))
+            {
                 cf = sw;
                 ssa = Some(s);
             }
@@ -2114,17 +2535,42 @@ pub(crate) fn try_emit_function(
     else {
         mir_bail!("lower");
     };
+    if mir_check(&mir, effective_name, "lower").is_err() {
+        mir_bail!("verify-lower");
+    }
+    mir_stage_dump(&mir, effective_name, "lower", None);
     let lower_us = t.elapsed().as_micros();
     let t = std::time::Instant::now();
     isel::select(&mut mir, cg.target.frame_pointer);
+    if mir_check(&mir, effective_name, "isel").is_err() {
+        mir_bail!("verify-isel");
+    }
+    mir_stage_dump(&mir, effective_name, "isel", None);
     let isel_us = t.elapsed().as_micros();
     let t = std::time::Instant::now();
     let alloc = regalloc::allocate(&mir, cg.target.frame_pointer);
+    if alloc.locs.len() != mir.vregs.len() && mir_verify_enabled() {
+        eprintln!(
+            "MIR verify failed fn={} stage=ra: locs.len={} vregs.len={}",
+            effective_name,
+            alloc.locs.len(),
+            mir.vregs.len()
+        );
+        mir_bail!("verify-ra");
+    }
+    if mir_check(&mir, effective_name, "ra").is_err() {
+        mir_bail!("verify-ra");
+    }
+    mir_stage_dump(&mir, effective_name, "ra", Some(&alloc.locs));
     let ra_us = t.elapsed().as_micros();
     let t = std::time::Instant::now();
     let Some(layout) = frame::prepare(&mut mir, &alloc, cg.target.frame_pointer) else {
         mir_bail!("frame");
     };
+    if mir_check(&mir, effective_name, "frame").is_err() {
+        mir_bail!("verify-frame");
+    }
+    mir_stage_dump(&mir, effective_name, "frame", None);
     let frame_us = t.elapsed().as_micros();
     let t = std::time::Instant::now();
     let prologue_end = emit_function_body(cg, &mir, &layout, func_start);
@@ -2136,6 +2582,11 @@ pub(crate) fn try_emit_function(
     cg.func_cfi.insert(f.name.name.to_string(), cfi);
     collect_debug_facts(cg, f, &mir, &alloc, &layout);
     cg.check_pending_labels_closed_from(&f.name.name, pending_start);
+    if mir_stats_enabled() {
+        let pixels = mir.name.len();
+        let _ = pixels;
+        eprintln!("MIRSTAT fn={} ok=1 reason=ok us={}", f.name.name, t_start.elapsed().as_micros());
+    }
     if timeit {
         eprintln!(
             "MIRTIME fn={} ok=1 stage=ok pre={} clone={} ssa={} lower={} isel={} ra={} frame={} emit={} total={}",

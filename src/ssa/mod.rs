@@ -110,7 +110,9 @@ pub use ir::{
 // 其余三个是 `Location` 的组成件，后端消费时要按名字读，所以也对外。
 #[cfg(test)]
 pub(crate) use build::build_from_func_cond_cfg;
-pub use build::{build_from_func, build_from_func_analysis};
+pub use build::{
+    build_from_func, build_from_func_analysis, build_from_func_mir, build_from_func_mir_with_tables,
+};
 pub use dump::dump_function;
 pub use location::{LocMap, Location, RegBank, RegId, Splits};
 pub use loop_exit::has_multi_exit_cycle;
@@ -125,9 +127,10 @@ pub use structure::lower_switches_to_jumptable_in_func;
 // 它们的消费者已都是兄弟模块)。下面只保留「兄弟模块确实按 `crate::ssa::X`
 // 取用」的那几条再导出；其余内部项走 `crate::ssa::<子模块>::X` 直接路径，
 // 不需要在这里占位（多占一条会撞 unused_imports）。
+pub(crate) use cfg::term_succs_pub;
 use cfg::{
     collect_all_preds, dangling_refs, duplicate_ssa_defs, find_loop_body, ordered_block_names,
-    refresh_cfg, term_succs_pub,
+    refresh_cfg,
 };
 
 // on-the-side 分析：单个函数的一套 CFG 派生结果，带显式失效 + 指纹兜底。
