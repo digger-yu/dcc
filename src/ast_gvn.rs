@@ -446,6 +446,22 @@ pub fn addr_escaped_names(b: &Block) -> std::collections::HashSet<String> {
     out
 }
 
+/// SSA-builder escape set: same as [`addr_escaped_names`] but ignores the
+/// non-escaping `*(T *)&x` scalar alias pattern that SSA lowering rewrites to
+/// direct variable accesses.  Legacy AST emission and GVN keep the conservative
+/// set because they may still see the raw `AddrOf` expression.
+pub fn ssa_addr_escaped_names(b: &Block) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    walk_addr_of_mode(
+        b,
+        &mut |root: &str| {
+            out.insert(root.to_string());
+        },
+        true,
+    );
+    out
+}
+
 /// 单个表达式里的取址根名集合 —— 给「表达式不经语句遍历」的消费者用。
 ///
 /// 目前唯一的消费者是 SSA 构建：`InstKind::PreservedDecl` 冻结的声明初始化式
@@ -465,11 +481,15 @@ pub(crate) fn expr_addr_escaped_names(e: &Expr) -> std::collections::HashSet<Str
 
 /// 遍历块内所有 `Expr::AddrOf` 的根对象名。
 pub(crate) fn walk_addr_of(b: &Block, on_root: &mut dyn FnMut(&str)) {
+    walk_addr_of_mode(b, on_root, false);
+}
+
+fn walk_addr_of_mode(b: &Block, on_root: &mut dyn FnMut(&str), precise: bool) {
     for item in &b.items {
         match item {
             BlockItem::Decl(Decl::Var(v)) => {
                 if let Some(init) = &v.init {
-                    walk_expr_addr_of(init, on_root);
+                    walk_expr_addr_of_mode(init, on_root, precise);
                 }
             },
             // 嵌套函数体必须递归进来：`{ int acc; auto void f(void){ g(&acc); } }`
@@ -478,7 +498,7 @@ pub(crate) fn walk_addr_of(b: &Block, on_root: &mut dyn FnMut(&str)) {
             // 逸出判据两套实现，弱的那一套决定产物。
             BlockItem::Decl(Decl::Func(f)) => {
                 if let Some(body) = &f.body {
-                    walk_addr_of(body, on_root);
+                    walk_addr_of_mode(body, on_root, precise);
                 }
             },
             // 块级 asm 也可以是内存约束操作数（把对象地址交出去）。
@@ -489,43 +509,43 @@ pub(crate) fn walk_addr_of(b: &Block, on_root: &mut dyn FnMut(&str)) {
                 input_constraints,
                 ..
             }) => {
-                walk_asm_operands_addr_of(outputs, output_constraints, on_root);
-                walk_asm_operands_addr_of(inputs, input_constraints, on_root);
+                walk_asm_operands_addr_of_mode(outputs, output_constraints, on_root, precise);
+                walk_asm_operands_addr_of_mode(inputs, input_constraints, on_root, precise);
             },
             // 类型定义不携带地址逸出
             BlockItem::Decl(
                 Decl::StructDef(_) | Decl::UnionDef(_) | Decl::EnumDef(_) | Decl::Typedef { .. },
             ) => {},
-            BlockItem::Stmt(st) => walk_stmt_addr_of(st, on_root),
+            BlockItem::Stmt(st) => walk_stmt_addr_of_mode(st, on_root, precise),
         }
     }
 }
 
-fn walk_stmt_addr_of(st: &Stmt, on_root: &mut dyn FnMut(&str)) {
+fn walk_stmt_addr_of_mode(st: &Stmt, on_root: &mut dyn FnMut(&str), precise: bool) {
     match st {
-        Stmt::Block { b, .. } => walk_addr_of(b, on_root),
-        Stmt::Expr { e, .. } => walk_expr_addr_of(e, on_root),
+        Stmt::Block { b, .. } => walk_addr_of_mode(b, on_root, precise),
+        Stmt::Expr { e, .. } => walk_expr_addr_of_mode(e, on_root, precise),
         Stmt::Return { val, .. } => {
             if let Some(v) = val {
-                walk_expr_addr_of(v, on_root);
+                walk_expr_addr_of_mode(v, on_root, precise);
             }
         },
         Stmt::If {
             cond, then_, else_, ..
         } => {
-            walk_expr_addr_of(cond, on_root);
-            walk_stmt_addr_of(then_, on_root);
+            walk_expr_addr_of_mode(cond, on_root, precise);
+            walk_stmt_addr_of_mode(then_, on_root, precise);
             if let Some(el) = else_ {
-                walk_stmt_addr_of(el, on_root);
+                walk_stmt_addr_of_mode(el, on_root, precise);
             }
         },
         Stmt::While { cond, body, .. } => {
-            walk_expr_addr_of(cond, on_root);
-            walk_stmt_addr_of(body, on_root);
+            walk_expr_addr_of_mode(cond, on_root, precise);
+            walk_stmt_addr_of_mode(body, on_root, precise);
         },
         Stmt::Do { body, cond, .. } => {
-            walk_stmt_addr_of(body, on_root);
-            walk_expr_addr_of(cond, on_root);
+            walk_stmt_addr_of_mode(body, on_root, precise);
+            walk_expr_addr_of_mode(cond, on_root, precise);
         },
         Stmt::For {
             init,
@@ -535,29 +555,29 @@ fn walk_stmt_addr_of(st: &Stmt, on_root: &mut dyn FnMut(&str)) {
             ..
         } => {
             if let Some(i) = init {
-                walk_stmt_addr_of(i, on_root);
+                walk_stmt_addr_of_mode(i, on_root, precise);
             }
             if let Some(c) = cond {
-                walk_expr_addr_of(c, on_root);
+                walk_expr_addr_of_mode(c, on_root, precise);
             }
             if let Some(sp) = step {
-                walk_expr_addr_of(sp, on_root);
+                walk_expr_addr_of_mode(sp, on_root, precise);
             }
-            walk_stmt_addr_of(body, on_root);
+            walk_stmt_addr_of_mode(body, on_root, precise);
         },
         Stmt::Switch { expr, cases, .. } => {
-            walk_expr_addr_of(expr, on_root);
+            walk_expr_addr_of_mode(expr, on_root, precise);
             for c in cases {
-                walk_addr_of(&c.body, on_root);
+                walk_addr_of_mode(&c.body, on_root, precise);
             }
         },
-        Stmt::Label { stmt, .. } => walk_stmt_addr_of(stmt, on_root),
+        Stmt::Label { stmt, .. } => walk_stmt_addr_of_mode(stmt, on_root, precise),
         // `&&label` 跳板只涉及标号，不涉及对象地址。
         Stmt::Goto { .. }
         | Stmt::Break { .. }
         | Stmt::Continue { .. }
         | Stmt::Fallthrough { .. } => {},
-        Stmt::GotoIndirect { expr, .. } => walk_expr_addr_of(expr, on_root),
+        Stmt::GotoIndirect { expr, .. } => walk_expr_addr_of_mode(expr, on_root, precise),
         // asm goto 的操作数与普通 asm 同一处理（内存约束 = 把对象地址交出去）。
         Stmt::AsmGoto { data, .. } => {
             let crate::ast::AsmGotoPayload {
@@ -567,21 +587,26 @@ fn walk_stmt_addr_of(st: &Stmt, on_root: &mut dyn FnMut(&str)) {
                 input_constraints,
                 ..
             } = &**data;
-            walk_asm_operands_addr_of(outputs, output_constraints, on_root);
-            walk_asm_operands_addr_of(inputs, input_constraints, on_root);
+            walk_asm_operands_addr_of_mode(outputs, output_constraints, on_root, precise);
+            walk_asm_operands_addr_of_mode(inputs, input_constraints, on_root, precise);
         },
-        Stmt::Invoke { call, .. } => walk_stmt_addr_of(call, on_root),
+        Stmt::Invoke { call, .. } => walk_stmt_addr_of_mode(call, on_root, precise),
         Stmt::EhLandingPad {
             object, selector, ..
         } => {
-            walk_expr_addr_of(object, on_root);
-            walk_expr_addr_of(selector, on_root);
+            walk_expr_addr_of_mode(object, on_root, precise);
+            walk_expr_addr_of_mode(selector, on_root, precise);
         },
     }
 }
 
 /// 把一组 asm 操作数与其约束串配对遍历：内存约束的操作数根对象算「地址已被取走」。
-fn walk_asm_operands_addr_of(ops: &[Expr], constraints: &[String], on_root: &mut dyn FnMut(&str)) {
+fn walk_asm_operands_addr_of_mode(
+    ops: &[Expr],
+    constraints: &[String],
+    on_root: &mut dyn FnMut(&str),
+    precise: bool,
+) {
     for (i, o) in ops.iter().enumerate() {
         if constraints
             .get(i)
@@ -593,7 +618,7 @@ fn walk_asm_operands_addr_of(ops: &[Expr], constraints: &[String], on_root: &mut
             }
         }
         // 操作数本身仍要递归：`"r"(&x)` 里已经有真正的 AddrOf。
-        walk_expr_addr_of(o, on_root);
+        walk_expr_addr_of_mode(o, on_root, precise);
     }
 }
 
@@ -604,23 +629,27 @@ fn constraint_is_memory(c: &str) -> bool {
 }
 
 fn walk_expr_addr_of(e: &Expr, on_root: &mut dyn FnMut(&str)) {
+    walk_expr_addr_of_mode(e, on_root, false);
+}
+
+fn walk_expr_addr_of_mode(e: &Expr, on_root: &mut dyn FnMut(&str), precise: bool) {
     match e {
         Expr::AddrOf { e: inner, .. } => {
             if let Some(root) = ident_root_name(inner) {
                 on_root(&root);
             }
-            walk_expr_addr_of(inner, on_root);
+            walk_expr_addr_of_mode(inner, on_root, precise);
         },
         Expr::Binop { l, r, .. }
         | Expr::Assign { l, r, .. }
         | Expr::Comma { l, r, .. }
         | Expr::Index { arr: l, idx: r, .. } => {
-            walk_expr_addr_of(l, on_root);
-            walk_expr_addr_of(r, on_root);
+            walk_expr_addr_of_mode(l, on_root, precise);
+            walk_expr_addr_of_mode(r, on_root, precise);
         },
         Expr::Deref { e: inner, ty, .. } => {
-            if crate::semantics::scalar_alias_deref(inner, ty).is_none() {
-                walk_expr_addr_of(inner, on_root);
+            if !(precise && crate::semantics::scalar_alias_deref(inner, ty).is_some()) {
+                walk_expr_addr_of_mode(inner, on_root, precise);
             }
         },
         Expr::Unary { e: inner, .. }
@@ -632,32 +661,32 @@ fn walk_expr_addr_of(e: &Expr, on_root: &mut dyn FnMut(&str)) {
         | Expr::PostInc { e: inner, .. }
         | Expr::PostDec { e: inner, .. }
         | Expr::PreInc { e: inner, .. }
-        | Expr::PreDec { e: inner, .. } => walk_expr_addr_of(inner, on_root),
-        Expr::Member { expr: base, .. } => walk_expr_addr_of(base, on_root),
+        | Expr::PreDec { e: inner, .. } => walk_expr_addr_of_mode(inner, on_root, precise),
+        Expr::Member { expr: base, .. } => walk_expr_addr_of_mode(base, on_root, precise),
         Expr::Cond {
             cond, then_, else_, ..
         } => {
-            walk_expr_addr_of(cond, on_root);
-            walk_expr_addr_of(then_, on_root);
-            walk_expr_addr_of(else_, on_root);
+            walk_expr_addr_of_mode(cond, on_root, precise);
+            walk_expr_addr_of_mode(then_, on_root, precise);
+            walk_expr_addr_of_mode(else_, on_root, precise);
         },
         Expr::Call { callee, args, .. } => {
-            walk_expr_addr_of(callee, on_root);
+            walk_expr_addr_of_mode(callee, on_root, precise);
             for a in args {
-                walk_expr_addr_of(a, on_root);
+                walk_expr_addr_of_mode(a, on_root, precise);
             }
         },
         // 以下四个变体以前全部落在 `_ => {}` 里，也就是**静默不递归**。它们不是
         // 罕见形态：`({ int *p = &x; })` 里的 `&x` 被漏报，GVN 就会把 `x` 当成
         // 「没被取过址」而参与合并；同一个判据将来也要管住寄存器绑定。
         // 这里不留 `_`：以后新增 `Expr` 变体会直接编不过，而不是静默漏报。
-        Expr::StmtExpr { block, .. } => walk_addr_of(block, on_root),
+        Expr::StmtExpr { block, .. } => walk_addr_of_mode(block, on_root, precise),
         Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
             for it in inits {
                 match it {
-                    crate::ast::InitItem::Expr(e) => walk_expr_addr_of(e, on_root),
+                    crate::ast::InitItem::Expr(e) => walk_expr_addr_of_mode(e, on_root, precise),
                     crate::ast::InitItem::Designated { value, .. } => {
-                        walk_expr_addr_of(value, on_root)
+                        walk_expr_addr_of_mode(value, on_root, precise)
                     },
                 }
             }
@@ -670,15 +699,15 @@ fn walk_expr_addr_of(e: &Expr, on_root: &mut dyn FnMut(&str)) {
                 input_constraints,
                 ..
             } = &**data;
-            walk_asm_operands_addr_of(outputs, output_constraints, on_root);
-            walk_asm_operands_addr_of(inputs, input_constraints, on_root);
+            walk_asm_operands_addr_of_mode(outputs, output_constraints, on_root, precise);
+            walk_asm_operands_addr_of_mode(inputs, input_constraints, on_root, precise);
         },
         // `va_arg(ap, T)` 会原地修改 va_list 对象，它的地址必然对外可见。
         Expr::VaArg { ap, .. } => {
             if let Some(root) = ident_root_name(ap) {
                 on_root(&root);
             }
-            walk_expr_addr_of(ap, on_root);
+            walk_expr_addr_of_mode(ap, on_root, precise);
         },
         Expr::VaArgPack { .. } => {},
         // 叶子：没有子表达式（`LabelAddr` 是 `&&label`，只涉及标号）。

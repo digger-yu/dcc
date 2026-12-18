@@ -4502,14 +4502,11 @@ pub fn build_from_func_mir_with_tables(
     f: &FuncDecl,
     table_labels: Option<&HashMap<String, Vec<String>>>,
 ) -> Option<Function> {
-    let addr_taken: HashSet<String> = match crate::facts::escaped_names_for(f) {
-        Some(escaped) => escaped,
-        None => f
-            .body
-            .as_ref()
-            .map(crate::ast_gvn::addr_escaped_names)
-            .unwrap_or_default(),
-    };
+    let addr_taken: HashSet<String> = f
+        .body
+        .as_ref()
+        .map(crate::ast_gvn::ssa_addr_escaped_names)
+        .unwrap_or_default();
     // MIR consumes the CFG directly, so there is no structured-rebuild cost to
     // bail out on: build impure ?:/&&/|| as explicit CFG on the first pass
     // instead of paying for a failed strict build and a second lowering.
@@ -4579,14 +4576,11 @@ fn build_from_func_mode(f: &FuncDecl, analysis_only: bool) -> Option<Function> {
     // ~12 s。`addr_escaped_names` 与 builder 的 `Expr::AddrOf` 同源（AST 穷举），
     // 事实集再补 `PreservedDecl` 的 `&x`；volatile 标量局部即使源码不写 `&`，
     // builder 也会发 `AddrOf`，这里按限定符补进同一个集合，布局与旧真实遍一致。
-    let addr_taken: HashSet<String> = match crate::facts::escaped_names_for(f) {
-        Some(escaped) => escaped,
-        None => f
-            .body
-            .as_ref()
-            .map(crate::ast_gvn::addr_escaped_names)
-            .unwrap_or_default(),
-    };
+    let addr_taken: HashSet<String> = f
+        .body
+        .as_ref()
+        .map(crate::ast_gvn::ssa_addr_escaped_names)
+        .unwrap_or_default();
     // Volatile local names are added after `collect_local_decls` inside
     // `build_ssa_once` (same traversal fills `func.local_quals`), avoiding a
     // second whole-AST declarations pass per function.

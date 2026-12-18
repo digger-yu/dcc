@@ -338,4 +338,10 @@ int main(void) {
         "MIR 标量别名读写或浮点取负/比较语义错误",
         &[("DCC_MIR", "1")],
     );
+    assert_all_levels_match_gcc_env(
+        "stage-d-legacy-alias-float",
+        SRC,
+        "legacy 标量别名读写语义错误",
+        &[],
+    );
 }
