@@ -425,6 +425,17 @@ impl<'a> Lowerer<'a> {
             || self.param_types.contains_key(name)
     }
 
+    /// Whether an SSA version has already been materialised as a scalar
+    /// virtual register.  A syntactic array type can come from an
+    /// imprecise SSA result type (for example pointer arithmetic keeps the
+    /// lhs array type); those values have a vreg and must not decay to the
+    /// address of a fabricated stack temporary.
+    fn var_has_vreg(&self, v: &crate::ssa::ir::SsaVar) -> bool {
+        self.vregs
+            .get(v.base.as_str())
+            .is_some_and(|versions| versions.contains_key(&v.version))
+    }
+
     fn local_type(&self, name: &str) -> Option<Type> {
         self.ssa
             .local_types
@@ -665,9 +676,11 @@ impl<'a> Lowerer<'a> {
         let expected = expected.filter(|s| !s.is_bool);
         match op {
             Operand::Var(v) => {
-                if matches!(v.ty, Type::Array(_, _))
-                    && (self.is_local_name(&v.base) || self.global_names.contains(&v.base))
-                {
+                if matches!(v.ty, Type::Array(_, _)) && !self.var_has_vreg(v) {
+                    // Arrays decay to the address of their backing object,
+                    // including synthetic aggregate temporaries such as a
+                    // `?:` selecting between two string literals which have
+                    // no scalar vreg definition of their own.
                     let base = v.base.clone();
                     let ty = v.ty.clone();
                     let r = self.object_addr_for_base(&base, &ty, span)?;
@@ -1193,9 +1206,28 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// A constant index outside a complete array object is undefined
+    /// behaviour.  The legacy emitter keeps the surrounding frame layout, so
+    /// let it handle such functions rather than inventing observable stack
+    /// reads in MIR (which would also make optimisation levels diverge).
+    fn static_index_out_of_bounds(arr: &Operand, idx: &Operand) -> bool {
+        let n = match arr {
+            Operand::Var(v) => match &v.ty {
+                Type::Array(_, ArraySize::Const(n)) if *n > 0 => *n as i128,
+                _ => return false,
+            },
+            Operand::SymAddr(_, Type::Array(_, ArraySize::Const(n))) if *n > 0 => *n as i128,
+            _ => return false,
+        };
+        match idx {
+            Operand::Int(v) => *v < 0 || *v >= n,
+            _ => false,
+        }
+    }
+
     fn array_base_addr(&mut self, arr: &Operand, span: &Span) -> Option<Reg> {
         match arr {
-            Operand::Var(v) if matches!(v.ty, Type::Array(_, _)) => {
+            Operand::Var(v) if matches!(v.ty, Type::Array(_, _)) && !self.var_has_vreg(v) => {
                 let base = v.base.clone();
                 let ty = v.ty.clone();
                 self.object_addr_for_base(&base, &ty, span)
@@ -4273,6 +4305,7 @@ impl<'a> Lowerer<'a> {
         args: &[Operand],
         ret_ty: &Type,
         span: &Span,
+        ssa_arg_tys: Option<&[Type]>,
     ) -> Option<()> {
         let (direct, indirect) = match callee {
             Operand::SymAddr(n, ty) | Operand::FnAddr(n, ty)
@@ -4358,15 +4391,22 @@ impl<'a> Lowerer<'a> {
             let ty = match declared {
                 Some(t) => t.clone(),
                 None => {
-                    // Variadic/unknown argument: default promotions.  For an
-                    // untyped SSA integer literal recover its original type
-                    // from the builder's constant-type table; if a folded
-                    // literal no longer fits i32, promote it to long/ulong so
-                    // it is neither truncated nor stored as a 4-byte stack
-                    // argument.
-                    let mut t = self.operand_type_hint(a).unwrap_or(Type::Int);
+                    // Variadic/unknown argument: default promotions.  Prefer
+                    // the AST argument type recorded by the SSA builder (an
+                    // SCCP-folded `__int128` expression becomes an untyped
+                    // `Operand::Int` and must not silently shrink to 64 bits).
+                    // Otherwise recover the literal type from the builder's
+                    // constant-type table; if a folded literal no longer fits
+                    // i32, promote it to long/ulong so it is neither truncated
+                    // nor stored as a 4-byte stack argument.
+                    let recorded = ssa_arg_tys.and_then(|tys| tys.get(i)).cloned();
+                    let mut t = recorded
+                        .or_else(|| self.operand_type_hint(a))
+                        .unwrap_or(Type::Int);
                     if let Operand::Int(v) = a {
-                        if *v < i32::MIN as i128 || *v > i32::MAX as i128 {
+                        if *v < i64::MIN as i128 || *v > u64::MAX as i128 {
+                            t = if *v < 0 { Type::Int128 } else { Type::UInt128 };
+                        } else if *v < i32::MIN as i128 || *v > i32::MAX as i128 {
                             t = if *v >= i64::MIN as i128 && *v <= i64::MAX as i128 {
                                 Type::Long
                             } else {
@@ -4399,6 +4439,48 @@ impl<'a> Lowerer<'a> {
                 let n8 = mir_small_int_aggregate(&ty)?;
                 if abi_gp + n8 > 6 {
                     return None;
+                }
+                // Scalar argument passed to an aggregate parameter is the
+                // transparent_union ABI shape: pass the member value in the
+                // aggregate's first GP slot (zero-extended to 8 bytes) instead
+                // of loading bytes from the operand's address (which for a
+                // pointer value would dereference that pointer).
+                let arg_ty = self.operand_type_hint(a);
+                let scalar_arg = match &arg_ty {
+                    Some(Type::Struct(..) | Type::Union(..)) => false,
+                    Some(_) => true,
+                    None => {
+                        !matches!(a, Operand::Var(v) if matches!(v.ty, Type::Struct(..) | Type::Union(..)))
+                    },
+                };
+                if scalar_arg {
+                    let sc = arg_ty.as_ref().and_then(scalar_of).unwrap_or(Scalar {
+                        is_bool: false,
+                        is_float: false,
+                        width: 8,
+                        signed: false,
+                    });
+                    if sc.is_float {
+                        return None;
+                    }
+                    let v = self.lower_operand_value(a, Some(sc), span)?;
+                    let wide = Scalar {
+                        is_bool: false,
+                        is_float: false,
+                        width: 8,
+                        signed: false,
+                    };
+                    let v = if sc.width < 8 || sc.is_bool {
+                        self.convert_value(v, sc, wide, span)?
+                    } else {
+                        v
+                    };
+                    lowered.push((v, Type::ULongLong));
+                    for _ in 1..n8 {
+                        lowered.push((Value::Imm(0), Type::ULongLong));
+                    }
+                    abi_gp += n8;
+                    continue;
                 }
                 let addr = self.aggregate_operand_addr(a, &ty, span)?;
                 let size = ty.size().max(1) as i64;
@@ -4865,6 +4947,9 @@ impl<'a> Lowerer<'a> {
                 Some(())
             },
             InstKind::IndexLoad { arr, idx, ty, .. } => {
+                if Self::static_index_out_of_bounds(arr, idx) {
+                    return None;
+                }
                 let dest = inst.dest.as_ref()?;
                 let base = self.array_base_addr(arr, span)?;
                 let elem = ty.size().max(1) as i64;
@@ -4918,6 +5003,9 @@ impl<'a> Lowerer<'a> {
             InstKind::IndexStore {
                 arr, idx, src, ty, ..
             } => {
+                if Self::static_index_out_of_bounds(arr, idx) {
+                    return None;
+                }
                 let base = self.array_base_addr(arr, span)?;
                 let elem = ty.size().max(1) as i64;
                 let iv = self.scale_index_to_i64(idx, span)?;
@@ -5402,7 +5490,12 @@ impl<'a> Lowerer<'a> {
                     Some(d) => Some(self.dest_vreg(d)?),
                     None => None,
                 };
-                self.lower_call(dst, callee, args, ret_ty, span)
+                let ssa_arg_tys = inst
+                    .dest
+                    .as_ref()
+                    .and_then(|d| self.ssa.call_arg_ty(&d.base))
+                    .map(|t| t.to_vec());
+                self.lower_call(dst, callee, args, ret_ty, span, ssa_arg_tys.as_deref())
             },
             InstKind::VaArg { ap, ty } => {
                 let dst = self.dest_vreg(inst.dest.as_ref()?)?;

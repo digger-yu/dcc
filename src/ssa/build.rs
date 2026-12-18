@@ -2294,7 +2294,10 @@ impl Builder {
                         Expr::Cast { ty, .. } => ty.is_int(),
                         _ => false,
                     });
-                    if guessed_wrong {
+                    let has_wide_int = arg_tys
+                        .iter()
+                        .any(|t| matches!(t, Type::Int128 | Type::UInt128));
+                    if guessed_wrong || has_wide_int {
                         self.func.note_call_arg_tys(d.name(), &arg_tys);
                     }
                 }

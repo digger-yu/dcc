@@ -238,3 +238,61 @@ int main(void) { return budget_probe(4) == 13 ? 0 : 1; }
         let _ = std::fs::remove_file(&out);
     }
 }
+
+#[test]
+fn mir_stage_d_array_decay_transparent_union_and_wide_varargs() {
+    const SRC: &str = r#"
+#include <stdio.h>
+#include <stdarg.h>
+
+typedef union {
+    void *ptr;
+    int *iptr;
+} __attribute__((transparent_union)) any_ptr;
+
+__attribute__((noinline))
+static int take(any_ptr p) { return p.iptr != 0; }
+
+__attribute__((noinline))
+static __int128 mk(long long lo, long long hi) {
+    return ((__int128)hi << 64) | (unsigned long long)lo;
+}
+
+static long long lo_of(__int128 v) { return (long long)v; }
+static long long hi_of(__int128 v) { return (long long)(v >> 64); }
+
+static int probe(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    __int128 a = va_arg(ap, __int128);
+    long long b = va_arg(ap, long long);
+    va_end(ap);
+    return (lo_of(a) == 31 && hi_of(a) == 32 && b == 44) ? 0 : 1;
+}
+
+static void check(int ok, const char *tag) {
+    printf("%-8s %s\n", tag, ok ? "ok" : "MISMATCH");
+}
+
+static int ptr_diff(void) {
+    char buf[4];
+    return (int)(buf + 2 - buf);
+}
+
+int main(void) {
+    int v = 7;
+    void *np = 0;
+    check(take(np) == 0, "null");
+    check(take(&v) == 1, "member");
+    check(ptr_diff() == 2, "decay");
+    check(probe(1, mk(31, 32), 44LL) == 0, "i128va");
+    return 0;
+}
+"#;
+    assert_all_levels_match_gcc_env(
+        "stage-d-mir-array-decay-tu-i128",
+        SRC,
+        "MIR 数组衰变/透明联合/变参 __int128 语义错误",
+        &[("DCC_MIR", "1")],
+    );
+}

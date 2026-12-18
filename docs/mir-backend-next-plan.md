@@ -466,6 +466,28 @@ done
         gcc 18.0s/366MB）；`DCC_MIR_VERIFY=1` 全量通过。
     - 门禁：`make test`、`make opt-eq`（0 OPT-DIFF / 0 COMPILE-FAIL）、
       `cargo clippy --all-targets -- -D warnings` 全绿；disasm/g10 快照更新。
+  - P3 第八批：**MIR 正确性收口：数组衰变、透明联合与 __int128 变参**
+    - `lower_operand_value`/`array_base_addr` 对 Array 类型 Operand 仅在尚无
+      标量 vreg 时按对象地址衰变：`?:` 选字符串字面量等聚合临时量仍取槽地址，
+      而 SSA 指针运算残留的 Array 类型值继续使用已物化的指针 vreg（新增
+      `var_has_vreg`）。修复 `buf+2-buf` 指针差、多出口循环、二维全局数组
+      步长以及 wchar 指针比较等夹具。
+    - 调用实参为标量但形参为聚合（`transparent_union`）时，把成员值放入
+      聚合第一个 8 字节 GP 槽（小整数零扩展、其余块清零），不再从实参地址
+      解引用取字节；修复 NULL 与指针成员透明联合调用。
+    - 常量索引静态越界的 `IndexLoad`/`IndexStore` 让 MIR lowering 返回 `None`
+      回退 legacy，避免 UB 栈读取在 MIR 帧布局下随优化档位产生可观测差异。
+    - SSA 构建器在调用实参含 `__int128`/`__uint128` 时记录 `call_arg_tys`；
+      MIR 变参 lowering 优先采用记录类型，并把超出 i64/u64 范围的折叠常量
+      识别为 128 位类型后回退，不再静默截断成 `ULong`。修复 4 个
+      `va_arg(__int128)` / 全局 `va_list` 夹具。
+    - `tests/integration/stage_d_mir.rs` 新增数组衰变、透明联合与折叠常量
+      `__int128` 变参回归测试。
+    - 门禁：`DCC_MIR=1 make opt-eq` 由 15 OPT-DIFF / 9 文件降为
+      **0 OPT-DIFF / 0 COMPILE-FAIL**；legacy `make opt-eq` 0 OPT-DIFF；
+      `make test` 6280 项全绿；`cargo clippy --all-targets -- -D warnings`
+      全绿；SQLite `DCC_MIR=1 DCC_MIR_VERIFY=1` 编译 2400 函数全通过，
+      `--verify` 哈希保持 `23674002 573a4409...` / `65386787 199446be...`。
   - 下一步：继续压缩 VdbeExec 剩余的 mov/访存与 32 位值模型冗余扩展，并评估 P3
     默认化门禁（-O2/-O3 默认启用 MIR）。
 
