@@ -59,12 +59,9 @@ jg <j_dowhile>
 mov %rcx,%rax
 ret
 j_float_still_materializes:
-ucomisd %xmm1,%xmm0
-setb %al
+ucomisd %xmm0,%xmm1
+seta %al
 movzbq %al,%rax
-setnp %r10b
-movzbq %r10b,%r10
-and %r10,%rax
 test %eax,%eax
 jne <j_float_still_materializes>
 mov $0x0,%eax

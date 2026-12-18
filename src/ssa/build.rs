@@ -1636,6 +1636,14 @@ impl Builder {
     ///
     /// 两个调用点（`lower_mem_rmw` 的读—改—写、`Expr::AsmExpr` 的 `"m"`/`"+m"`
     /// 操作数）共用这一份：地址是 SSA 值，左值形态不是。
+    fn alias_ident_expr(ident: &crate::ast::Ident, var_ty: &Type, span: &Span) -> Expr {
+        Expr::Ident {
+            name: ident.clone(),
+            span: span.clone(),
+            ty: var_ty.clone(),
+        }
+    }
+
     fn lower_lvalue_addr(&mut self, lv: &Expr, span: &Span) -> Operand {
         match lv {
             Expr::Deref { e, .. } => self.lower_expr(e),
@@ -1692,6 +1700,11 @@ impl Builder {
         // `new` 的类型由调用方给（复合赋值时是原 `Binop` 自己的 `ty`）：这里造的是一
         // 条 IR 里的 Bin，AST 上那一层的类型信息不会自己流过来，写错了下游的宽度/
         // 符号性就跟着错。
+        if let Expr::Deref { e, ty: dty, .. } = lv {
+            if crate::semantics::scalar_alias_deref(e, dty).is_some() {
+                return None;
+            }
+        }
         let new_ty = res_ty.cloned().unwrap_or_else(|| ty.clone());
         let is_volatile = self.lvalue_is_volatile(lv);
         let addr: Operand = self.lower_lvalue_addr(lv, span);
@@ -2473,6 +2486,16 @@ impl Builder {
                 // 以这里不需要退路。（判据本身见 git 历史里那次误归因，教训记在文档。）
                 if matches!(ty, Type::Array(_, _)) {
                     return self.lower_expr(e);
+                }
+                if let Some((ident, var_ty, deref_ty)) = crate::semantics::scalar_alias_deref(e, ty)
+                {
+                    let ident_expr = Self::alias_ident_expr(&ident, &var_ty, span);
+                    let cast_expr = Expr::Cast {
+                        ty: deref_ty,
+                        e: Box::new(ident_expr),
+                        span: span.clone(),
+                    };
+                    return self.lower_expr_inner(&cast_expr, target);
                 }
                 let o = self.lower_expr(e);
                 let dest = target.unwrap_or_else(|| self.fresh("deref", ty.clone(), span));

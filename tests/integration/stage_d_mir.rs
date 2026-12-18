@@ -296,3 +296,46 @@ int main(void) {
         &[("DCC_MIR", "1")],
     );
 }
+
+#[test]
+fn mir_stage_d_scalar_alias_and_float_ops() {
+    const SRC: &str = r#"
+#include <stdio.h>
+
+static int alias_test(void) {
+    unsigned long long x = 0x1122334455667788ULL;
+    long long y = *(long long *)&x;
+    *(long long *)&x = -42;
+    return (y == (long long)0x1122334455667788ULL) && ((long long)x == -42);
+}
+
+static int float_test(void) {
+    double x = -2.5, y = 1.5;
+    double nx = -x;
+    double ax = x < 0 ? -x : x;
+    int ok = 1;
+    ok &= (x < y);
+    ok &= (x <= -2.5);
+    ok &= (y > x);
+    ok &= (y >= 1.5);
+    ok &= (x != y);
+    ok &= (nx == 2.5);
+    ok &= (ax == 2.5);
+    ok &= !(x == y);
+    printf("%.2f %.2f %.2f\n", nx, ax, x + y);
+    return ok;
+}
+
+int main(void) {
+    int ok = alias_test() && float_test();
+    printf("ok=%d\n", ok);
+    return ok ? 0 : 1;
+}
+"#;
+    assert_all_levels_match_gcc_env(
+        "stage-d-mir-alias-float",
+        SRC,
+        "MIR 标量别名读写或浮点取负/比较语义错误",
+        &[("DCC_MIR", "1")],
+    );
+}

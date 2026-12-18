@@ -2354,6 +2354,18 @@ impl<'a> Lowerer<'a> {
 
         let lv = self.lower_operand_value(l, Some(common), span)?;
         let rv = self.lower_operand_value(r, Some(common), span)?;
+        // Canonicalise commutative integer operations so an immediate lives on
+        // the rhs.  The isel patterns fold `Mov dst, reg; Alu/Imul dst, imm`
+        // into LEA/shift/imm forms; with the immediate on the lhs that shape
+        // could not match and produced extra materialisation moves.
+        let (lv, rv) = if matches!(lv, Value::Imm(_))
+            && !matches!(rv, Value::Imm(_))
+            && matches!(op, BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor)
+        {
+            (rv, lv)
+        } else {
+            (lv, rv)
+        };
         let w = common.width.max(4);
         let is_identity_rhs = matches!(&rv, Value::Imm(0))
             && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor);
@@ -2916,9 +2928,25 @@ impl<'a> Lowerer<'a> {
                     span,
                 );
                 if name.contains("fabs") {
+                    let mask = if ret_sc.width == 4 {
+                        0x7fff_ffffu64
+                    } else {
+                        0x7fff_ffff_ffff_ffffu64
+                    };
+                    let tmp = self.tmp_reg(RegClass::Xmm, ret_sc.width);
                     self.emit(
-                        MirInstKind::FloatAbs {
+                        MirInstKind::FloatConst {
+                            dst: tmp,
+                            bits: mask,
+                            width: ret_sc.width,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::FloatAlu {
+                            op: FloatAluOp::And,
                             dst,
+                            src: tmp,
                             width: ret_sc.width,
                         },
                         span,
@@ -4710,9 +4738,25 @@ impl<'a> Lowerer<'a> {
                                 },
                                 span,
                             );
+                            let mask = if sc.width == 4 {
+                                0x8000_0000u64
+                            } else {
+                                0x8000_0000_0000_0000u64
+                            };
+                            let tmp = self.tmp_reg(RegClass::Xmm, sc.width);
                             self.emit(
-                                MirInstKind::FloatNeg {
+                                MirInstKind::FloatConst {
+                                    dst: tmp,
+                                    bits: mask,
+                                    width: sc.width,
+                                },
+                                span,
+                            );
+                            self.emit(
+                                MirInstKind::FloatAlu {
+                                    op: FloatAluOp::Xor,
                                     dst,
+                                    src: tmp,
                                     width: sc.width,
                                 },
                                 span,

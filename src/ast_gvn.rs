@@ -618,11 +618,15 @@ fn walk_expr_addr_of(e: &Expr, on_root: &mut dyn FnMut(&str)) {
             walk_expr_addr_of(l, on_root);
             walk_expr_addr_of(r, on_root);
         },
+        Expr::Deref { e: inner, ty, .. } => {
+            if crate::semantics::scalar_alias_deref(inner, ty).is_none() {
+                walk_expr_addr_of(inner, on_root);
+            }
+        },
         Expr::Unary { e: inner, .. }
         | Expr::Cast { e: inner, .. }
         | Expr::Real { e: inner, .. }
         | Expr::Imag { e: inner, .. }
-        | Expr::Deref { e: inner, .. }
         | Expr::SizeofExpr { e: inner, .. }
         | Expr::AlignofExpr { e: inner, .. }
         | Expr::PostInc { e: inner, .. }

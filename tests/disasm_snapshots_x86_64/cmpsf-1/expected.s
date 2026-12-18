@@ -1,10 +1,10 @@
 feq:
 ucomiss %xmm1,%xmm0
+jnp <feq>
+mov $0x0,%eax
+jmp <feq>
 sete %al
 movzbq %al,%rax
-setnp %r10b
-movzbq %r10b,%r10
-and %r10,%rax
 test %eax,%eax
 jne <feq>
 mov $0x8c,%eax
@@ -14,11 +14,11 @@ ret
 <nop padding>
 fne:
 ucomiss %xmm1,%xmm0
+jnp <fne>
+mov $0x1,%eax
+jmp <fne>
 setne %al
 movzbq %al,%rax
-setp %r10b
-movzbq %r10b,%r10
-or %r10,%rax
 test %eax,%eax
 jne <fne>
 mov $0x8c,%eax
@@ -27,12 +27,9 @@ mov $0xd,%eax
 ret
 <nop padding>
 flt:
-ucomiss %xmm1,%xmm0
-setb %al
+ucomiss %xmm0,%xmm1
+seta %al
 movzbq %al,%rax
-setnp %r10b
-movzbq %r10b,%r10
-and %r10,%rax
 test %eax,%eax
 jne <flt>
 mov $0x8c,%eax
@@ -44,9 +41,6 @@ fge:
 ucomiss %xmm1,%xmm0
 setae %al
 movzbq %al,%rax
-setnp %r10b
-movzbq %r10b,%r10
-and %r10,%rax
 test %eax,%eax
 jne <fge>
 mov $0x8c,%eax
@@ -58,9 +52,6 @@ fgt:
 ucomiss %xmm1,%xmm0
 seta %al
 movzbq %al,%rax
-setnp %r10b
-movzbq %r10b,%r10
-and %r10,%rax
 test %eax,%eax
 jne <fgt>
 mov $0x8c,%eax
@@ -69,12 +60,9 @@ mov $0xd,%eax
 ret
 <nop padding>
 fle:
-ucomiss %xmm1,%xmm0
-setbe %al
+ucomiss %xmm0,%xmm1
+setae %al
 movzbq %al,%rax
-setnp %r10b
-movzbq %r10b,%r10
-and %r10,%rax
 test %eax,%eax
 jne <fle>
 mov $0x8c,%eax

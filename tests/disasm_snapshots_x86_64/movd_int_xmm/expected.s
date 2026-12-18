@@ -1,11 +1,9 @@
 negate_f:
-movd %xmm0,%r10d
-xor $0x80000000,%r10d
-movd %r10d,%xmm0
+movss 0x0(%rip),%xmm1
+xorps %xmm1,%xmm0
 ret
 <nop padding>
 negate_d:
-movq %xmm0,%r10
-btc $0x3f,%r10
-movq %r10,%xmm0
+movsd 0x0(%rip),%xmm1
+xorpd %xmm1,%xmm0
 ret

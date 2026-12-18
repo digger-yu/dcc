@@ -355,6 +355,8 @@ pub enum FloatAluOp {
     Sub,
     Mul,
     Div,
+    And,
+    Xor,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

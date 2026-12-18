@@ -754,11 +754,11 @@ mov $0x2,%ecx
 idiv %ecx
 cvtsi2ss %eax,%xmm0
 ucomiss %xmm0,%xmm1
+jnp <main>
+mov $0x1,%eax
+jmp <main>
 setne %al
 movzbq %al,%rax
-setp %r10b
-movzbq %r10b,%r10
-or %r10,%rax
 test %eax,%eax
 jne <main>
 lea 0x1(%rsi),%esi

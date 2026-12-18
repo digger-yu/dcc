@@ -89,7 +89,18 @@ pub(super) fn lower_lvalue(
         b.define(v.clone());
         return Some(v);
     }
-    if let Expr::Deref { e: inner, .. } = l {
+    if let Expr::Deref {
+        e: inner, ty: lty, ..
+    } = l
+    {
+        if let Some((ident, var_ty, _deref_ty)) = crate::semantics::scalar_alias_deref(inner, lty) {
+            let ident_expr = Expr::Ident {
+                name: ident,
+                span: span.clone(),
+                ty: var_ty.clone(),
+            };
+            return lower_lvalue(&ident_expr, _op, src, span, &var_ty, b);
+        }
         let addr = b.lower_expr(inner);
         let store_volatile = match inner.ty() {
             Type::Ptr(qt) => qt.is_volatile(),

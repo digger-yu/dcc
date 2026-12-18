@@ -911,9 +911,18 @@ fn emit_float_alu(cg: &mut Codegen, op: FloatAluOp, dst: Reg, src: Reg, width: u
         FloatAluOp::Mul => 0x59,
         FloatAluOp::Sub => 0x5C,
         FloatAluOp::Div => 0x5E,
+        FloatAluOp::And => 0x54,
+        FloatAluOp::Xor => 0x57,
     };
     let mut out = Vec::new();
-    out.push(if width == 4 { 0xF3 } else { 0xF2 });
+    match op {
+        FloatAluOp::And | FloatAluOp::Xor => {
+            if width == 8 {
+                out.push(0x66);
+            }
+        },
+        _ => out.push(if width == 4 { 0xF3 } else { 0xF2 }),
+    }
     push_rex(&mut out, false, d, 0, s, false);
     out.extend_from_slice(&[0x0F, opc, modrm_reg(d, s)]);
     emit(cg, &out);
@@ -1387,37 +1396,43 @@ fn emit_cmp_set(
         else {
             return;
         };
+        let Some(d) = gp_of(dst) else { return };
+        // Select an ordered single-condition encoding where possible.
+        // UCOMISD sets CF=ZF=PF=1 on unordered, so SETA/SETAE already
+        // reject NaN.  For `<`/`<=` swap the operands and use SETA/SETAE.
+        let (cl, cr, single_cc, need_parity) = match cc_in {
+            Cc::G | Cc::A => (l, r, Cc::A, false),
+            Cc::Ge | Cc::Ae => (l, r, Cc::Ae, false),
+            Cc::L | Cc::B => (r, l, Cc::A, false),
+            Cc::Le | Cc::Be => (r, l, Cc::Ae, false),
+            Cc::P => (l, r, Cc::P, false),
+            Cc::Np => (l, r, Cc::Np, false),
+            Cc::E | Cc::Ne => (l, r, cc_in, true),
+            _ => (l, r, arg_cc_for_float(cc_in), false),
+        };
         let mut out = Vec::new();
-        out.push(if width == 4 { 0xF3 } else { 0x66 });
         if width == 8 {
             // ucomisd is 66 0F 2E /r
-            out.clear();
             out.push(0x66);
-        } else {
-            // ucomiss is 0F 2E /r (no prefix)
-            out.clear();
         }
-        push_rex(&mut out, false, l, 0, r, false);
-        out.extend_from_slice(&[0x0F, 0x2E, modrm_reg(l, r)]);
+        push_rex(&mut out, false, cl, 0, cr, false);
+        out.extend_from_slice(&[0x0F, 0x2E, modrm_reg(cl, cr)]);
         emit(cg, &out);
-        let cc = arg_cc_for_float(cc_in);
-        let scratch = Reg::Phys(PhysReg::gp(10));
-        let Some(d) = gp_of(dst) else { return };
-        let Some(s) = gp_of(scratch) else { return };
-        match cc_in {
-            Cc::P => emit_setcc(cg, Cc::P, dst),
-            Cc::Np => emit_setcc(cg, Cc::Np, dst),
-            Cc::Ne => {
-                // `a != b` is true when unordered (NaN) as well as ZF == 0.
-                emit_setcc(cg, Cc::Ne, dst);
-                emit_setcc(cg, Cc::P, scratch);
-                emit_alu_reg(cg, AluOp::Or, d, s, 8);
-            },
-            _ => {
-                emit_setcc(cg, cc, dst);
-                emit_setcc(cg, Cc::Np, scratch);
-                emit_alu_reg(cg, AluOp::And, d, s, 8);
-            },
+        if need_parity {
+            // Ordered equality/inequality: only the rare NaN path differs
+            // from the single SETcc result.  Keep the common ordered path
+            // straight-line and avoid a GP scratch register.
+            let ordered = cg.fresh_label();
+            let done = cg.fresh_label();
+            emit_jcc(cg, Cc::Np, &ordered);
+            let cold = if matches!(cc_in, Cc::Ne) { 1 } else { 0 };
+            emit_mov_imm(cg, d, cold, 4);
+            cg.jmp_rel32(&done, JumpKind::Jmp);
+            cg.label(&ordered);
+            emit_setcc(cg, single_cc, dst);
+            cg.label(&done);
+        } else {
+            emit_setcc(cg, single_cc, dst);
         }
         return;
     }

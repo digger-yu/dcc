@@ -488,6 +488,31 @@ done
       `make test` 6280 项全绿；`cargo clippy --all-targets -- -D warnings`
       全绿；SQLite `DCC_MIR=1 DCC_MIR_VERIFY=1` 编译 2400 函数全通过，
       `--verify` 哈希保持 `23674002 573a4409...` / `65386787 199446be...`。
+  - P3 第九批：**MIR/SSA 标量别名提升、冗余扩展消除与浮点指令精简**
+    - `semantics::scalar_alias_deref` 识别同宽整数/指针标量的
+      `*(T *)&x` 位保持别名；`addr_escaped_names` 不再把该形态计作地址逃逸，
+      SSA 读取降为 `(T)x`、赋值降为直接写 `x`，复合赋值/自增等未覆盖形态
+      保守回退 legacy。SQLite 内联 `sqlite3VarintValue` 的 `iKey` 不再强制
+      落栈，`sqlite3BtreeTableMoveto` 指令 360→334、`r13` 访存 84→61。
+    - 二元可交换运算（Add/Mul/And/Or/Xor）在 lowering 期把立即数规范到
+      rhs，使 isel 的 `Mov+Alu/Imul` 折叠成 LEA/移位/立即数形态。
+    - isel 新增 pre-RA `strip_redundant_converts_pre_ra`：按 vreg 高位扩展
+      事实（单定义全局 + 块内两地址多定义局部跟踪）删除冗余整数 Convert，
+      其余改为可参与 RA 合并的 `Mov`，post-RA no-op 清理删除自复制。
+    - 浮点比较 `CmpSet` 对有序比较改用单条 SETA/SETAE（`<`/`<=` 交换操作数），
+      相等/不等仅在罕见 NaN 分支走 parity 路径；`FloatNeg`/`FloatAbs` 改为
+      `FloatConst` 掩码 + SSE `FloatAlu And/Xor`，去掉对 `%r10` 的占用。
+    - `stage_d_mir` 新增标量别名读写与浮点取负/比较回归；disasm 快照与
+      g10 float/stmt_expr 基线随代码生成变化刷新。
+    - 新指标（SQLite 3.54.1 `-O2`）：对象 `.text` 1,271,950 → **1,264,490 B**
+      （约 -7.5KB）；静态指令总数 280,700 → **278,483**；VdbeExec 8,990 →
+      **8,946**；四档 `main,cte,orm,fp` 同机中位数 5.722s → **5.700s**，
+      `main` ~2.03s 持平（gcc ~1.53s / 4.13s）；验证哈希保持
+      `23674002 573a4409...` / `65386787 199446be...`。
+    - 门禁：`DCC_MIR=1 make opt-eq` 与 legacy `make opt-eq` 均 0 OPT-DIFF /
+      0 COMPILE-FAIL；`make test` 6281 项全绿；SQLite `DCC_MIR_VERIFY=1`
+      2400 函数全通过；`cargo clippy --all-targets -- -D warnings` 全绿；
+      disasm/g10 快照通过。
   - 下一步：继续压缩 VdbeExec 剩余的 mov/访存与 32 位值模型冗余扩展，并评估 P3
     默认化门禁（-O2/-O3 默认启用 MIR）。
 

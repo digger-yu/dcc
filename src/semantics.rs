@@ -10,6 +10,62 @@
 
 use crate::ast::{self, find_field, ArraySize, Expr, Type};
 
+/// Recognise the C idiom `*(T *)&x` when `x` is a scalar object whose storage
+/// size matches `T` and both are plain integer/pointer types.  On the target
+/// this is a bit-preserving alias of `(T)x` for reads and an assignment to `x`
+/// for writes; treating it as such keeps `x` promotable to an SSA value instead
+/// of forcing a stack home solely because its address was taken.
+pub fn scalar_alias_deref(cast_expr: &Expr, deref_ty: &Type) -> Option<(ast::Ident, Type, Type)> {
+    let Expr::Cast {
+        ty: Type::Ptr(qt),
+        e: inner,
+        ..
+    } = cast_expr
+    else {
+        return None;
+    };
+    if qt.is_volatile() || qt.base != *deref_ty {
+        return None;
+    }
+    let Expr::AddrOf { e: id, .. } = inner.as_ref() else {
+        return None;
+    };
+    let Expr::Ident {
+        name, ty: var_ty, ..
+    } = id.as_ref()
+    else {
+        return None;
+    };
+    fn bit_alias_scalar(ty: &Type) -> bool {
+        matches!(
+            ty,
+            Type::Char
+                | Type::SChar
+                | Type::UChar
+                | Type::Char8
+                | Type::Char16
+                | Type::Char32
+                | Type::Short
+                | Type::UShort
+                | Type::Int
+                | Type::UInt
+                | Type::Long
+                | Type::ULong
+                | Type::LongLong
+                | Type::ULongLong
+                | Type::Ptr(_)
+        )
+    }
+    if !bit_alias_scalar(var_ty)
+        || !bit_alias_scalar(deref_ty)
+        || var_ty.size() == 0
+        || var_ty.size() != deref_ty.size()
+    {
+        return None;
+    }
+    Some((name.clone(), var_ty.clone(), deref_ty.clone()))
+}
+
 // Layer 1: 对象解析 (resolve)
 
 /// 源名称解析后的对象身份。

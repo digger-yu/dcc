@@ -39,6 +39,7 @@ pub(crate) fn select(mir: &mut MirFunction, _frame_pointer: bool) {
     cleanup_machine(mir);
     cfgopt::cleanup_cfg(mir);
     fuse_memory_ops(mir);
+    strip_redundant_converts_pre_ra(mir);
     mark_branch_only_cmps(mir);
     finalize_operand_flags(mir);
 }
@@ -843,6 +844,187 @@ fn select_instructions(mir: &mut MirFunction) {
             }
             out.push(bb.insts[i].clone());
             i += 1;
+        }
+        bb.insts = out;
+    }
+}
+
+/// Remove integer widening Convert instructions that are already implied by
+/// the source value's upper-bit state.  Unlike the post-RA cleanup in the
+/// frame pass, this runs while registers are still virtual so the resulting
+/// Mov copies can participate in register-allocation coalescing and vanish
+/// completely when the two values share a colour.
+fn strip_redundant_converts_pre_ra(mir: &mut MirFunction) {
+    use std::collections::HashMap;
+
+    fn lookup_prop(
+        local: &HashMap<Reg, Option<(u8, bool)>>,
+        global: &HashMap<Reg, Option<(u8, bool)>>,
+        r: Reg,
+    ) -> Option<(u8, bool)> {
+        match local.get(&r) {
+            Some(v) => *v,
+            None => global.get(&r).copied().flatten(),
+        }
+    }
+
+    fn inst_dst_prop(
+        kind: &MirInstKind,
+        local: &HashMap<Reg, Option<(u8, bool)>>,
+        global: &HashMap<Reg, Option<(u8, bool)>>,
+    ) -> Option<(Reg, Option<(u8, bool)>)> {
+        match kind {
+            MirInstKind::Load {
+                dst, width, signed, ..
+            }
+            | MirInstKind::SpillLoad {
+                dst, width, signed, ..
+            } => Some((*dst, Some((*width, *signed)))),
+            MirInstKind::Mov { dst, src, width } => {
+                let p = match src {
+                    Value::Reg(r) if *width == 8 => lookup_prop(local, global, *r),
+                    Value::Imm(_) => Some((8, false)),
+                    _ if *width == 4 => Some((4, false)),
+                    _ => None,
+                };
+                Some((*dst, p))
+            },
+            MirInstKind::Alu { dst, width, .. }
+            | MirInstKind::Imul { dst, width, .. }
+            | MirInstKind::Shift { dst, width, .. }
+            | MirInstKind::Unary { dst, width, .. } => {
+                let p = match *width {
+                    4 => Some((4, false)),
+                    8 => Some((8, false)),
+                    _ => None,
+                };
+                Some((*dst, p))
+            },
+            MirInstKind::AluMem { dst, mem, .. } => {
+                let p = match mem.width {
+                    4 => Some((4, false)),
+                    8 => Some((8, false)),
+                    _ => None,
+                };
+                Some((*dst, p))
+            },
+            MirInstKind::Lea { dst, width, .. } => {
+                let p = match *width {
+                    4 => Some((4, false)),
+                    8 => Some((8, false)),
+                    _ => None,
+                };
+                Some((*dst, p))
+            },
+            MirInstKind::CmpSet { dst, .. } | MirInstKind::CmpSetMem { dst, .. } => {
+                Some((*dst, Some((1, false))))
+            },
+            MirInstKind::Convert { dst, from, to, .. } => {
+                if from.is_float || to.is_float {
+                    Some((*dst, None))
+                } else if to.width > from.width {
+                    Some((*dst, Some((from.width, from.signed))))
+                } else if to.width >= 8 {
+                    Some((*dst, Some((8, false))))
+                } else {
+                    Some((*dst, Some((to.width, to.signed))))
+                }
+            },
+            MirInstKind::FrameAddr { dst, .. }
+            | MirInstKind::AddrOf { dst, .. }
+            | MirInstKind::StringAddr { dst, .. } => Some((*dst, Some((8, false)))),
+            _ => None,
+        }
+    }
+
+    // Initial cross-block facts are only trusted for single-definition
+    // vregs; two-address lowering reuses a vreg for a chain of definitions,
+    // which is tracked locally inside each block below.
+    let empty: HashMap<Reg, Option<(u8, bool)>> = HashMap::new();
+    let mut prop_sets: HashMap<Reg, Vec<Option<(u8, bool)>>> = HashMap::new();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            let (_uses, all_defs) = super::regalloc::inst_uses_defs_raw(inst);
+            let modeled = inst_dst_prop(&inst.kind, &empty, &empty);
+            for d in all_defs {
+                if let Reg::Virt(_) = d {
+                    let p = match modeled {
+                        Some((dst, p)) if dst == d => p,
+                        _ => None,
+                    };
+                    prop_sets.entry(d).or_default().push(p);
+                }
+            }
+        }
+    }
+    let mut global_props: HashMap<Reg, Option<(u8, bool)>> = HashMap::new();
+    for (r, ps) in prop_sets {
+        let first = ps.first().copied().flatten();
+        if ps.len() == 1 && first.is_some() {
+            global_props.insert(r, first);
+        }
+    }
+
+    for bb in &mut mir.blocks {
+        let mut state: HashMap<Reg, Option<(u8, bool)>> = HashMap::new();
+        let mut out = Vec::with_capacity(bb.insts.len());
+        for mut inst in bb.insts.drain(..) {
+            let mut remove = false;
+            let replace = match &inst.kind {
+                MirInstKind::Convert {
+                    dst,
+                    src: Value::Reg(s),
+                    from,
+                    to,
+                } if !from.is_float && !to.is_float => {
+                    let same = if to.width >= 8 && from.width >= 8 {
+                        true
+                    } else if let Some((kw, ks)) = lookup_prop(&state, &global_props, *s) {
+                        let (target_w, target_signed) = if to.width > from.width {
+                            (from.width, from.signed)
+                        } else {
+                            (to.width, to.signed)
+                        };
+                        kw <= target_w && ks == target_signed
+                    } else {
+                        false
+                    };
+                    if same {
+                        if dst == s {
+                            remove = true;
+                            None
+                        } else {
+                            Some(MirInstKind::Mov {
+                                dst: *dst,
+                                src: Value::Reg(*s),
+                                width: 8,
+                            })
+                        }
+                    } else {
+                        None
+                    }
+                },
+                _ => None,
+            };
+            if remove {
+                continue;
+            }
+            if let Some(kind) = replace {
+                inst.kind = kind;
+                inst.remat = None;
+            }
+            let modeled = inst_dst_prop(&inst.kind, &state, &global_props);
+            let (_uses, all_defs) = super::regalloc::inst_uses_defs_raw(&inst);
+            for d in all_defs {
+                if let Reg::Virt(_) = d {
+                    let p = match modeled {
+                        Some((dst, p)) if dst == d => p,
+                        _ => None,
+                    };
+                    state.insert(d, p);
+                }
+            }
+            out.push(inst);
         }
         bb.insts = out;
     }
