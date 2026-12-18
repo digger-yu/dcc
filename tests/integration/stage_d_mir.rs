@@ -177,3 +177,64 @@ int main(void) {
         &[("DCC_MIR", "1")],
     );
 }
+
+#[test]
+fn mir_stage_d_budget_and_rss_guardrails_fall_back_before_emit() {
+    const SRC: &str = r#"
+__attribute__((noinline)) int budget_probe(int x) { return x * 3 + 1; }
+int main(void) { return budget_probe(4) == 13 ? 0 : 1; }
+"#;
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    for (tag, key, val, reason) in [
+        ("budget", "DCC_MIR_BUDGET_US", "1", "budget-"),
+        ("rss", "DCC_MIR_RSS_BUDGET_MB", "1", "rss-"),
+    ] {
+        let src = dir.join(format!("dcc-mir-guard-{tag}-{pid}.c"));
+        let out = dir.join(format!("dcc-mir-guard-{tag}-{pid}.s"));
+        std::fs::write(&src, SRC).expect("write source");
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"));
+        cmd.arg("-S")
+            .arg("-O2")
+            .arg("-o")
+            .arg(&out)
+            .arg(&src)
+            .env("DCC_MIR", "1")
+            .env("DCC_MIR_STATS", "1")
+            .env(key, val);
+        for k in [
+            "DCC_MIR_ONLY",
+            "DCC_MIR_SKIP",
+            "DCC_MIR_BUDGET_US",
+            "DCC_MIR_RSS_BUDGET_MB",
+        ] {
+            if k != key {
+                cmd.env_remove(k);
+            }
+        }
+        let output = cmd.output().expect("run dcc");
+        assert!(
+            output.status.success(),
+            "{tag} guardrail fallback failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("MIRSTAT fn=budget_probe ok=0 reason="),
+            "{tag} guardrail did not report a MIR bail: {stderr}"
+        );
+        assert!(
+            stderr
+                .lines()
+                .any(|l| l.contains("fn=budget_probe ok=0 reason=") && l.contains(reason)),
+            "{tag} guardrail bail reason missing {reason}: {stderr}"
+        );
+        let asm = std::fs::read_to_string(&out).unwrap_or_default();
+        assert!(
+            asm.contains("budget_probe:"),
+            "{tag} fallback did not emit legacy function: {asm}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+}

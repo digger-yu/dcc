@@ -696,7 +696,16 @@ fn walk_expr_addr_of(e: &Expr, on_root: &mut dyn FnMut(&str)) {
 fn ident_root_name(e: &Expr) -> Option<String> {
     match e {
         Expr::Ident { name, .. } => Some(name.name.to_string()),
-        Expr::Index { arr, .. } => ident_root_name(arr),
+        // `&p[i]` through a pointer variable addresses the pointee; it does
+        // not make the pointer variable itself escape.  Array elements still
+        // have the array object as root (arrays are always memory-backed).
+        Expr::Index { arr, .. } => {
+            if matches!(arr.ty(), Type::Ptr(_)) {
+                None
+            } else {
+                ident_root_name(arr)
+            }
+        },
         Expr::Member {
             expr: base,
             is_arrow,

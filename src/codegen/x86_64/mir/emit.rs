@@ -2278,6 +2278,30 @@ fn mir_stats_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("DCC_MIR_STATS").is_some())
 }
 
+/// Per-function wall-clock budget for the MIR pipeline, in microseconds.
+/// Zero disables the check.  A function that exceeds the budget before
+/// emitting bytes falls back to the legacy emitter, so an unexpectedly slow
+/// MIR path can never dominate a build or leave partial output behind.
+fn mir_budget_us() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| match std::env::var("DCC_MIR_BUDGET_US") {
+        Ok(v) => v.trim().parse::<u64>().unwrap_or(5_000_000),
+        Err(_) => 5_000_000,
+    })
+}
+
+/// Per-TU RSS budget for continuing MIR work, in MiB.  Zero disables it.
+/// Once the process exceeds the budget, remaining functions take the legacy
+/// path instead of allocating more MIR/SSA state on top of an already large
+/// heap.
+fn mir_rss_budget_mb() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| match std::env::var("DCC_MIR_RSS_BUDGET_MB") {
+        Ok(v) => v.trim().parse::<u64>().unwrap_or(1536),
+        Err(_) => 1536,
+    })
+}
+
 fn mir_dump_env(name: &'static str) -> Option<String> {
     match name {
         "DCC_MIR_AST_DUMP" => {
@@ -2471,6 +2495,22 @@ pub(crate) fn try_emit_function(
             return false;
         }};
     }
+    macro_rules! mir_budget_check {
+        ($stage:expr) => {{
+            let budget_us = mir_budget_us();
+            if budget_us > 0 && t_start.elapsed().as_micros() as u64 > budget_us {
+                mir_bail!(concat!("budget-", $stage));
+            }
+        }};
+    }
+    macro_rules! mir_rss_check {
+        ($stage:expr) => {{
+            let rss_limit = mir_rss_budget_mb();
+            if rss_limit > 0 && crate::debug::dbg_rss_kb() / 1024 > rss_limit {
+                mir_bail!(concat!("rss-", $stage));
+            }
+        }};
+    }
     // Cheap structural rejection before cloning the whole function AST.
     if crate::ssa::structure::ssa_admission_reject(f).is_some() {
         mir_bail!("admission");
@@ -2484,6 +2524,8 @@ pub(crate) fn try_emit_function(
         mir_bail!(reason);
     }
     let precheck_us = t_start.elapsed().as_micros();
+    mir_budget_check!("pre");
+    mir_rss_check!("pre");
     // Work on a clone so the MIR attempt can (a) strip register homes that
     // the legacy SSA regalloc already delivered into the AST (our own MIR RA
     // is the single allocation authority here) and (b) lower AST switches at
@@ -2501,6 +2543,7 @@ pub(crate) fn try_emit_function(
         eprintln!("==== AST {} ====\n{:#?}", f.name.name, cf.body);
     }
     let clone_us = t.elapsed().as_micros();
+    mir_budget_check!("clone");
     let t = std::time::Instant::now();
     let mut ssa = crate::ssa::build_from_func_mir_with_tables(&cf, Some(&sigs.static_table_labels));
     if ssa.is_none() {
@@ -2519,6 +2562,8 @@ pub(crate) fn try_emit_function(
         }
     }
     let ssa_us = t.elapsed().as_micros();
+    mir_budget_check!("ssa");
+    mir_rss_check!("ssa");
     let Some(ssa) = ssa else {
         mir_bail!("ssa");
     };
@@ -2540,6 +2585,7 @@ pub(crate) fn try_emit_function(
     }
     mir_stage_dump(&mir, effective_name, "lower", None);
     let lower_us = t.elapsed().as_micros();
+    mir_budget_check!("lower");
     let t = std::time::Instant::now();
     isel::select(&mut mir, cg.target.frame_pointer);
     if mir_check(&mir, effective_name, "isel").is_err() {
@@ -2547,6 +2593,7 @@ pub(crate) fn try_emit_function(
     }
     mir_stage_dump(&mir, effective_name, "isel", None);
     let isel_us = t.elapsed().as_micros();
+    mir_budget_check!("isel");
     let t = std::time::Instant::now();
     let alloc = regalloc::allocate(&mir, cg.target.frame_pointer);
     if alloc.locs.len() != mir.vregs.len() && mir_verify_enabled() {
@@ -2563,6 +2610,7 @@ pub(crate) fn try_emit_function(
     }
     mir_stage_dump(&mir, effective_name, "ra", Some(&alloc.locs));
     let ra_us = t.elapsed().as_micros();
+    mir_budget_check!("ra");
     let t = std::time::Instant::now();
     let Some(layout) = frame::prepare(&mut mir, &alloc, cg.target.frame_pointer) else {
         mir_bail!("frame");
@@ -2572,6 +2620,9 @@ pub(crate) fn try_emit_function(
     }
     mir_stage_dump(&mir, effective_name, "frame", None);
     let frame_us = t.elapsed().as_micros();
+    // Final checkpoint: keep the legacy emitter as the authority whenever the
+    // MIR pipeline has blown its time or memory budget before touching output.
+    mir_budget_check!("frame");
     let t = std::time::Instant::now();
     let prologue_end = emit_function_body(cg, &mir, &layout, func_start);
     let emit_us = t.elapsed().as_micros();

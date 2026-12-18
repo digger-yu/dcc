@@ -235,8 +235,12 @@ dcc MIR 在 `src/codegen/x86_64/mir/`：
 3. 编译期/RSS 护栏：当前 dcc 编译期已明显快于 gcc，但 MIR 每函数 `f.clone()` 再建 SSA、
    大函数 lowering 可能放大开销；扩大覆盖时必须：
    - 避免整函数 AST clone，复用已有 SSA/事实；
-   - 对 `DCC_MIR_TIME`/pass probe 设预算，超过的团回退或优化；
-   - 控制峰值 RSS（目前 `-O2` 已 1.31× gcc，不能继续恶化）。
+   - 对每函数墙钟预算 `DCC_MIR_BUDGET_US`（默认 5s，0=关闭）与进程 RSS 预算
+     `DCC_MIR_RSS_BUDGET_MB`（默认 1536MB，0=关闭）做 emit 前检查，超限通过
+     `MIRSTAT`/`MIRTIME` 的 `reason=budget-*`/`rss-*` 回退 legacy；当前已落到
+     `mir/emit.rs`；
+   - 控制峰值 RSS（当前 `-O2` MIR 约 616MB、legacy 约 490MB、gcc 约 366MB；必须保持
+     不继续恶化，见下方复现命令）。
 
 ---
 
@@ -370,12 +374,61 @@ done
       `DCC_MIR_VERIFY=1` 全量编译通过；新增 stage-d MIR 聚合/变参/转换/`__uint128_t`
       语义回归用例；
     - 门禁：`make test`、`make opt-eq`（0 OPT-DIFF / 0 COMPILE-FAIL）、`cargo clippy --all-targets -- -D warnings` 全绿；disasm/g10 快照已更新。
-- 下一步：继续压缩 VdbeExec 指令数（mov 热点/32 位值模型/identity LEA 折叠与栈槽访存融合），
-  再评估 P3 默认化门禁。
+- P3 第四批：**编译期/RSS 护栏 + 机器级地址/转换/phi 拷贝优化**
+  - 护栏：`mir::emit::try_emit_function` 在 admission/clone/ssa/lower/isel/ra/frame 后检查
+    `DCC_MIR_BUDGET_US` 与 `DCC_MIR_RSS_BUDGET_MB`（均支持 `0` 关闭），超限在
+    `emit_function_body` 之前 `mir_bail!` 回退 legacy；`MIRSTAT` 给出
+    `reason=budget-<stage>` / `reason=rss-<stage>`，并新增 stage-d 回归测试验证回退产物。
+  - 地址/转换清理：post-RA 用物理寄存器活性把单次/多次使用的 `FrameAddr`/`Lea` 折叠进
+    消费访存的基址+位移（多使用折叠只在所有使用都可折叠且源寄存器未被改写时删除）；
+    `rewrite_spills` 后按块跟踪窄加载/32 位写/扩展链的已知扩展状态，删除冗余 widening
+    `Convert`（含 inlining 链），并让 `Mov` 直接把 spilled/remat 源物化到物理目标，
+    省掉 scratch 中转。
+  - phi 拷贝：`cfgopt` 新增 phi copy chain forwarding（中间多定义拷贝寄存器唯一被最终
+    `Mov dst, src` 消费时，把全部定义直接改写到最终目标并删除中间拷贝，链式解析；
+    `dst` 在定义点必须不活跃）与多定义拷贝的多数源合并（错误/退出路径上绝大多数
+    `Mov T, S0` 的 T 合并到 S0，少数不同源路径在 S0 不活跃处直接写 S0）。VdbeExec 的
+    switch 回边/错误汇合 phi 拷贝从数千条降到数百条。
+  - 新指标（SQLite 3.54.1 `-O2`，同机）：
+    - `.text` 1,392,802 → **1,308,924 B**（legacy 1,631,340 / gcc 1,073,648）；
+    - 静态指令总数 331,733 → **291,967**（legacy 344,038 / gcc 227,191）；
+    - VdbeExec 指令数 14,678 → **9,701**（legacy 10,285 / gcc 9,271）；
+    - `main` 与四档验证哈希保持 `23674002 573a4409...` / `65386787 199446be...`；
+    - 同机交错计时 `--verify main`：MIR **2.20s** vs legacy 2.50s vs gcc 1.55s；
+      四档 `main,cte,orm,fp`：MIR **6.62s** vs legacy 7.21s vs gcc 4.18s；
+    - 编译期/RSS（同机 `-O2` + SQLite 三宏）：MIR 全量 wall **16.4s / peak RSS 616MB**
+      （legacy 9.75s / 490MB，gcc 18.0s / 366MB），仍快于 gcc 且 RSS 较上一批下降；
+    - 护栏诊断复现：`DCC_MIR=1 DCC_MIR_STATS=1 DCC_MIR_BUDGET_US=1 dcc -S -O2 x.c`
+      输出 `MIRSTAT fn=... ok=0 reason=budget-*` 并成功产出 legacy 汇编；
+      `DCC_MIR_RSS_BUDGET_MB=1` 同理输出 `reason=rss-*`。
+  - 下一步：继续压缩 VdbeExec 剩余的 mov/访存与 32 位值模型冗余扩展，并评估 P3
+    默认化门禁（-O2/-O3 默认启用 MIR）。
 
 ### 复现命令
 
 ```bash
+# MIR 编译期/RSS 护栏（预算超限回退 legacy，仍产出汇编）
+DCC_MIR=1 DCC_MIR_STATS=1 DCC_MIR_BUDGET_US=1 dcc -S -O2 -o /tmp/probe.s x.c 2>&1 | grep MIRSTAT
+DCC_MIR=1 DCC_MIR_STATS=1 DCC_MIR_RSS_BUDGET_MB=1 dcc -S -O2 -o /tmp/probe.s x.c 2>&1 | grep MIRSTAT
+
+# 同机 wall/RSS 测量（一次一子进程，ru_maxrss 为该子进程峰值）
+python3 - <<'PY_MEASURE'
+import os, subprocess, time
+base = ["-O2", "-DSQLITE_ENABLE_MATH_FUNCTIONS", "-DSQLITE_ENABLE_RTREE",
+        "-DSQLITE_THREADSAFE=1", "-I.", "-c", "sqlite3.c"]
+for name, cmd, envx in [
+    ("mir", ["/root/dcc/target/release/dcc"] + base + ["-o", "/tmp/mir.o"], {"DCC_MIR": "1"}),
+    ("legacy", ["/root/dcc/target/release/dcc"] + base + ["-o", "/tmp/legacy.o"], {}),
+    ("gcc", ["gcc"] + base + ["-o", "/tmp/gcc.o"], {}),
+]:
+    t0 = time.monotonic()
+    p = subprocess.Popen(cmd, env={**os.environ, **envx},
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _, st, ru = os.wait4(p.pid, 0)
+    print(name, "rc", os.waitstatus_to_exitcode(st),
+          "wall", round(time.monotonic() - t0, 2), "rss_mb", round(ru.ru_maxrss / 1024, 1))
+PY_MEASURE
+
 # 静态/动态覆盖率记分板
 (cd /root/sqlite-src-3540100 && DCC_MIR=1 DCC_MIR_STATS=1 /root/dcc/target/release/dcc -O2 \
   -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_RTREE -DSQLITE_THREADSAFE=1 \

@@ -33,6 +33,19 @@ pub(crate) fn optimize(mir: &mut MirFunction) {
     cfg_fixpoint(mir);
     let mut live_after = compute_live_after(mir);
     let mut defs = logical_def_counts(mir);
+    // Phi copies are often routed through an intermediate merge block (and
+    // its single-predecessor successor), producing a copy into the merge phi
+    // at every incoming edge plus another copy from that phi into the loop
+    // header phi.  When the intermediate phi has a single use at the next
+    // copy, redirect all of its definitions straight to the final destination;
+    // unchanged incoming edges then become self-moves and vanish.
+    for _ in 0..4 {
+        if !fold_phi_copy_chains(mir, &live_after) {
+            break;
+        }
+        live_after = compute_live_after(mir);
+        defs = logical_def_counts(mir);
+    }
     for _ in 0..4 {
         let mut changed = false;
         if fold_two_address(mir, &live_after, &defs) {
@@ -567,6 +580,359 @@ fn tail_merge(mir: &mut MirFunction) -> bool {
 }
 
 /// Per-instruction live-after sets (indexed by block then instruction).
+struct PhiCopyCandidate {
+    src: u32,
+    dst: u32,
+    defs: Vec<(usize, usize)>,
+    use_site: (usize, usize),
+}
+
+/// Eliminate multi-definition copy intermediates (lowered phi nodes) whose
+/// result is only consumed by one final `Mov dst, src`.  Redirecting every
+/// definition of the intermediate register to the final destination preserves
+/// SSA dataflow because each definition site is checked to occur where the
+/// final destination is dead, and the unique consumer is removed.  Copy chains
+/// are processed from the end backwards over several rounds.
+fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &[Vec<BTreeSet<Reg>>]) -> bool {
+    let nv = mir.vregs.len();
+    if nv == 0 {
+        return false;
+    }
+    let mut use_count = vec![0u32; nv];
+    let mut use_site: Vec<Option<(usize, usize)>> = vec![None; nv];
+    let mut use_bad = vec![false; nv];
+    let mut def_count = vec![0u32; nv];
+    let mut def_head = vec![u32::MAX; nv];
+    let mut def_next: Vec<u32> = Vec::new();
+    let mut def_pos: Vec<(usize, usize)> = Vec::new();
+    let mut def_bad = vec![false; nv];
+
+    for (bi, bb) in mir.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            let (uses, defs) = inst_uses_defs(mir, inst);
+            for u in uses {
+                if let Reg::Virt(v) = u {
+                    let vi = v as usize;
+                    if vi >= nv {
+                        continue;
+                    }
+                    use_count[vi] += 1;
+                    if use_count[vi] == 1 {
+                        use_site[vi] = Some((bi, ii));
+                    } else {
+                        use_bad[vi] = true;
+                    }
+                    if inst.call_group.is_some() {
+                        use_bad[vi] = true;
+                    }
+                }
+            }
+            for d in defs {
+                if let Reg::Virt(v) = d {
+                    let vi = v as usize;
+                    if vi >= nv {
+                        continue;
+                    }
+                    def_count[vi] += 1;
+                    let slot = def_pos.len() as u32;
+                    def_pos.push((bi, ii));
+                    def_next.push(def_head[vi]);
+                    def_head[vi] = slot;
+                    if inst.call_group.is_some() {
+                        def_bad[vi] = true;
+                    }
+                    match &inst.kind {
+                        MirInstKind::Mov {
+                            dst: Reg::Virt(dd), ..
+                        } if *dd == v => {},
+                        _ => {
+                            def_bad[vi] = true;
+                        },
+                    }
+                }
+            }
+        }
+        let mut tu = Vec::new();
+        term_uses(&bb.term, &mut tu);
+        for u in tu {
+            if let Reg::Virt(v) = u {
+                let vi = v as usize;
+                if vi < nv {
+                    use_count[vi] += 1;
+                    use_bad[vi] = true;
+                }
+            }
+        }
+    }
+
+    let mut cands: Vec<PhiCopyCandidate> = Vec::new();
+    for t in 0..nv {
+        if use_count[t] != 1
+            || use_bad[t]
+            || def_bad[t]
+            || def_count[t] < 2
+            || use_site[t].is_none()
+        {
+            continue;
+        }
+        let (ub, ui) = use_site[t].expect("checked use site");
+        let inst = &mir.blocks[ub].insts[ui];
+        let MirInstKind::Mov {
+            dst: Reg::Virt(d),
+            src: Value::Reg(Reg::Virt(s)),
+            width,
+        } = &inst.kind
+        else {
+            continue;
+        };
+        let (d, s) = (*d as usize, *s as usize);
+        if s != t || d == t || d >= nv {
+            continue;
+        }
+        let ti = &mir.vregs[t];
+        let di = &mir.vregs[d];
+        if ti.width != di.width || ti.class != di.class || *width != ti.width {
+            continue;
+        }
+        let mut ok = true;
+        let mut defs = Vec::with_capacity(def_count[t] as usize);
+        let mut slot = def_head[t];
+        while slot != u32::MAX {
+            let (db, di_idx) = def_pos[slot as usize];
+            defs.push((db, di_idx));
+            let def_inst = &mir.blocks[db].insts[di_idx];
+            match &def_inst.kind {
+                MirInstKind::Mov {
+                    dst: Reg::Virt(dd),
+                    width: w,
+                    ..
+                } if *dd == t as u32 && *w == ti.width => {},
+                _ => {
+                    ok = false;
+                    break;
+                },
+            }
+            if live_after
+                .get(db)
+                .and_then(|v| v.get(di_idx))
+                .is_some_and(|set| set.contains(&Reg::Virt(d as u32)))
+            {
+                ok = false;
+                break;
+            }
+            slot = def_next[slot as usize];
+        }
+        if !ok {
+            continue;
+        }
+        cands.push(PhiCopyCandidate {
+            src: t as u32,
+            dst: d as u32,
+            defs,
+            use_site: (ub, ui),
+        });
+    }
+    // Follow copy chains (t -> d -> f) to the final destination and redirect
+    // every definition in the chain directly there.  A cycle cannot be
+    // simplified this way and is left untouched.
+    let by_src: HashMap<u32, usize> = cands.iter().enumerate().map(|(i, c)| (c.src, i)).collect();
+    let mut final_dst: Vec<Option<u32>> = vec![None; cands.len()];
+    for i in 0..cands.len() {
+        let mut seen = HashSet::new();
+        let mut chain = Vec::new();
+        let mut cur = i;
+        let mut resolved = None;
+        loop {
+            if !seen.insert(cur) {
+                break;
+            }
+            chain.push(cur);
+            let d = cands[cur].dst;
+            if let Some(&next) = by_src.get(&d) {
+                cur = next;
+            } else {
+                resolved = Some(d);
+                break;
+            }
+        }
+        if let Some(f) = resolved {
+            for ci in chain {
+                final_dst[ci] = Some(f);
+            }
+        }
+    }
+    let mut safe = vec![true; cands.len()];
+    for (i, c) in cands.iter().enumerate() {
+        let Some(f) = final_dst[i] else { continue };
+        let freg = Reg::Virt(f);
+        for &(db, di) in &c.defs {
+            if live_after
+                .get(db)
+                .and_then(|v| v.get(di))
+                .is_some_and(|set| set.contains(&freg))
+            {
+                safe[i] = false;
+                break;
+            }
+        }
+    }
+    let mut changed = false;
+    for (i, c) in cands.iter().enumerate() {
+        if !safe[i] {
+            continue;
+        }
+        let Some(f) = final_dst[i] else { continue };
+        let dst = Reg::Virt(f);
+        for &(db, di) in &c.defs {
+            let kind = &mut mir.blocks[db].insts[di].kind;
+            if let MirInstKind::Mov {
+                dst: dslot, src, ..
+            } = kind
+            {
+                *dslot = dst;
+                if matches!(src, Value::Reg(r) if *r == dst) {
+                    *kind = MirInstKind::Nop;
+                }
+            }
+        }
+        let (ub, ui) = c.use_site;
+        mir.blocks[ub].insts[ui].kind = MirInstKind::Nop;
+        changed = true;
+    }
+    if changed {
+        return true;
+    }
+
+    // Multi-definition copy temporaries (phi nodes of exit/error paths) often
+    // carry the *same* source version on the vast majority of incoming edges,
+    // with a handful of paths supplying a different version.  Merge such a
+    // temporary into its majority source register when the two values never
+    // need distinct registers: every differing definition must occur where
+    // the source is dead, and every source definition must occur where the
+    // temporary is dead.  All majority copies then become self-moves.
+    let mut merges: Vec<(u32, u32)> = Vec::new();
+    let mut used_regs: HashSet<u32> = HashSet::new();
+    for t in 0..nv {
+        if def_bad[t] || def_count[t] < 2 {
+            continue;
+        }
+        let width_t = mir.vregs[t].width;
+        let class_t = mir.vregs[t].class;
+        let mut ok = true;
+        let mut src_counts: HashMap<u32, u32> = HashMap::new();
+        let mut slot = def_head[t];
+        while slot != u32::MAX {
+            let (db, di) = def_pos[slot as usize];
+            match &mir.blocks[db].insts[di].kind {
+                MirInstKind::Mov {
+                    dst: Reg::Virt(dd),
+                    src,
+                    width,
+                } if *dd == t as u32 && *width == width_t => {
+                    if let Value::Reg(Reg::Virt(s)) = src {
+                        *src_counts.entry(*s).or_insert(0) += 1;
+                    }
+                },
+                _ => {
+                    ok = false;
+                    break;
+                },
+            }
+            slot = def_next[slot as usize];
+        }
+        if !ok {
+            continue;
+        }
+        let mut srcs: Vec<(u32, u32)> = src_counts
+            .into_iter()
+            .filter(|(s, c)| {
+                *c >= 2
+                    && *s as usize != t
+                    && (*s as usize) < nv
+                    && mir.vregs[*s as usize].width == width_t
+                    && mir.vregs[*s as usize].class == class_t
+            })
+            .collect();
+        srcs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (s, _) in srcs {
+            if used_regs.contains(&(t as u32)) || used_regs.contains(&s) {
+                continue;
+            }
+            let sreg = Reg::Virt(s);
+            let treg = Reg::Virt(t as u32);
+            let mut safe = true;
+            let mut slot = def_head[t];
+            while slot != u32::MAX {
+                let (db, di) = def_pos[slot as usize];
+                if let MirInstKind::Mov { src, .. } = &mir.blocks[db].insts[di].kind {
+                    let src_is_s = matches!(src, Value::Reg(r) if *r == sreg);
+                    if !src_is_s
+                        && live_after
+                            .get(db)
+                            .and_then(|v| v.get(di))
+                            .is_some_and(|set| set.contains(&sreg))
+                    {
+                        safe = false;
+                        break;
+                    }
+                }
+                slot = def_next[slot as usize];
+            }
+            if !safe {
+                continue;
+            }
+            let mut sslot = def_head[s as usize];
+            while sslot != u32::MAX {
+                let (db, di) = def_pos[sslot as usize];
+                if live_after
+                    .get(db)
+                    .and_then(|v| v.get(di))
+                    .is_some_and(|set| set.contains(&treg))
+                {
+                    safe = false;
+                    break;
+                }
+                sslot = def_next[sslot as usize];
+            }
+            if !safe {
+                continue;
+            }
+            merges.push((t as u32, s));
+            used_regs.insert(t as u32);
+            used_regs.insert(s);
+            break;
+        }
+    }
+    if merges.is_empty() {
+        return false;
+    }
+    let rename: HashMap<Reg, Reg> = merges
+        .iter()
+        .map(|&(t, s)| (Reg::Virt(t), Reg::Virt(s)))
+        .collect();
+    for bb in &mut mir.blocks {
+        for inst in &mut bb.insts {
+            for (&old, &new) in &rename {
+                replace_reg_in_kind(&mut inst.kind, old, new);
+            }
+            if let MirInstKind::Mov {
+                dst,
+                src: Value::Reg(src),
+                ..
+            } = &inst.kind
+            {
+                if dst == src {
+                    inst.kind = MirInstKind::Nop;
+                }
+            }
+        }
+        for (&old, &new) in &rename {
+            replace_reg_in_term(&mut bb.term, old, new);
+        }
+    }
+    true
+}
+
 fn compute_live_after(mir: &MirFunction) -> Vec<Vec<BTreeSet<Reg>>> {
     let nblocks = mir.blocks.len();
     let mut block_use: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
