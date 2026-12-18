@@ -17,6 +17,34 @@ use crate::ssa::ir::{
     collect_uses_kind, rename_uses_in, rename_var_ssa, Function, Inst, InstKind, Operand,
     OrderedNameSet, Phi, SsaVar, Terminator,
 };
+#[derive(Default)]
+struct IdentityHasher(u64);
+impl std::hash::Hasher for IdentityHasher {
+    fn finish(&self) -> u64 {
+        // SplitMix finalizer: hashbrown needs both low bucket bits and top
+        // 7 control-tag bits well mixed; raw sequential keys otherwise make
+        // probe groups scan every occupied slot.
+        let mut z = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        self.0 = h;
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.0 = i as u64;
+    }
+}
+type IntHashMap<V> =
+    std::collections::HashMap<usize, V, std::hash::BuildHasherDefault<IdentityHasher>>;
+type IntHashSet = std::collections::HashSet<usize, std::hash::BuildHasherDefault<IdentityHasher>>;
+type StrHashMap<V> =
+    std::collections::HashMap<String, V, std::hash::BuildHasherDefault<IdentityHasher>>;
 
 pub(super) fn lower_lvalue(
     l: &Expr,
@@ -1694,7 +1722,7 @@ fn insert_label_phis_strict(
     // 全局副作用型逻辑时重新引入 HashMap 迭代序泄漏。
     let mut label_bbs_sorted: Vec<&String> = label_bbs.values().collect();
     label_bbs_sorted.sort();
-    let mut snapshot_by_bb: HashMap<String, &HashMap<String, SsaVar>> = HashMap::new();
+    let mut snapshot_by_bb: StrHashMap<&HashMap<String, SsaVar>> = StrHashMap::default();
     for (src, bb) in label_bbs {
         if let Some(snap) = label_var_snapshots.get(src) {
             snapshot_by_bb.insert(bb.clone(), snap);
@@ -1702,173 +1730,264 @@ fn insert_label_phis_strict(
     }
     // 每个 label BB **自己**的改名表（被取代的版本名 → 该 BB 的 phi dest）。
     let mut own_renames: HashMap<String, HashMap<String, SsaVar>> = HashMap::new();
-    // 全局每个基名的最大版本号: phi dest 必须取它 +1，否则 phi dest 的名字可能
-    // 与函数里**别处**已有的定义同名（改名将两个不同定义合并成一个 → SSA 崩）。
-    let mut max_version_by_base: HashMap<String, u32> = HashMap::new();
-    for bb in func.blocks.values() {
-        for inst in &bb.insts {
-            if let Some(d) = &inst.dest {
-                let e = max_version_by_base.entry(d.base.clone()).or_insert(0);
-                *e = (*e).max(d.version);
-            }
-        }
-        for phi in &bb.phis {
-            let e = max_version_by_base
-                .entry(phi.dest.base.clone())
-                .or_insert(0);
-            *e = (*e).max(phi.dest.version);
+    // Index definitions by (block index, base id) once instead of rescanning
+    // whole instruction lists.  Effective versions at a predecessor are built
+    // by walking its dominator chain once and merging block definition maps;
+    // the previous per-(predecessor, base) walk was quadratic on shell.c's
+    // label-heavy functions.
+    #[derive(Clone, Copy)]
+    struct DefLoc {
+        version: u32,
+        is_phi: bool,
+        index: u32,
+    }
+    fn resolve_def(
+        func: &Function,
+        doms: &crate::ssa::cfg::Dominators,
+        block: usize,
+        loc: DefLoc,
+    ) -> Option<SsaVar> {
+        let bb = func.blocks.get(doms.name_at(block)?)?;
+        if loc.is_phi {
+            bb.phis.get(loc.index as usize).map(|p| p.dest.clone())
+        } else {
+            bb.insts
+                .get(loc.index as usize)
+                .and_then(|i| i.dest.clone())
         }
     }
-    for bb_name in label_bbs_sorted {
-        let bb = match func.blocks.get(bb_name) {
-            Some(b) => b,
-            None => continue,
+    let nblocks = doms.block_count();
+    let mut base_ids: StrHashMap<usize> = StrHashMap::default();
+    let mut base_names: Vec<String> = Vec::new();
+    let mut max_version_by_base: Vec<u32> = Vec::new();
+    let mut block_last: Vec<IntHashMap<DefLoc>> =
+        (0..nblocks).map(|_| IntHashMap::default()).collect();
+    let mut block_inst: Vec<IntHashSet> = (0..nblocks).map(|_| IntHashSet::default()).collect();
+    for (bb_name, bb) in &func.blocks {
+        let Some(bi) = doms.index_of(bb_name) else {
+            continue;
         };
-        if bb.preds.len() <= 1 {
-            continue; // 只有一个前驱，不需要 phi
+        for (idx, phi) in bb.phis.iter().enumerate() {
+            let id = if let Some(&id) = base_ids.get(&phi.dest.base) {
+                id
+            } else {
+                let id = base_names.len();
+                base_ids.insert(phi.dest.base.clone(), id);
+                base_names.push(phi.dest.base.clone());
+                max_version_by_base.push(0);
+                id
+            };
+            max_version_by_base[id] = max_version_by_base[id].max(phi.dest.version);
+            block_last[bi].insert(
+                id,
+                DefLoc {
+                    version: phi.dest.version,
+                    is_phi: true,
+                    index: idx as u32,
+                },
+            );
         }
-        // 收集每个前驱 BB 最后定义的变量版本
-        let mut pred_vars: Vec<(String, HashMap<String, SsaVar>)> = Vec::new();
-        for pred_name in &bb.preds {
-            let pred_bb = match func.blocks.get(pred_name) {
+        for (idx, inst) in bb.insts.iter().enumerate() {
+            if let Some(d) = &inst.dest {
+                let id = if let Some(&id) = base_ids.get(&d.base) {
+                    id
+                } else {
+                    let id = base_names.len();
+                    base_ids.insert(d.base.clone(), id);
+                    base_names.push(d.base.clone());
+                    max_version_by_base.push(0);
+                    id
+                };
+                max_version_by_base[id] = max_version_by_base[id].max(d.version);
+                block_last[bi].insert(
+                    id,
+                    DefLoc {
+                        version: d.version,
+                        is_phi: false,
+                        index: idx as u32,
+                    },
+                );
+                block_inst[bi].insert(id);
+            }
+        }
+    }
+    let mut seen = vec![0u32; base_names.len()];
+    let mut stamp = 0u32;
+    let mut pred_eff: Vec<IntHashMap<(usize, DefLoc)>> = Vec::new();
+    for bb_name in label_bbs_sorted {
+        stamp = stamp.wrapping_add(1);
+        let (preds, existing_phis) = {
+            let bb = match func.blocks.get(bb_name) {
                 Some(b) => b,
                 None => continue,
             };
-            let mut vars: HashMap<String, SsaVar> = HashMap::new();
-            // 块内的定义序：phi 先于指令，指令里后定义的覆盖先定义的。
-            for phi in &pred_bb.phis {
-                vars.insert(phi.dest.base.clone(), phi.dest.clone());
+            if bb.preds.len() <= 1 {
+                continue; // 只有一个前驱，不需要 phi
             }
-            for inst in &pred_bb.insts {
-                if let Some(d) = &inst.dest {
-                    vars.insert(d.base.clone(), d.clone());
-                }
-            }
-            pred_vars.push((pred_name.clone(), vars));
-        }
-        if pred_vars.len() < 2 {
-            continue;
-        }
-        // 找出「在不同前驱里版本不同」的变量。
-        //
-        // 判据必须看**所有前驱定义的并集**，不能只看第一个前驱：第一个前驱没定义
-        // 某个基名时（例如 `if (x) goto L1;` 那一支上该变量没被赋值），那个基名
-        // 在别的前驱里有不同版本 —— 它在这个汇合点上的值同样取决于走了哪条路，
-        // 一样需要 phi。只看第一个前驱会把这一族整个漏掉：活动分析于是把旧版本
-        // 当成在 label 处仍然活着，家分配读到的是一个「从未在此赋值」的版本。
-        let mut all_bases: Vec<String> = Vec::new();
-        if let Some(snap) = snapshot_by_bb.get(bb_name) {
-            for base in snap.keys() {
-                if !all_bases.contains(base) {
-                    all_bases.push(base.clone());
-                }
-            }
-        }
-        for (_, vars) in &pred_vars {
-            for base in vars.keys() {
-                if !all_bases.contains(base) {
-                    all_bases.push(base.clone());
-                }
-            }
-        }
-        // all_bases 的收集序取决于 HashMap 的迭代序，必须排序 —— 否则 phi 在 BB
-        // 内的排列序会随进程随机种子变化（产物不可复现）。
-        all_bases.sort();
-        let mut needs_phi: Vec<String> = Vec::new();
-        for base in &all_bases {
-            if bb.phis.iter().any(|p| p.dest.base == *base) {
+            let preds: Vec<(String, usize)> = bb
+                .preds
+                .iter()
+                .filter(|p| func.blocks.contains_key(*p))
+                .filter_map(|p| doms.index_of(p).map(|i| (p.clone(), i)))
+                .collect();
+            if preds.len() < 2 {
                 continue;
             }
-            // 该基名在**每条入边**上的版本（回溯支配链补上前驱自己没定义的那些）。
-            // 只有一个版本 ⇒ 各路一致 ⇒ 不需要 phi。
-            let mut versions: Vec<String> = pred_vars
-                .iter()
-                .filter_map(|(pred_name, _)| version_at(&doms, func, pred_name, base))
-                .map(|v| v.name())
-                .collect();
-            versions.sort();
+            let mut existing: IntHashSet = IntHashSet::default();
+            for p in &bb.phis {
+                if let Some(&id) = base_ids.get(&p.dest.base) {
+                    existing.insert(id);
+                }
+            }
+            (preds, existing)
+        };
+        // Effective definitions at each predecessor: nearest definition walking
+        // up the dominator chain.  Snapshot keys are unnecessary here because
+        // any base that differs across predecessors must have a definition in
+        // at least one of their dominator chains.
+        pred_eff.clear();
+        for &(_, pi) in &preds {
+            let mut map: IntHashMap<(usize, DefLoc)> = IntHashMap::default();
+            let mut cur = pi;
+            let mut guard = 0usize;
+            loop {
+                for (&id, &loc) in &block_last[cur] {
+                    map.entry(id).or_insert((cur, loc));
+                }
+                match doms.idom_index_of(cur) {
+                    Some(p) => cur = p,
+                    None => break,
+                }
+                guard += 1;
+                if guard > 100_000 {
+                    break;
+                }
+            }
+            pred_eff.push(map);
+        }
+        let mut all_bases: Vec<usize> = Vec::new();
+        if let Some(snap) = snapshot_by_bb.get(bb_name) {
+            for base in snap.keys() {
+                if let Some(&id) = base_ids.get(base) {
+                    if seen[id] != stamp {
+                        seen[id] = stamp;
+                        all_bases.push(id);
+                    }
+                }
+            }
+        }
+        for &(_, pi) in &preds {
+            for &id in block_last[pi].keys() {
+                if seen[id] != stamp {
+                    seen[id] = stamp;
+                    all_bases.push(id);
+                }
+            }
+        }
+        all_bases.sort_unstable_by(|&a, &b| base_names[a].cmp(&base_names[b]));
+        let mut needs_phi: Vec<(usize, Vec<Option<(usize, DefLoc)>>)> = Vec::new();
+        for &base_id in &all_bases {
+            if existing_phis.contains(&base_id) {
+                continue;
+            }
+            let mut resolved: Vec<Option<(usize, DefLoc)>> = Vec::with_capacity(preds.len());
+            let mut versions: Vec<u32> = Vec::with_capacity(preds.len());
+            for map in &pred_eff {
+                let v = map.get(&base_id).copied();
+                if let Some((_, loc)) = v {
+                    versions.push(loc.version);
+                }
+                resolved.push(v);
+            }
+            versions.sort_unstable();
             versions.dedup();
             if versions.len() < 2 {
                 continue;
             }
-            needs_phi.push(base.clone());
+            needs_phi.push((base_id, resolved));
         }
-        // 为需要 phi 的变量插入 phi 节点
-        if !needs_phi.is_empty() {
-            // 先在**只读**视图下把每个 phi 算出来（入边的补全要沿支配链回溯，
-            // 那一步需要读整个 func），再一次性写进去 —— 可变借用与只读借用
-            // 不能同时持有。
-            let mut new_phis: Vec<(SsaVar, Vec<(SsaVar, String)>)> = Vec::new();
-            for base in &needs_phi {
-                // phi 目标版本：全局最大版本 + 1（不是「前驱里的最大版本 + 1」——
-                // 后者可能与本函数别处的定义重名，见 max_version_by_base 的说明）。
-                let max_version = max_version_by_base.get(base.as_str()).copied().unwrap_or(0);
-                let sample = pred_vars
-                    .iter()
-                    .filter_map(|(_, vars)| vars.get(base))
-                    .next()
-                    .cloned()
-                    .or_else(|| {
-                        bb.preds
-                            .iter()
-                            .find_map(|p| version_at(&doms, func, p, base))
-                    });
-                let ty = sample.as_ref().map(|v| v.ty.clone()).unwrap_or(Type::Int);
-                let span = sample
-                    .as_ref()
-                    .map(|v| v.span.clone())
-                    .unwrap_or_else(|| func.span.clone());
-                let phi_dest = SsaVar {
-                    base: base.clone(),
-                    version: max_version + 1,
-                    ty,
-                    span,
-                };
-                let incoming: Vec<(SsaVar, String)> = pred_vars
-                    .iter()
-                    .filter_map(|(pred_name, vars)| {
-                        // 前驱自己没定义这个基名时，沿**支配链**回溯到最近的那个
-                        // 定义 —— 那一支上这个值仍然是活的（只是定义在前面的块里）。
-                        // 只收「前驱自己有定义」的那些会让 phi 少一条入边：合并值
-                        // 在缺的那条路上根本没被算进去，重建后读到的是错的版本。
-                        vars.get(base)
-                            .cloned()
-                            .or_else(|| version_at(&doms, func, pred_name, base))
-                            .map(|v| (v, pred_name.clone()))
-                    })
-                    .collect();
-                if incoming.len() >= 2 {
-                    // 版本号要**接着往下发**：本函数里两个 label 各自对同一基名建
-                    // phi 时，若都用「函数开头那个全局最大值 +1」，两个 dest 会
-                    // 同名 —— 两个不同的定义共用一个名字，改名阶段就会把一条
-                    // 指向另一个定义的引用改过来。
-                    let e = max_version_by_base.entry(base.clone()).or_insert(0);
-                    *e = (*e).max(phi_dest.version);
-                    new_phis.push((phi_dest, incoming));
+        if needs_phi.is_empty() {
+            continue;
+        }
+        let mut new_phis: Vec<(SsaVar, Vec<(SsaVar, String)>)> = Vec::new();
+        for (base_id, resolved) in needs_phi {
+            let base = &base_names[base_id];
+            let max_version = max_version_by_base[base_id];
+            let sample = preds
+                .iter()
+                .find_map(|&(_, pi)| {
+                    block_last[pi]
+                        .get(&base_id)
+                        .and_then(|&loc| resolve_def(func, &doms, pi, loc))
+                })
+                .or_else(|| {
+                    resolved
+                        .iter()
+                        .find_map(|v| v.and_then(|(b, loc)| resolve_def(func, &doms, b, loc)))
+                });
+            let ty = sample.as_ref().map(|v| v.ty.clone()).unwrap_or(Type::Int);
+            let span = sample
+                .as_ref()
+                .map(|v| v.span.clone())
+                .unwrap_or_else(|| func.span.clone());
+            let phi_dest = SsaVar {
+                base: base.clone(),
+                version: max_version + 1,
+                ty,
+                span,
+            };
+            let incoming: Vec<(SsaVar, String)> = resolved
+                .into_iter()
+                .zip(preds.iter())
+                .filter_map(|(v, (pred_name, _))| {
+                    v.and_then(|(b, loc)| resolve_def(func, &doms, b, loc))
+                        .map(|sv| (sv, pred_name.clone()))
+                })
+                .collect();
+            if incoming.len() >= 2 {
+                max_version_by_base[base_id] = max_version_by_base[base_id].max(phi_dest.version);
+                new_phis.push((phi_dest, incoming));
+            }
+        }
+        if !new_phis.is_empty() {
+            let bi = match doms.index_of(bb_name) {
+                Some(i) => i,
+                None => continue,
+            };
+            let bb = match func.blocks.get_mut(bb_name) {
+                Some(b) => b,
+                None => continue,
+            };
+            let mut local: HashMap<String, SsaVar> = HashMap::new();
+            let mut inserted: Vec<(usize, DefLoc)> = Vec::new();
+            for (phi_dest, incoming) in new_phis {
+                let version = phi_dest.version;
+                let phi_idx = bb.phis.len() as u32;
+                for (v, _) in &incoming {
+                    local.insert(v.name(), phi_dest.clone());
+                }
+                if let Some(&id) = base_ids.get(&phi_dest.base) {
+                    inserted.push((
+                        id,
+                        DefLoc {
+                            version,
+                            is_phi: true,
+                            index: phi_idx,
+                        },
+                    ));
+                }
+                bb.phis.push(Phi {
+                    dest: phi_dest,
+                    incoming,
+                });
+            }
+            for (id, loc) in inserted {
+                if !block_inst[bi].contains(&id) {
+                    block_last[bi].insert(id, loc);
                 }
             }
-            if !new_phis.is_empty() {
-                let bb = match func.blocks.get_mut(bb_name) {
-                    Some(b) => b,
-                    None => continue,
-                };
-                let mut local: HashMap<String, SsaVar> = HashMap::new();
-                for (phi_dest, incoming) in new_phis {
-                    // phi 之后 label BB 内（及其支配的后继块里）的读必须通过 phi dest
-                    // 取合并值；否则活动/家分析会把旧版本当成还活着，线性直译后的
-                    // AST 也会读到一个从未被赋值的版本。与循环 phi 的改名同源：
-                    // 映射的键是定义名本身，rename_uses_in 不改 dest，只改引用。
-                    for (v, _) in &incoming {
-                        local.insert(v.name(), phi_dest.clone());
-                    }
-                    bb.phis.push(Phi {
-                        dest: phi_dest,
-                        incoming,
-                    });
-                }
-                if !local.is_empty() {
-                    own_renames.insert(bb_name.clone(), local);
-                }
+            if !local.is_empty() {
+                own_renames.insert(bb_name.clone(), local);
             }
         }
     }

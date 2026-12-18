@@ -135,6 +135,30 @@ impl Dominators {
             .unwrap_or(false)
     }
 
+    pub(crate) fn block_count(&self) -> usize {
+        self.names.len()
+    }
+
+    pub(crate) fn index_of(&self, name: &str) -> Option<usize> {
+        self.index.get(name).copied()
+    }
+
+    pub(crate) fn name_at(&self, idx: usize) -> Option<&str> {
+        self.names.get(idx).map(|s| s.as_str())
+    }
+
+    /// Index form of [`Self::idom_of`] for hot dominator walks.
+    pub(crate) fn idom_index_of(&self, j: usize) -> Option<usize> {
+        if !self.reachable.get(j).copied().unwrap_or(false) {
+            return None;
+        }
+        let i = *self.idom.get(j)?;
+        if i == SELF || i == j {
+            return None;
+        }
+        Some(i)
+    }
+
     /// `b` 的**直接支配者**（`idom`）。
     ///
     /// entry 与不可达块没有支配者 ⇒ `None`。调用方沿这条链向上走就得到
