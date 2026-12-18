@@ -67,8 +67,10 @@ pub struct RegAllocResult {
     pub call_windows: Vec<CallWindow>,
     /// Per-call caller-saved live-window save/restore requirements.
     pub window_saves: Vec<WindowSave>,
-    /// Registers live immediately after each instruction (indexed block/inst).
-    pub live_after: Vec<Vec<BTreeSet<Reg>>>,
+    /// Registers live at the exit of each basic block.  The frame rewriter
+    /// reconstructs per-instruction live sets block by block instead of
+    /// retaining a full-function set per instruction.
+    pub block_live_out: Vec<BTreeSet<Reg>>,
     pub stats: AllocStats,
     /// Physical registers actually written by the function (including fixed
     /// ABI uses), used by frame layout to save callee-saved registers.
@@ -348,7 +350,7 @@ impl Ord for SpillKey {
 
 struct Graph {
     nodes: BTreeSet<Reg>,
-    adj: HashMap<Reg, BTreeSet<Reg>>,
+    adj: HashMap<Reg, HashSet<Reg>>,
     moves: Vec<(Reg, Reg)>,
     alias: HashMap<Reg, Reg>,
 }
@@ -424,42 +426,39 @@ impl Graph {
                 }
             }
         }
-        // Update moves after merge.
-        let mut new_moves = Vec::with_capacity(self.moves.len());
-        for (a, b) in self.moves.drain(..) {
-            let a = if a == drop { keep } else { a };
-            let b = if b == drop { keep } else { b };
-            if a != b {
-                new_moves.push((a, b));
-            }
-        }
-        new_moves.sort();
-        new_moves.dedup();
-        self.moves = new_moves;
     }
 
     fn coalesce(&mut self, mir: &MirFunction, k_gp: usize, k_xmm: usize) {
+        // Iterated coalescing without cloning/sorting the move list after
+        // every merge.  Raw move endpoints stay in place and are resolved
+        // through the alias map, which keeps large functions linear in the
+        // number of passes rather than quadratic in merges.
         loop {
-            let moves = self.moves.clone();
             let mut changed = false;
-            for (a, b) in moves {
-                let a = self.resolve(a);
-                let b = self.resolve(b);
+            let mut idx = 0usize;
+            while idx < self.moves.len() {
+                let (raw_a, raw_b) = self.moves[idx];
+                let a = self.resolve(raw_a);
+                let b = self.resolve(raw_b);
                 if a == b {
+                    idx += 1;
                     continue;
                 }
                 let ca = reg_class(mir, a);
                 let cb = reg_class(mir, b);
                 if ca != cb {
+                    idx += 1;
                     continue;
                 }
                 let k = if ca == RegClass::Xmm { k_xmm } else { k_gp };
                 if self.adj.get(&a).is_some_and(|s| s.contains(&b)) {
+                    idx += 1;
                     continue;
                 }
                 let a_phys = a.is_phys();
                 let b_phys = b.is_phys();
                 if a_phys && b_phys {
+                    idx += 1;
                     continue;
                 }
                 let ok = if a_phys || b_phys {
@@ -502,6 +501,7 @@ impl Graph {
                     sig.len() < k
                 };
                 if !ok {
+                    idx += 1;
                     continue;
                 }
                 let (keep, drop) = if a_phys {
@@ -509,9 +509,6 @@ impl Graph {
                 } else if b_phys {
                     (b, a)
                 } else {
-                    // Keep the lower id / deterministic order; if one has more
-                    // uses it is better to keep it for affinity, but either is
-                    // semantically equivalent.
                     if a <= b {
                         (a, b)
                     } else {
@@ -520,7 +517,9 @@ impl Graph {
                 };
                 self.merge(keep, drop);
                 changed = true;
-                break;
+                // Re-examine the same move slot; it may now resolve to keep
+                // and collapse to a self-move, or its rewritten endpoint may
+                // enable further coalescing.
             }
             if !changed {
                 break;
@@ -673,30 +672,6 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         }
     }
 
-    // 3. Per-instruction liveness and per-call live windows.
-    let mut live_after_rec: Vec<Vec<BTreeSet<Reg>>> = (0..nblocks)
-        .map(|b| vec![BTreeSet::new(); mir.blocks[b].insts.len()])
-        .collect();
-    for bid in 0..nblocks {
-        let bb = &mir.blocks[bid];
-        let mut live = live_out[bid].clone();
-        let mut tu = Vec::new();
-        term_uses(&bb.term, &mut tu);
-        for u in tu {
-            live.insert(u);
-        }
-        for idx in (0..bb.insts.len()).rev() {
-            live_after_rec[bid][idx] = live.clone();
-            let (uses, defs) = &inst_uses[bid][idx];
-            for d in defs {
-                live.remove(d);
-            }
-            for u in uses {
-                live.insert(*u);
-            }
-        }
-    }
-
     // Collect the instruction ranges of every lowered call group, plus the
     // virtual registers it uses/defines, so caller-saved live windows can be
     // recognised during interference construction.
@@ -728,16 +703,54 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
             }
         }
     }
-    let mut window_vregs: HashMap<u32, HashSet<Reg>> = HashMap::new();
+    // 3. Per-call live windows.  We only need liveness at group start/end
+    // boundaries, not a cloned set for every instruction in the function.
+    let mut start_at: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut end_at: HashMap<(usize, usize), u32> = HashMap::new();
     for (&g, &(bid, start, end)) in &group_ranges {
-        let (uses_s, defs_s) = &inst_uses[bid][start];
-        let mut before: HashSet<Reg> = uses_s.iter().copied().collect();
-        for r in &live_after_rec[bid][start] {
-            if !defs_s.contains(r) {
-                before.insert(*r);
+        start_at.insert((bid, start), g);
+        end_at.insert((bid, end), g);
+    }
+    let mut group_before: HashMap<u32, HashSet<Reg>> = HashMap::new();
+    let mut group_after: HashMap<u32, HashSet<Reg>> = HashMap::new();
+    if !group_ranges.is_empty() {
+        for bid in 0..nblocks {
+            let bb = &mir.blocks[bid];
+            let mut live = live_out[bid].clone();
+            let mut tu = Vec::new();
+            term_uses(&bb.term, &mut tu);
+            for u in tu {
+                live.insert(u);
+            }
+            for idx in (0..bb.insts.len()).rev() {
+                if let Some(&g) = end_at.get(&(bid, idx)) {
+                    group_after.insert(g, live.iter().copied().collect());
+                }
+                if let Some(&g) = start_at.get(&(bid, idx)) {
+                    let (uses_s, defs_s) = &inst_uses[bid][idx];
+                    let mut before: HashSet<Reg> = uses_s.iter().copied().collect();
+                    for r in &live {
+                        if !defs_s.contains(r) {
+                            before.insert(*r);
+                        }
+                    }
+                    group_before.insert(g, before);
+                }
+                let (uses, defs) = &inst_uses[bid][idx];
+                for d in defs {
+                    live.remove(d);
+                }
+                for u in uses {
+                    live.insert(*u);
+                }
             }
         }
-        let after = &live_after_rec[bid][end];
+    }
+    let mut window_vregs: HashMap<u32, HashSet<Reg>> = HashMap::new();
+    for (&g, &(bid, _start, _end)) in &group_ranges {
+        let _ = bid;
+        let before = group_before.remove(&g).unwrap_or_default();
+        let after = group_after.remove(&g).unwrap_or_default();
         let defs_in = defined_in_group.get(&g);
         let mut across = HashSet::new();
         for r in before {
@@ -1402,7 +1415,7 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         spill_slot_count: max_slot,
         call_windows,
         window_saves,
-        live_after: live_after_rec,
+        block_live_out: live_out,
         stats,
         used_phys,
         live_intervals,

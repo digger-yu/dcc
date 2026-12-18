@@ -82,7 +82,10 @@ fn reg_use_def_counts(
 /// All rewrites are block-local and only touch value registers, never memory
 /// or ABI-visible side effects.
 fn cleanup_machine(mir: &mut MirFunction) {
-    // 1. Legalise identical-type Convert to plain Mov; remove self-moves.
+    let vreg_meta: Vec<(u8, RegClass)> = mir.vregs.iter().map(|v| (v.width, v.class)).collect();
+    // 1. Legalise identical-type Convert to plain Mov, fold identity LEAs to
+    // Movs (so coalescing/copy propagation can remove them), and remove
+    // self-moves.
     for bb in &mut mir.blocks {
         let mut insts = std::mem::take(&mut bb.insts);
         for inst in &mut insts {
@@ -92,6 +95,27 @@ fn cleanup_machine(mir: &mut MirFunction) {
                         dst: *dst,
                         src: src.clone(),
                         width: to.width.max(4),
+                    };
+                    inst.remat = None;
+                }
+            }
+            if let MirInstKind::Lea {
+                dst,
+                base,
+                index: None,
+                disp: 0,
+                width,
+            } = &inst.kind
+            {
+                let base_meta = match base {
+                    Reg::Virt(v) => vreg_meta.get(*v as usize).copied(),
+                    Reg::Phys(p) => Some((8, p.class)),
+                };
+                if base_meta.is_some_and(|(bw, bc)| bc == RegClass::Gp && bw == *width) {
+                    inst.kind = MirInstKind::Mov {
+                        dst: *dst,
+                        src: Value::Reg(*base),
+                        width: *width,
                     };
                     inst.remat = None;
                 }
@@ -111,7 +135,6 @@ fn cleanup_machine(mir: &mut MirFunction) {
     }
     // 2. Adjacent single-use copy propagation.
     let (uses, defs) = reg_use_def_counts(mir);
-    let vreg_meta: Vec<(u8, RegClass)> = mir.vregs.iter().map(|v| (v.width, v.class)).collect();
     for bb in &mut mir.blocks {
         let mut insts = std::mem::take(&mut bb.insts);
         let mut i = 0usize;

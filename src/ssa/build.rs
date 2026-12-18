@@ -4484,19 +4484,14 @@ pub fn build_from_func_mir_with_tables(
             .map(crate::ast_gvn::addr_escaped_names)
             .unwrap_or_default(),
     };
+    // MIR consumes the CFG directly, so there is no structured-rebuild cost to
+    // bail out on: build impure ?:/&&/|| as explicit CFG on the first pass
+    // instead of paying for a failed strict build and a second lowering.
     let mut bail_cond = false;
     if let Some(func) =
-        build_ssa_once(f, addr_taken.clone(), false, false, true, table_labels, &mut bail_cond)
+        build_ssa_once(f, addr_taken.clone(), false, true, true, table_labels, &mut bail_cond)
     {
         return Some(func);
-    }
-    if bail_cond {
-        let mut retry_cond = false;
-        if let Some(func) =
-            build_ssa_once(f, addr_taken.clone(), false, true, true, table_labels, &mut retry_cond)
-        {
-            return Some(func);
-        }
     }
     // Retry on a private clone after fixing shapes that only the structured
     // AST rebuilder cares about: same-name locals with different types and
@@ -4536,17 +4531,9 @@ pub fn build_from_func_mir_with_tables(
     }
     let mut bail_cond = false;
     if let Some(func) =
-        build_ssa_once(&owned, addr_taken.clone(), false, false, true, table_labels, &mut bail_cond)
+        build_ssa_once(&owned, addr_taken, false, true, true, table_labels, &mut bail_cond)
     {
         return Some(func);
-    }
-    if bail_cond {
-        let mut retry_cond = false;
-        if let Some(func) =
-            build_ssa_once(&owned, addr_taken, false, true, true, table_labels, &mut retry_cond)
-        {
-            return Some(func);
-        }
     }
     None
 }

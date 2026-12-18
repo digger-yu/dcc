@@ -31,26 +31,21 @@ const MAX_ROUNDS: usize = 8;
 
 pub(crate) fn optimize(mir: &mut MirFunction) {
     cfg_fixpoint(mir);
+    let mut live_after = compute_live_after(mir);
+    let mut defs = logical_def_counts(mir);
     for _ in 0..4 {
         let mut changed = false;
-        {
-            let live_after = compute_live_after(mir);
-            let defs = logical_def_counts(mir);
-            if fold_two_address(mir, &live_after, &defs) {
-                changed = true;
-                cfg_fixpoint(mir);
-            }
+        if fold_two_address(mir, &live_after, &defs) {
+            changed = true;
+            cfg_fixpoint(mir);
+            live_after = compute_live_after(mir);
+            defs = logical_def_counts(mir);
         }
-        {
-            // Recompute dataflow: the fold pass rewrites destinations and
-            // removes moves, so the earlier live sets no longer describe the
-            // function.
-            let live_after = compute_live_after(mir);
-            let defs = logical_def_counts(mir);
-            if copy_propagate(mir, &live_after, &defs) {
-                changed = true;
-                cfg_fixpoint(mir);
-            }
+        if copy_propagate(mir, &live_after, &defs) {
+            changed = true;
+            cfg_fixpoint(mir);
+            live_after = compute_live_after(mir);
+            defs = logical_def_counts(mir);
         }
         if !changed {
             break;
@@ -315,34 +310,119 @@ fn redirect_predecessors(mir: &mut MirFunction, from: u32, to: u32) {
 
 /// Bypass empty blocks whose only content is a jump.  The block must not be
 /// pinned: computed-goto tables and `&&label` constants address its label.
+fn term_targets(term: &MirTerm, out: &mut Vec<u32>) {
+    match term {
+        MirTerm::Jmp(t) => out.push(*t),
+        MirTerm::Branch { t, f, .. } => {
+            out.push(*t);
+            if *f != *t {
+                out.push(*f);
+            }
+        },
+        MirTerm::IndirectJump { targets, .. } => out.extend(targets.iter().copied()),
+        MirTerm::Ret { .. } | MirTerm::Unreachable => {},
+    }
+}
+
 fn thread_empty_blocks(mir: &mut MirFunction) -> bool {
     let pinned = pinned_blocks(mir);
-    let mut changed = false;
-    loop {
-        let preds = predecessors(mir);
-        let mut target: Option<(u32, u32)> = None;
-        for bb in &mir.blocks {
-            if bb.insts.is_empty() && !pinned.contains(&bb.id) && !preds[bb.id as usize].is_empty()
-            {
-                if let MirTerm::Jmp(t) = bb.term {
-                    if t != bb.id {
-                        target = Some((bb.id, t));
-                        break;
-                    }
-                }
+    let preds = predecessors(mir);
+    let n = mir.blocks.len();
+    let mut is_candidate = vec![false; n];
+    for bb in &mir.blocks {
+        let id = bb.id as usize;
+        if id >= n || !bb.insts.is_empty() || pinned.contains(&bb.id) || preds[id].is_empty() {
+            continue;
+        }
+        if let MirTerm::Jmp(t) = bb.term {
+            if t != bb.id && (t as usize) < n {
+                is_candidate[id] = true;
             }
         }
-        let Some((from, to)) = target else { break };
-        redirect_predecessors(mir, from, to);
-        if let Some(bb) = mir.blocks.get_mut(from as usize) {
+    }
+    if !is_candidate.iter().any(|&c| c) {
+        return false;
+    }
+    let mut resolved: Vec<Option<u32>> = vec![None; n];
+    let mut visiting = vec![false; n];
+    fn resolve(
+        id: u32,
+        mir: &MirFunction,
+        is_candidate: &[bool],
+        resolved: &mut [Option<u32>],
+        visiting: &mut [bool],
+    ) -> Option<u32> {
+        let i = id as usize;
+        if !is_candidate.get(i).copied().unwrap_or(false) {
+            return Some(id);
+        }
+        if let Some(v) = resolved[i] {
+            return Some(v);
+        }
+        if visiting[i] {
+            return None;
+        }
+        visiting[i] = true;
+        let next = match mir.blocks[i].term {
+            MirTerm::Jmp(t) => t,
+            _ => id,
+        };
+        let out = resolve(next, mir, is_candidate, resolved, visiting);
+        visiting[i] = false;
+        if let Some(v) = out {
+            resolved[i] = Some(v);
+        }
+        out
+    }
+    let mut map: HashMap<u32, u32> = HashMap::new();
+    for bb in &mir.blocks {
+        let id = bb.id;
+        if !is_candidate[id as usize] {
+            continue;
+        }
+        if let Some(target) = resolve(id, mir, &is_candidate, &mut resolved, &mut visiting)
+            .filter(|&target| target != id)
+        {
+            map.insert(id, target);
+        }
+    }
+    if map.is_empty() {
+        return false;
+    }
+    for bb in &mut mir.blocks {
+        match &mut bb.term {
+            MirTerm::Jmp(t) => {
+                if let Some(&to) = map.get(t) {
+                    *t = to;
+                }
+            },
+            MirTerm::Branch { t, f, .. } => {
+                if let Some(&to) = map.get(t) {
+                    *t = to;
+                }
+                if let Some(&to) = map.get(f) {
+                    *f = to;
+                }
+            },
+            MirTerm::IndirectJump { targets, .. } => {
+                for t in targets.iter_mut() {
+                    if let Some(&to) = map.get(t) {
+                        *t = to;
+                    }
+                }
+                targets.sort_unstable();
+                targets.dedup();
+            },
+            MirTerm::Ret { .. } | MirTerm::Unreachable => {},
+        }
+    }
+    for from in map.keys() {
+        if let Some(bb) = mir.blocks.get_mut(*from as usize) {
             bb.term = MirTerm::Unreachable;
         }
-        changed = true;
     }
-    if changed {
-        remove_unreachable(mir);
-    }
-    changed
+    remove_unreachable(mir);
+    true
 }
 
 /// Merge a block into its unique predecessor when the edge is a plain jump.
@@ -350,44 +430,63 @@ fn thread_empty_blocks(mir: &mut MirFunction) -> bool {
 /// peepholes and the register allocator.
 fn merge_blocks(mir: &mut MirFunction) -> bool {
     let pinned = pinned_blocks(mir);
+    let n = mir.blocks.len();
+    let mut preds = predecessors(mir);
     let mut changed = false;
-    loop {
-        let preds = predecessors(mir);
-        let mut pair: Option<(u32, u32)> = None;
-        for bb in &mir.blocks {
-            if let MirTerm::Jmp(t) = bb.term {
-                if t == bb.id || t == mir.entry {
-                    continue;
-                }
-                if pinned.contains(&t) {
-                    continue;
-                }
-                let self_ref = matches!(
-                    &mir.blocks[t as usize].term,
-                    MirTerm::Jmp(x) if *x == t
-                ) || matches!(
-                    &mir.blocks[t as usize].term,
-                    MirTerm::Branch { t: x, f: y, .. } if *x == t || *y == t
-                );
-                if !self_ref
-                    && preds
-                        .get(t as usize)
-                        .is_some_and(|p| p.len() == 1 && p[0] == bb.id)
-                {
-                    pair = Some((bb.id, t));
-                    break;
+    let mut queue: VecDeque<u32> = (0..n as u32).collect();
+    while let Some(a) = queue.pop_front() {
+        let ai = a as usize;
+        if ai >= mir.blocks.len() {
+            continue;
+        }
+        let t = match mir.blocks[ai].term {
+            MirTerm::Jmp(t) => t,
+            _ => continue,
+        };
+        if t == a || t == mir.entry || (t as usize) >= mir.blocks.len() {
+            continue;
+        }
+        if pinned.contains(&t) {
+            continue;
+        }
+        let self_ref = matches!(
+            &mir.blocks[t as usize].term,
+            MirTerm::Jmp(x) if *x == t
+        ) || matches!(
+            &mir.blocks[t as usize].term,
+            MirTerm::Branch { t: x, f: y, .. } if *x == t || *y == t
+        );
+        if self_ref
+            || !preds
+                .get(t as usize)
+                .is_some_and(|p| p.len() == 1 && p[0] == a)
+        {
+            continue;
+        }
+        let b = t;
+        let b_term = std::mem::replace(&mut mir.blocks[b as usize].term, MirTerm::Unreachable);
+        let b_insts = std::mem::take(&mut mir.blocks[b as usize].insts);
+        let a_term = b_term.clone();
+        let mut b_succ = Vec::new();
+        term_targets(&b_term, &mut b_succ);
+        {
+            let a_bb = &mut mir.blocks[ai];
+            a_bb.insts.extend(b_insts);
+            a_bb.term = a_term;
+        }
+        // The edge a->b disappears and b's outgoing edges become a's.
+        preds[b as usize].clear();
+        for s in b_succ {
+            if let Some(list) = preds.get_mut(s as usize) {
+                list.retain(|&p| p != b);
+                if !list.contains(&a) {
+                    list.push(a);
                 }
             }
+            if s != a && !pinned.contains(&s) {
+                queue.push_back(a);
+            }
         }
-        let Some((a, b)) = pair else { break };
-        let tail = {
-            let b_insts = std::mem::take(&mut mir.blocks[b as usize].insts);
-            let b_term = std::mem::replace(&mut mir.blocks[b as usize].term, MirTerm::Unreachable);
-            (b_insts, b_term)
-        };
-        let a_bb = &mut mir.blocks[a as usize];
-        a_bb.insts.extend(tail.0);
-        a_bb.term = tail.1;
         changed = true;
     }
     if changed {
@@ -424,12 +523,42 @@ fn tail_merge(mir: &mut MirFunction) -> bool {
             canon.push((bb.id, bb.term.clone()));
         }
     }
-    for (from, to) in redirect {
-        redirect_predecessors(mir, from, to);
-        if let Some(bb) = mir.blocks.get_mut(from as usize) {
-            bb.term = MirTerm::Unreachable;
+    if !redirect.is_empty() {
+        let map: HashMap<u32, u32> = redirect.iter().copied().collect();
+        for bb in &mut mir.blocks {
+            match &mut bb.term {
+                MirTerm::Jmp(t) => {
+                    if let Some(&to) = map.get(t) {
+                        *t = to;
+                    }
+                },
+                MirTerm::Branch { t, f, .. } => {
+                    if let Some(&to) = map.get(t) {
+                        *t = to;
+                    }
+                    if let Some(&to) = map.get(f) {
+                        *f = to;
+                    }
+                },
+                MirTerm::IndirectJump { targets, .. } => {
+                    for t in targets.iter_mut() {
+                        if let Some(&to) = map.get(t) {
+                            *t = to;
+                        }
+                    }
+                    targets.sort_unstable();
+                    targets.dedup();
+                },
+                MirTerm::Ret { .. } | MirTerm::Unreachable => {},
+            }
         }
-        changed = true;
+        for (from, _) in redirect {
+            if let Some(bb) = mir.blocks.get_mut(from as usize) {
+                bb.term = MirTerm::Unreachable;
+            }
+            changed = true;
+        }
+        remove_unreachable(mir);
     }
     if changed {
         remove_unreachable(mir);

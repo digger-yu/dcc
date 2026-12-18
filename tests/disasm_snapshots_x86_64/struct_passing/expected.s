@@ -5,10 +5,8 @@ sub $0x10,%rsp
 lea -0x10(%r13),%rax
 mov %rdi,(%rax)
 mov %rsi,0x8(%rax)
-lea -0x10(%r13),%rax
-mov (%rax),%rcx
-lea -0x10(%r13),%rax
-mov 0x8(%rax),%rax
+mov -0x10(%r13),%rcx
+mov -0x8(%r13),%rax
 lea (%rcx,%rax,1),%rax
 add $0x10,%rsp
 pop %r13

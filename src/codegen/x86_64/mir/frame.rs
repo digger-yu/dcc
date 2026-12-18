@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::ir::*;
 use super::lower::scalar_of;
-use super::regalloc::{inst_uses_defs, AllocLoc, RegAllocResult};
+use super::regalloc::{inst_uses_defs, inst_uses_defs_raw, term_uses, AllocLoc, RegAllocResult};
 use crate::diagnostics::Span;
 
 #[derive(Clone, Debug)]
@@ -366,10 +366,30 @@ fn rewrite_spills(
     save_slots: &BTreeMap<PhysReg, u32>,
     next_slot: &mut u32,
 ) -> Option<()> {
-    let live_after = &alloc.live_after;
     let nblocks = mir.blocks.len();
     for bid in 0..nblocks {
+        // Reconstruct per-instruction live-after sets for this block only,
+        // from the block's live-out set.  Retaining every instruction's live
+        // set for all blocks dominated memory on large functions.
+        let mut live = alloc.block_live_out.get(bid).cloned().unwrap_or_default();
+        let mut tu = Vec::new();
+        term_uses(&mir.blocks[bid].term, &mut tu);
+        for u in tu {
+            live.insert(u);
+        }
         let old_insts = std::mem::take(&mut mir.blocks[bid].insts);
+        let mut live_after_block: Vec<std::collections::BTreeSet<Reg>> =
+            vec![std::collections::BTreeSet::new(); old_insts.len()];
+        for idx in (0..old_insts.len()).rev() {
+            live_after_block[idx] = live.clone();
+            let (uses, defs) = inst_uses_defs_raw(&old_insts[idx]);
+            for d in defs {
+                live.remove(&d);
+            }
+            for u in uses {
+                live.insert(u);
+            }
+        }
         let mut group_range: HashMap<u32, (usize, usize)> = HashMap::new();
         for (idx, inst) in old_insts.iter().enumerate() {
             if let Some(g) = inst.call_group {
@@ -424,11 +444,7 @@ fn rewrite_spills(
                 };
             let (uses, defs) = inst_uses_defs(mir, &orig);
             let all_regs: Vec<Reg> = uses.iter().chain(defs.iter()).copied().collect();
-            let live = live_after
-                .get(bid)
-                .and_then(|v| v.get(idx))
-                .cloned()
-                .unwrap_or_default();
+            let live = live_after_block.get(idx).cloned().unwrap_or_default();
             let mut occ = Occupied::from_live(mir, &alloc.locs, &live, &all_regs, frame_pointer);
             let mut use_scratch: HashMap<u32, Reg> = HashMap::new();
             let mut def_scratch: HashMap<u32, Reg> = HashMap::new();
@@ -1324,10 +1340,202 @@ fn strip_post_ra_noops(mir: &mut MirFunction) {
                 MirInstKind::Mov {
                     dst: Reg::Phys(d),
                     src: Value::Reg(Reg::Phys(s)),
-                    width,
-                } if d == s && *width >= 4
+                    ..
+                } if d == s
             )
         });
+    }
+}
+
+fn phys_reg_bit(r: Reg) -> Option<u64> {
+    match r {
+        Reg::Phys(p) if p.class == RegClass::Gp && p.num < 16 => Some(1u64 << p.num),
+        Reg::Phys(p) if p.class == RegClass::Xmm && p.num < 16 => Some(1u64 << (16 + p.num)),
+        _ => None,
+    }
+}
+
+fn fold_use_of_frame_addr(inst: &mut MirInst, p: PhysReg, off: i64) -> bool {
+    let fits = |d: i64| d >= i32::MIN as i64 && d <= i32::MAX as i64;
+    let prev = Reg::Phys(p);
+    let r13 = Reg::Phys(PhysReg::gp(13));
+    match &mut inst.kind {
+        MirInstKind::Load {
+            base, index, disp, ..
+        }
+        | MirInstKind::Store {
+            base, index, disp, ..
+        } if *base == prev && !index.is_some_and(|(r, _)| r == prev) && fits(*disp + off) => {
+            *base = r13;
+            *disp += off;
+            return true;
+        },
+        MirInstKind::Lea {
+            base, index, disp, ..
+        } if *base == prev && !index.is_some_and(|(r, _)| r == prev) && fits(*disp + off) => {
+            *base = r13;
+            *disp += off;
+            return true;
+        },
+        MirInstKind::AluMem { mem, .. }
+        | MirInstKind::CmpSetMem { mem, .. }
+        | MirInstKind::CmovMem { mem, .. }
+            if mem.base == prev
+                && !mem.index.is_some_and(|(r, _)| r == prev)
+                && fits(mem.disp + off) =>
+        {
+            mem.base = r13;
+            mem.disp += off;
+            return true;
+        },
+        _ => {},
+    }
+    false
+}
+
+/// After RA, a FrameAddr is often used only once as the base of a memory
+/// access.  Fold the slot displacement directly into that access so the
+/// frame-address LEA disappears.  Physical-register liveness keeps this safe
+/// across blocks and register reuse.
+fn fold_single_use_frame_addrs(mir: &mut MirFunction, slot_offsets: &[i64]) {
+    let nblocks = mir.blocks.len();
+    if !mir.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| {
+            matches!(
+                i.kind,
+                MirInstKind::FrameAddr {
+                    dst: Reg::Phys(p),
+                    ..
+                } if p.class == RegClass::Gp && p.num != 13
+            )
+        })
+    }) {
+        return;
+    }
+    let mut inst_masks: Vec<Vec<(u64, u64)>> = Vec::with_capacity(nblocks);
+    let mut block_use = vec![0u64; nblocks];
+    let mut block_def = vec![0u64; nblocks];
+    let mut term_use = vec![0u64; nblocks];
+    for bid in 0..nblocks {
+        let bb = &mir.blocks[bid];
+        let mut defined = 0u64;
+        let mut used = 0u64;
+        let mut masks = Vec::with_capacity(bb.insts.len());
+        for inst in &bb.insts {
+            let (u, d) = inst_uses_defs(mir, inst);
+            let mut um = 0u64;
+            let mut dm = 0u64;
+            for r in &u {
+                if let Some(bit) = phys_reg_bit(*r) {
+                    um |= bit;
+                    if defined & bit == 0 {
+                        used |= bit;
+                    }
+                }
+            }
+            for r in &d {
+                if let Some(bit) = phys_reg_bit(*r) {
+                    dm |= bit;
+                }
+            }
+            defined |= dm;
+            masks.push((um, dm));
+        }
+        let mut tu = Vec::new();
+        super::regalloc::term_uses(&bb.term, &mut tu);
+        let mut tm = 0u64;
+        for r in tu {
+            if let Some(bit) = phys_reg_bit(r) {
+                tm |= bit;
+                if defined & bit == 0 {
+                    used |= bit;
+                }
+            }
+        }
+        inst_masks.push(masks);
+        block_use[bid] = used;
+        block_def[bid] = defined;
+        term_use[bid] = tm;
+    }
+    let mut live_in = vec![0u64; nblocks];
+    let mut live_out = vec![0u64; nblocks];
+    loop {
+        let mut changed = false;
+        for bid in (0..nblocks).rev() {
+            let mut out = 0u64;
+            for s in mir.succs(bid as u32) {
+                if let Some(&lin) = live_in.get(s as usize) {
+                    out |= lin;
+                }
+            }
+            let lin = block_use[bid] | (out & !block_def[bid]);
+            if out != live_out[bid] || lin != live_in[bid] {
+                live_out[bid] = out;
+                live_in[bid] = lin;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for bid in 0..nblocks {
+        let len = mir.blocks[bid].insts.len();
+        let mut after = vec![0u64; len];
+        let mut live = live_out[bid] | term_use[bid];
+        for idx in (0..len).rev() {
+            after[idx] = live;
+            let (um, dm) = inst_masks[bid][idx];
+            live = (live & !dm) | um;
+        }
+        for i in 0..len {
+            let (slot, addend, phys) = match mir.blocks[bid].insts[i].kind {
+                MirInstKind::FrameAddr {
+                    dst: Reg::Phys(p),
+                    slot,
+                    addend,
+                } if p.class == RegClass::Gp && p.num != 13 && p.num != 4 => (slot, addend, p),
+                _ => continue,
+            };
+            let bit = phys_reg_bit(Reg::Phys(phys)).unwrap_or(0);
+            if bit == 0 {
+                continue;
+            }
+            let mut fold_at = None;
+            for j in (i + 1)..len {
+                let (um, dm) = inst_masks[bid][j];
+                if um & bit != 0 {
+                    // If the instruction also defines the register, it
+                    // consumes the frame address and immediately replaces it
+                    // with a new value; only a use without a def needs the
+                    // frame address to be dead afterwards.
+                    if dm & bit != 0 || after[j] & bit == 0 {
+                        fold_at = Some(j);
+                    }
+                    break;
+                }
+                if dm & bit != 0 {
+                    break;
+                }
+            }
+            let Some(j) = fold_at else { continue };
+            let off = slot_offsets.get(slot as usize).copied().unwrap_or(0) + addend;
+            let mut candidate = mir.blocks[bid].insts[j].clone();
+            if !fold_use_of_frame_addr(&mut candidate, phys, off) {
+                continue;
+            }
+            // Never fold a use if another operand of the same instruction
+            // still reads the frame address from the register.
+            let (uses, _) = super::regalloc::inst_uses_defs_raw(&candidate);
+            if uses.contains(&Reg::Phys(phys)) {
+                continue;
+            }
+            mir.blocks[bid].insts[j] = candidate;
+            mir.blocks[bid].insts[i].kind = MirInstKind::Nop;
+        }
+        mir.blocks[bid]
+            .insts
+            .retain(|inst| !matches!(inst.kind, MirInstKind::Nop));
     }
 }
 
@@ -1418,6 +1626,7 @@ pub(crate) fn prepare(
         *off = -cursor;
         let _ = i;
     }
+    fold_single_use_frame_addrs(mir, &slot_offsets);
     let mut outgoing = 0i64;
     for bb in &mir.blocks {
         for inst in &bb.insts {
