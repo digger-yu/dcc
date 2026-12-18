@@ -463,6 +463,25 @@ enum FusedBranchCmp {
         signed: bool,
         cc: Cc,
     },
+    Flags {
+        cc: Cc,
+    },
+}
+
+fn swap_branch_cc(cc: Cc) -> Option<Cc> {
+    Some(match cc {
+        Cc::E => Cc::E,
+        Cc::Ne => Cc::Ne,
+        Cc::L => Cc::G,
+        Cc::Le => Cc::Ge,
+        Cc::G => Cc::L,
+        Cc::Ge => Cc::Le,
+        Cc::B => Cc::A,
+        Cc::Be => Cc::Ae,
+        Cc::A => Cc::B,
+        Cc::Ae => Cc::Be,
+        _ => return None,
+    })
 }
 
 fn alu_digit(op: AluOp) -> Option<u8> {
@@ -1649,7 +1668,8 @@ fn emit_function_body(
             prologue_end = cg.pos().saturating_sub(func_start);
             prologue_done = true;
         }
-        let fused_cmp = match (&bb.term, bb.insts.last()) {
+        let inst_len = bb.insts.len();
+        let mut fused_cmp = match (&bb.term, bb.insts.last()) {
             (MirTerm::Branch { cond, .. }, Some(inst)) if inst.branch_only => match &inst.kind {
                 MirInstKind::CmpSet {
                     dst,
@@ -1684,7 +1704,49 @@ fn emit_function_body(
             },
             _ => None,
         };
-        let inst_len = bb.insts.len();
+        // `and/or/xor dst, ...` already sets SF/ZF/CF/OF exactly as
+        // `cmp dst, 0` would (CF=OF=0, SF/ZF/PF from the result), so a
+        // branch-only zero compare immediately after it can reuse the flags
+        // and avoid the extra `cmp $0`.
+        if let (
+            MirTerm::Branch { cond, .. },
+            Some(FusedBranchCmp::Reg {
+                lhs,
+                rhs,
+                width,
+                signed,
+                cc,
+            }),
+        ) = (&bb.term, fused_cmp.as_ref())
+        {
+            if inst_len >= 2 && bb.insts[inst_len - 2].call_group.is_none() {
+                let (reg, cc0) = match (lhs, rhs) {
+                    (Value::Reg(r), Value::Imm(0)) => Some((*r, *cc)),
+                    (Value::Imm(0), Value::Reg(r)) => swap_branch_cc(*cc).map(|c| (*r, c)),
+                    _ => None,
+                }
+                .unwrap_or((Reg::Virt(u32::MAX), *cc));
+                let is_zero_cmp = matches!(
+                    (lhs, rhs),
+                    (Value::Reg(_), Value::Imm(0)) | (Value::Imm(0), Value::Reg(_))
+                );
+                if is_zero_cmp {
+                    if let MirInstKind::Alu {
+                        op: AluOp::And | AluOp::Or | AluOp::Xor,
+                        dst: adst,
+                        width: aw,
+                        ..
+                    } = &bb.insts[inst_len - 2].kind
+                    {
+                        if *adst == reg && *aw == *width && *cond == *adst {
+                            fused_cmp = Some(FusedBranchCmp::Flags {
+                                cc: cc_for_cmp(false, *signed, cc0),
+                            });
+                        }
+                    }
+                }
+            }
+        }
         let (tail_call, tail_restore) = match (&bb.term, bb.insts.last()) {
             (MirTerm::Ret { val, .. }, Some(inst)) if inst_len > 0 => {
                 match tail_call_parts(mir, layout, inst, val) {
@@ -1773,6 +1835,7 @@ fn emit_function_body(
                             emit_cmp_mem(cg, &lhs, &mem, width);
                             cc_for_cmp(false, signed, cc)
                         },
+                        FusedBranchCmp::Flags { cc } => cc,
                     };
                     if t == f {
                         if next != Some(*t) {

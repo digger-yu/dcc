@@ -650,6 +650,9 @@ pub struct MirInst {
     /// A compare whose result is consumed solely by the following branch can
     /// be emitted directly as `cmp; jcc` instead of materialising 0/1.
     pub branch_only: bool,
+    /// Call is the last operation before returning and the frame pass has
+    /// verified it can be emitted as a tail jump without needing a frame.
+    pub tail_call: bool,
     /// Instructions lowered from one high-level call share this group id.
     /// The group (argument setup + call + return copy) is the per-call
     /// caller-saved live window used by the allocator and frame pass.
@@ -664,6 +667,7 @@ impl MirInst {
             flags: OperandFlags::default(),
             remat: None,
             branch_only: false,
+            tail_call: false,
             call_group: None,
         }
     }
@@ -867,10 +871,11 @@ impl PhysReg {
 /// requested.  All caller-saved registers are included; values live across a
 /// call window either avoid them or get saved/restored around that window.
 pub fn gp_alloc_pool(frame_pointer: bool) -> Vec<u8> {
-    // %r10/%r11 are reserved as post-RA spill/reload scratch registers.  They
-    // are caller-saved, so a scratch live range inside one lowered instruction
-    // never needs a prologue save and never crosses a call.
-    let mut v = vec![0u8, 1, 2, 3, 6, 7, 8, 9, 12, 14, 15];
+    // %r10 stays reserved for the few encoder-internal scratch uses (unsigned
+    // int-to-float conversion, large cmp immediates, cmov materialisation);
+    // %r11 is an ordinary allocatable caller-saved register and post-RA
+    // scratch stealing handles any live value assigned to it.
+    let mut v = vec![0u8, 1, 2, 3, 6, 7, 8, 9, 11, 12, 14, 15];
     if !frame_pointer {
         v.push(5); // %rbp enters the unified allocation pool
     }
@@ -882,7 +887,7 @@ pub fn gp_alloc_pool(frame_pointer: bool) -> Vec<u8> {
 /// constant/load use the compact 8-byte RIP-relative encodings.  XMM6/XMM7
 /// are reserved as post-RA spill/reload scratches.
 pub fn xmm_alloc_pool() -> Vec<u8> {
-    (0..6).collect()
+    (0..8).collect()
 }
 
 /// Physical registers clobbered by a SysV AMD64 call.

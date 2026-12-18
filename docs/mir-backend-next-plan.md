@@ -441,6 +441,31 @@ done
         18.0s/366MB）；`DCC_MIR_VERIFY=1` 全量通过。
     - 门禁：`make test`、`make opt-eq`（0 OPT-DIFF / 0 COMPILE-FAIL）、
       `cargo clippy --all-targets -- -D warnings` 全绿；disasm/g10 快照更新。
+  - P3 第七批：**窄加载比较融合/逻辑标志复用 + 解锁 r11/XMM6-7 + 尾调用去帧**
+    - `isel::fuse_memory_ops` 增加三段式 `Load(宽度1/2/4) + Convert(零/符号扩展) +
+      CmpSet(E/Ne, Imm)` 融合：仅当立即数落在源宽度扩展范围内时生成更窄的
+      `CmpSetMem`，保留精确相等语义并去掉 movzbl/movzwl。
+    - `emit` 对 branch-only `CmpSet` 紧跟 `Alu And/Or/Xor` 的 `cmp dst,0` 复用逻辑
+      指令已设置的 SF/ZF/CF/OF 标志，删除多余的 `cmp $0`；`cmp reg,0` 另走
+      `test reg,reg` 等价短编码。
+    - `gp_alloc_pool`/`xmm_alloc_pool` 解锁 `%r11` 与 `%xmm6/%xmm7`（仅在 `%r10`
+      仍保留给若干编码器内联 scratch 的情况下），frame spill 重写通过
+      `Occupied::from_live` 对活跃分配寄存器执行保存/恢复 stealing；VdbeExec
+      spill 访存 1700→1386、mov 3929→3647。
+    - frame pass 在布局前标记可尾调用 Call；仅含尾调用且无本地帧资源的函数不再
+      分配 `%r13` prologue/epilogue（`getCellInfo` 从 frame 变为纯
+      `cmpw + ... + jmp *reg`），并移除 `needs_frame` 里过宽的“任意 Store”条件，
+      改为在地址折叠后重算 r13 使用。
+    - 新指标（SQLite 3.54.1 `-O2`）：
+      - `.text` 1,288,140 → **1,271,958 B**；总静态指令 285,832 → **280,702**；
+      - VdbeExec 9,407 → **8,991**；
+      - `main`/四档验证哈希保持 `23674002 573a4409...` / `65386787 199446be...`；
+      - 同机计时 `--verify main`：MIR **~2.04s** vs legacy ~2.50s vs gcc ~1.55s；
+        四档 `main,cte,orm,fp`：MIR **~5.83s** vs legacy ~7.28s vs gcc ~4.15s；
+      - 编译期/RSS：MIR wall **16.1s / peak RSS 542MB**（legacy 9.75s/490MB，
+        gcc 18.0s/366MB）；`DCC_MIR_VERIFY=1` 全量通过。
+    - 门禁：`make test`、`make opt-eq`（0 OPT-DIFF / 0 COMPILE-FAIL）、
+      `cargo clippy --all-targets -- -D warnings` 全绿；disasm/g10 快照更新。
   - 下一步：继续压缩 VdbeExec 剩余的 mov/访存与 32 位值模型冗余扩展，并评估 P3
     默认化门禁（-O2/-O3 默认启用 MIR）。
 

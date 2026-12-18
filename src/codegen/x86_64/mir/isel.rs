@@ -220,6 +220,98 @@ fn fuse_memory_ops(mir: &mut MirFunction) {
         let mut out: Vec<MirInst> = Vec::with_capacity(bb.insts.len());
         let mut i = 0usize;
         while i < bb.insts.len() {
+            if i + 2 < bb.insts.len()
+                && bb.insts[i].call_group.is_none()
+                && bb.insts[i + 1].call_group.is_none()
+                && bb.insts[i + 2].call_group.is_none()
+            {
+                let triple = match (&bb.insts[i].kind, &bb.insts[i + 1].kind, &bb.insts[i + 2].kind)
+                {
+                    (
+                        MirInstKind::Load {
+                            dst: ldst,
+                            base,
+                            index,
+                            disp,
+                            width: lw,
+                            signed: lsigned,
+                        },
+                        MirInstKind::Convert {
+                            dst: cdst,
+                            src: Value::Reg(Reg::Virt(csrc)),
+                            from,
+                            to,
+                        },
+                        MirInstKind::CmpSet {
+                            dst,
+                            lhs,
+                            rhs,
+                            width: cw,
+                            signed: csigned,
+                            is_float: false,
+                            cc,
+                        },
+                    ) if *ldst == Reg::Virt(*csrc)
+                        && *lw == from.width
+                        && *lsigned == from.signed
+                        && !from.is_float
+                        && !to.is_float
+                        && to.width > from.width
+                        && *cw == to.width
+                        && matches!(cc, Cc::E | Cc::Ne)
+                        && uses.get(ldst).copied().unwrap_or(0) == 1
+                        && defs.get(ldst).copied().unwrap_or(0) == 1
+                        && uses.get(cdst).copied().unwrap_or(0) == 1
+                        && defs.get(cdst).copied().unwrap_or(0) == 1
+                        && gp_regs.contains(base)
+                        && index.is_none_or(|(r, _)| gp_regs.contains(&r)) =>
+                    {
+                        let imm = if *lhs == Value::Reg(*cdst) {
+                            match rhs {
+                                Value::Imm(x) => Some(*x),
+                                _ => None,
+                            }
+                        } else if *rhs == Value::Reg(*cdst) {
+                            match lhs {
+                                Value::Imm(x) => Some(*x),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let in_range = imm.is_some_and(|x| match *lw {
+                            1 if *lsigned => (-128..=127).contains(&x),
+                            1 => (0..=255).contains(&x),
+                            2 if *lsigned => (-32768..=32767).contains(&x),
+                            2 => (0..=65535).contains(&x),
+                            4 if *lsigned => x >= i32::MIN as i64 && x <= i32::MAX as i64,
+                            4 => (0..=u32::MAX as i64).contains(&x),
+                            _ => false,
+                        });
+                        if in_range {
+                            Some(MirInstKind::CmpSetMem {
+                                dst: *dst,
+                                lhs: Value::Imm(imm.unwrap_or(0)),
+                                mem: MemOperand::new(*base, *index, *disp, *lw, *lsigned),
+                                width: *lw,
+                                signed: *csigned,
+                                cc: *cc,
+                            })
+                        } else {
+                            None
+                        }
+                    },
+                    _ => None,
+                };
+                if let Some(kind) = triple {
+                    let mut n = bb.insts[i + 2].clone();
+                    n.kind = kind;
+                    n.remat = None;
+                    out.push(n);
+                    i += 3;
+                    continue;
+                }
+            }
             if i + 1 < bb.insts.len() {
                 let can_fuse = match (&bb.insts[i].kind, &bb.insts[i + 1].kind) {
                     (

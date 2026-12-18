@@ -1,11 +1,7 @@
 call_with:
-push %r13
-mov %rsp,%r13
 mov %rdi,%rax
 mov %rsi,%rdi
-pop %r13
 jmp *%rax
-<nop padding>
 caller_calls:
 push %r13
 mov %rsp,%r13

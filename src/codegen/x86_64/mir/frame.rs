@@ -164,14 +164,12 @@ impl Occupied {
             if let Some(p) = p {
                 match p.class {
                     RegClass::Gp => {
-                        if p.num != 10 && p.num != 11 {
+                        if p.num != 10 {
                             live_gp.insert(p.num);
                         }
                     },
                     RegClass::Xmm => {
-                        if p.num != 6 && p.num != 7 {
-                            live_xmm.insert(p.num);
-                        }
+                        live_xmm.insert(p.num);
                     },
                 }
             }
@@ -2259,6 +2257,80 @@ fn frame_address_escapes(mir: &MirFunction) -> bool {
     false
 }
 
+fn tai_call_eligible(mir: &MirFunction, inst: &MirInst, ret_val: &Option<Value>) -> bool {
+    if mir.is_variadic
+        || mir.is_noreturn
+        || (!matches!(mir.ret_ty, crate::ast::Type::Void) && scalar_of(&mir.ret_ty).is_none())
+    {
+        return false;
+    }
+    let MirInstKind::Call {
+        direct,
+        indirect,
+        stack_bytes,
+        ret,
+        ..
+    } = &inst.kind
+    else {
+        return false;
+    };
+    if *stack_bytes != 0 {
+        return false;
+    }
+    let ret_ok = match ret_val {
+        None => true,
+        Some(Value::Reg(Reg::Phys(p))) => ret.as_ref().is_some_and(|r| r == p),
+        _ => false,
+    };
+    let target_ok = direct.is_some()
+        || indirect.is_some_and(|r| {
+            matches!(
+                r,
+                Reg::Phys(p)
+                    if p.class == RegClass::Gp
+                        && matches!(p.num, 0 | 1 | 2 | 6 | 7 | 8 | 9 | 10 | 11)
+            )
+        });
+    ret_ok && target_ok
+}
+
+/// Mark eligible tail calls before frame layout so functions whose only calls
+/// are tail calls do not allocate a frame pointer/prologue.
+fn mark_tail_calls(mir: &mut MirFunction) {
+    if mir.is_variadic
+        || mir.is_noreturn
+        || frame_address_escapes(mir)
+        || (!matches!(mir.ret_ty, crate::ast::Type::Void) && scalar_of(&mir.ret_ty).is_none())
+    {
+        return;
+    }
+    for bid in 0..mir.blocks.len() {
+        let term = mir.blocks[bid].term.clone();
+        let ret_val: Option<Option<Value>> = match &term {
+            MirTerm::Ret { val, .. } => Some(val.clone()),
+            MirTerm::Jmp(t) => mir.blocks.get(*t as usize).and_then(|tb| {
+                if tb.insts.is_empty() {
+                    if let MirTerm::Ret { val, .. } = &tb.term {
+                        return Some(val.clone());
+                    }
+                }
+                None
+            }),
+            _ => None,
+        };
+        let Some(rv) = ret_val else { continue };
+        let eligible = mir.blocks[bid]
+            .insts
+            .last()
+            .is_some_and(|last| tai_call_eligible(mir, last, &rv));
+        if eligible {
+            if let Some(last) = mir.blocks[bid].insts.last_mut() {
+                last.tail_call = true;
+            }
+        }
+    }
+}
+
 pub(crate) fn prepare(
     mir: &mut MirFunction,
     alloc: &RegAllocResult,
@@ -2292,41 +2364,8 @@ pub(crate) fn prepare(
     }
     let saved_set: HashSet<u8> = saved_nums.iter().copied().collect();
 
-    // Compute which blocks need frame resources.
-    let mut reach = reachable_from(mir, mir.entry);
-    // Ensure all blocks referenced matter; unreachable blocks still get labels
-    // but never execute.
-    let has_any_call = mir.blocks.iter().any(|b| {
-        b.insts
-            .iter()
-            .any(|i| matches!(i.kind, MirInstKind::Call { .. } | MirInstKind::StoreOutgoing { .. }))
-    });
-    let has_any_slot_ref = mir.blocks.iter().any(|b| {
-        b.insts.iter().any(|i| {
-            matches!(
-                i.kind,
-                MirInstKind::FrameAddr { .. }
-                    | MirInstKind::SpillLoad { .. }
-                    | MirInstKind::SpillStore { .. }
-            )
-        })
-    });
-    let uses_r13 = used_phys.contains(&PhysReg::gp(13));
-    let has_store = mir.blocks.iter().any(|b| {
-        b.insts
-            .iter()
-            .any(|i| matches!(i.kind, MirInstKind::Store { .. }))
-    });
-    let needs_frame = frame_pointer
-        || !saved_nums.is_empty()
-        || !mir.stack_slots.is_empty()
-        || total_spill_slots > 0
-        || has_any_slot_ref
-        || has_any_call
-        || has_store
-        || uses_r13;
-
-    // Assign offsets.
+    // Assign offsets first so frame address folding and slot forwarding can
+    // run before deciding whether the function actually needs a frame.
     let mut cursor = 0i64;
     let mut saved_regs = Vec::new();
     for &n in &saved_nums {
@@ -2349,6 +2388,43 @@ pub(crate) fn prepare(
     }
     fold_single_use_frame_addrs(mir, &slot_offsets);
     forward_frame_store_loads(mir, &slot_offsets);
+    mark_tail_calls(mir);
+
+    // Compute which blocks need frame resources.
+    let mut reach = reachable_from(mir, mir.entry);
+    // Ensure all blocks referenced matter; unreachable blocks still get labels
+    // but never execute.
+    let has_any_call = mir.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i.kind, MirInstKind::Call { .. } | MirInstKind::StoreOutgoing { .. }))
+    });
+    let has_any_frame_call = mir.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| {
+            matches!(i.kind, MirInstKind::StoreOutgoing { .. })
+                || matches!(i.kind, MirInstKind::Call { .. } if !i.tail_call)
+        })
+    });
+    let has_any_slot_ref = mir.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| {
+            matches!(
+                i.kind,
+                MirInstKind::FrameAddr { .. }
+                    | MirInstKind::SpillLoad { .. }
+                    | MirInstKind::SpillStore { .. }
+            )
+        })
+    });
+    let used_phys_after = collect_phys_used(mir);
+    let uses_r13 = used_phys_after.contains(&PhysReg::gp(13));
+    let needs_frame = frame_pointer
+        || !saved_nums.is_empty()
+        || !mir.stack_slots.is_empty()
+        || total_spill_slots > 0
+        || has_any_slot_ref
+        || has_any_frame_call
+        || uses_r13;
+
     let mut outgoing = 0i64;
     for bb in &mir.blocks {
         for inst in &bb.insts {
