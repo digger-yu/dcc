@@ -1,13 +1,16 @@
 sum_pair:
 push %r13
 mov %rsp,%r13
-sub $0x20,%rsp
-mov %rdi,-0x18(%r13)
-mov %rsi,-0x10(%r13)
-mov -0x18(%r13),%rax
-mov -0x10(%r13),%r8
-add %r8,%rax
-add $0x20,%rsp
+sub $0x10,%rsp
+lea -0x10(%r13),%rax
+mov %rdi,(%rax)
+mov %rsi,0x8(%rax)
+lea -0x10(%r13),%rax
+mov (%rax),%rcx
+lea -0x10(%r13),%rax
+mov 0x8(%rax),%rax
+lea (%rcx,%rax,1),%rax
+add $0x10,%rsp
 pop %r13
 ret
 <nop padding>

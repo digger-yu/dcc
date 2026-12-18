@@ -128,6 +128,62 @@ fn aggregate_ty(ty: &Type) -> bool {
     matches!(ty, Type::Array(..) | Type::Struct(..) | Type::Union(..))
 }
 
+fn all_integer_aggregate_leaf(ty: &Type) -> bool {
+    match ty {
+        Type::Bool
+        | Type::Char
+        | Type::SChar
+        | Type::UChar
+        | Type::Char8
+        | Type::Char16
+        | Type::Char32
+        | Type::Short
+        | Type::UShort
+        | Type::Int
+        | Type::UInt
+        | Type::Long
+        | Type::ULong
+        | Type::LongLong
+        | Type::ULongLong
+        | Type::Ptr(..)
+        | Type::Func(..)
+        | Type::Enum(..) => true,
+        Type::Array(elem, crate::ast::ArraySize::Const(_)) => {
+            all_integer_aggregate_leaf(&elem.base)
+        },
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
+            fields.iter().all(|f| all_integer_aggregate_leaf(&f.ty))
+        },
+        _ => false,
+    }
+}
+
+/// SysV AMD64 register-class contract for small all-integer aggregates used by
+/// MIR parameters and arguments.  Returns the number of eightbytes (1 or 2).
+fn mir_small_int_aggregate(ty: &Type) -> Option<usize> {
+    if !matches!(ty, Type::Struct(..) | Type::Union(..)) {
+        return None;
+    }
+    if !all_integer_aggregate_leaf(ty) {
+        return None;
+    }
+    let size = ty.size();
+    if size == 0 || size > 16 {
+        return None;
+    }
+    let n8 = size.div_ceil(8);
+    if !(1..=2).contains(&n8) {
+        return None;
+    }
+    for i in 0..n8 {
+        let rem = (size - i * 8).min(8);
+        if !matches!(rem, 1 | 2 | 4 | 8) {
+            return None;
+        }
+    }
+    Some(n8)
+}
+
 fn type_is_function(ty: &Type, name: &str, func_names: &HashSet<String>) -> bool {
     if func_names.contains(name) {
         return true;
@@ -333,6 +389,10 @@ struct Lowerer<'a> {
     vregs: HashMap<String, HashMap<u32, Reg>>,
     cur_block: u32,
     next_edge: u32,
+    va_reg_save_slot: Option<u32>,
+    va_named_gp: u32,
+    va_named_xmm: u32,
+    va_overflow_disp: i64,
 }
 
 impl<'a> Lowerer<'a> {
@@ -385,7 +445,13 @@ impl<'a> Lowerer<'a> {
         if let Some(&s) = self.local_slots.get(name) {
             return Some(s);
         }
-        if !self.is_local_name(name) {
+        // Aggregate SSA temps may have synthetic base names not present in
+        // `original_locals`; they still need a stack backing slot.  Globals
+        // and functions keep symbol addressing.
+        let aggregate_temp = aggregate_ty(ty)
+            && !self.global_names.contains(name)
+            && !self.func_names.contains(name);
+        if !self.is_local_name(name) && !aggregate_temp {
             return None;
         }
         let size = ty.size().max(1) as i64;
@@ -430,13 +496,81 @@ impl<'a> Lowerer<'a> {
     }
 
     fn object_addr_for_base(&mut self, base: &str, ty: &Type, span: &Span) -> Option<Reg> {
-        if self.is_local_name(base) {
+        let aggregate_temp = aggregate_ty(ty)
+            && !self.global_names.contains(base)
+            && !self.func_names.contains(base);
+        if self.is_local_name(base) || aggregate_temp {
             let slot = self.local_slot_for_ty(base, ty)?;
             Some(self.frame_addr(slot, span))
         } else {
             let is_f = type_is_function(ty, base, self.func_names) || matches!(ty, Type::Func(..));
             Some(self.sym_addr(base, is_f, span))
         }
+    }
+
+    /// Emit a byte-exact aggregate copy between two memory addresses.
+    fn copy_aggregate_between(
+        &mut self,
+        dst_base: Reg,
+        dst_disp: i64,
+        src_base: Reg,
+        src_disp: i64,
+        size: i64,
+        span: &Span,
+    ) {
+        let mut off = 0i64;
+        for (w, _) in [(8i64, ()), (4, ()), (2, ()), (1, ())] {
+            while off + w <= size {
+                let tmp = self.tmp_reg(RegClass::Gp, w as u8);
+                self.emit(
+                    MirInstKind::Load {
+                        dst: tmp,
+                        base: src_base,
+                        index: None,
+                        disp: src_disp + off,
+                        width: w as u8,
+                        signed: false,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Store {
+                        base: dst_base,
+                        index: None,
+                        disp: dst_disp + off,
+                        src: Value::Reg(tmp),
+                        width: w as u8,
+                    },
+                    span,
+                );
+                off += w;
+            }
+        }
+    }
+
+    fn aggregate_operand_addr(&mut self, op: &Operand, ty: &Type, span: &Span) -> Option<Reg> {
+        match op {
+            Operand::Var(v) => {
+                if matches!(v.ty, Type::Ptr(_)) {
+                    return self.vreg_for_var(v);
+                }
+                let base = v.base.clone();
+                let vty = if aggregate_ty(&v.ty) { v.ty.clone() } else { ty.clone() };
+                self.object_addr_for_base(&base, &vty, span)
+            },
+            Operand::SymAddr(n, _) => Some(self.sym_addr(n, false, span)),
+            _ => self.operand_as_address(op, span),
+        }
+    }
+
+    fn aggregate_dest_addr(&mut self, dest: &SsaVar, ty: &Type, span: &Span) -> Option<Reg> {
+        let dty = if aggregate_ty(&dest.ty) {
+            dest.ty.clone()
+        } else {
+            ty.clone()
+        };
+        let slot = self.local_slot_for_ty(&dest.base, &dty)?;
+        Some(self.frame_addr(slot, span))
     }
 
     fn vreg_for_var(&mut self, v: &SsaVar) -> Option<Reg> {
@@ -1518,6 +1652,239 @@ impl<'a> Lowerer<'a> {
         check_def(cond) && check_def(then_) && check_def(else_)
     }
 
+    /// Correct unsigned 64-bit integer -> float conversion.  x86 only has
+    /// signed cvtsi2sd/cvtsi2ss; halve the value with a sticky bit when the
+    /// sign bit is set and double the signed conversion result.
+    fn emit_u64_to_float(&mut self, dst: Reg, src: Reg, to_width: u8, span: &Span) {
+        let from = Scalar {
+            is_bool: false,
+            is_float: false,
+            width: 8,
+            signed: true,
+        };
+        let to = Scalar {
+            is_bool: false,
+            is_float: true,
+            width: to_width,
+            signed: true,
+        };
+        let t1 = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Mov {
+                dst: t1,
+                src: Value::Reg(src),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Shift {
+                op: ShiftOp::Shr,
+                dst: t1,
+                count: Value::Imm(1),
+                width: 8,
+            },
+            span,
+        );
+        let t2 = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Mov {
+                dst: t2,
+                src: Value::Reg(src),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::And,
+                dst: t2,
+                src: Value::Imm(1),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::Or,
+                dst: t1,
+                src: Value::Reg(t2),
+                width: 8,
+            },
+            span,
+        );
+        let signed_d = self.tmp_reg(RegClass::Xmm, to_width);
+        self.emit(
+            MirInstKind::Convert {
+                dst: signed_d,
+                src: Value::Reg(src),
+                from: from.cvt(),
+                to: to.cvt(),
+            },
+            span,
+        );
+        let half_d = self.tmp_reg(RegClass::Xmm, to_width);
+        self.emit(
+            MirInstKind::Convert {
+                dst: half_d,
+                src: Value::Reg(t1),
+                from: from.cvt(),
+                to: to.cvt(),
+            },
+            span,
+        );
+        let dbl = self.tmp_reg(RegClass::Xmm, to_width);
+        self.emit(
+            MirInstKind::Mov {
+                dst: dbl,
+                src: Value::Reg(half_d),
+                width: to_width,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::FloatAlu {
+                op: FloatAluOp::Add,
+                dst: dbl,
+                src: half_d,
+                width: to_width,
+            },
+            span,
+        );
+        let cond = self.tmp_reg(RegClass::Gp, 4);
+        self.emit(
+            MirInstKind::CmpSet {
+                dst: cond,
+                lhs: Value::Reg(src),
+                rhs: Value::Imm(0),
+                width: 8,
+                signed: true,
+                is_float: false,
+                cc: Cc::L,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Select {
+                dst,
+                cond,
+                then_: Value::Reg(dbl),
+                else_: Value::Reg(signed_d),
+            },
+            span,
+        );
+    }
+
+    /// Correct float -> unsigned 64-bit integer conversion.  Split at 2^63:
+    /// values below use the signed cvttsd2si directly; larger values subtract
+    /// 2^63, convert the remainder, then set bit 63.
+    fn emit_float_to_u64(&mut self, dst: Reg, src: Reg, from_width: u8, span: &Span) {
+        let bits = if from_width == 4 {
+            (9223372036854775808.0f64 as f32).to_bits() as u64
+        } else {
+            9223372036854775808.0f64.to_bits()
+        };
+        let thresh = self.tmp_reg(RegClass::Xmm, from_width);
+        self.emit(
+            MirInstKind::FloatConst {
+                dst: thresh,
+                bits,
+                width: from_width,
+            },
+            span,
+        );
+        let cond = self.tmp_reg(RegClass::Gp, 4);
+        self.emit(
+            MirInstKind::CmpSet {
+                dst: cond,
+                lhs: Value::Reg(src),
+                rhs: Value::Reg(thresh),
+                width: from_width,
+                signed: true,
+                is_float: true,
+                cc: Cc::Ge,
+            },
+            span,
+        );
+        let fsc = Scalar {
+            is_bool: false,
+            is_float: true,
+            width: from_width,
+            signed: true,
+        };
+        let tsc = Scalar {
+            is_bool: false,
+            is_float: false,
+            width: 8,
+            signed: true,
+        };
+        let low = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Convert {
+                dst: low,
+                src: Value::Reg(src),
+                from: fsc.cvt(),
+                to: tsc.cvt(),
+            },
+            span,
+        );
+        let sub = self.tmp_reg(RegClass::Xmm, from_width);
+        self.emit(
+            MirInstKind::Mov {
+                dst: sub,
+                src: Value::Reg(src),
+                width: from_width,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::FloatAlu {
+                op: FloatAluOp::Sub,
+                dst: sub,
+                src: thresh,
+                width: from_width,
+            },
+            span,
+        );
+        let high = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Convert {
+                dst: high,
+                src: Value::Reg(sub),
+                from: fsc.cvt(),
+                to: tsc.cvt(),
+            },
+            span,
+        );
+        let sign = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Mov {
+                dst: sign,
+                src: Value::Imm(i64::MIN),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::Add,
+                dst: high,
+                src: Value::Reg(sign),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Select {
+                dst,
+                cond,
+                then_: Value::Reg(high),
+                else_: Value::Reg(low),
+            },
+            span,
+        );
+    }
+
     fn lower_bin(
         &mut self,
         dst: Reg,
@@ -2070,13 +2437,6 @@ impl<'a> Lowerer<'a> {
             );
             return Some(());
         }
-        if let Some(fsc) = from {
-            if (!fsc.is_float && !fsc.signed && fsc.width == 8 && to.is_float)
-                || (fsc.is_float && !to.is_float && !to.signed && to.width == 8)
-            {
-                return None;
-            }
-        }
         let fsc = match from {
             Some(s) => s,
             None => {
@@ -2116,6 +2476,33 @@ impl<'a> Lowerer<'a> {
             },
         };
         let v = self.lower_operand_value(e, Some(fsc), span)?;
+        if !fsc.is_float && !fsc.signed && fsc.width == 8 && to.is_float {
+            let src = match v {
+                Value::Reg(r) => r,
+                Value::Imm(x) => {
+                    let t = self.tmp_reg(RegClass::Gp, 8);
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: t,
+                            src: Value::Imm(norm_imm(x as i128, fsc)),
+                            width: 8,
+                        },
+                        span,
+                    );
+                    t
+                },
+            };
+            self.emit_u64_to_float(dst, src, to.width, span);
+            return Some(());
+        }
+        if fsc.is_float && !to.is_float && !to.signed && to.width == 8 {
+            let src = match v {
+                Value::Reg(r) => r,
+                Value::Imm(x) => self.materialize_imm(x, fsc, span),
+            };
+            self.emit_float_to_u64(dst, src, fsc.width, span);
+            return Some(());
+        }
         if to.is_float && fsc.is_float && to.width == 4 && fsc.width == 8 {
             self.emit(
                 MirInstKind::Convert {
@@ -2207,6 +2594,75 @@ impl<'a> Lowerer<'a> {
             signed: true,
         };
         match name {
+            "__builtin_va_start" => {
+                let ap_addr = self.operand_as_address(args.first()?, span)?;
+                let slot = self.va_reg_save_slot?;
+                let reg_save = self.frame_addr(slot, span);
+                let gp_off = (self.va_named_gp as i64) * 8;
+                let fp_off = 48 + (self.va_named_xmm as i64) * 16;
+                self.emit(
+                    MirInstKind::Store {
+                        base: ap_addr,
+                        index: None,
+                        disp: 0,
+                        src: Value::Imm(gp_off),
+                        width: 4,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Store {
+                        base: ap_addr,
+                        index: None,
+                        disp: 4,
+                        src: Value::Imm(fp_off),
+                        width: 4,
+                    },
+                    span,
+                );
+                let ovf = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::Lea {
+                        dst: ovf,
+                        base: Reg::Phys(PhysReg::gp(13)),
+                        index: None,
+                        disp: self.va_overflow_disp,
+                        width: 8,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Store {
+                        base: ap_addr,
+                        index: None,
+                        disp: 8,
+                        src: Value::Reg(ovf),
+                        width: 8,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Store {
+                        base: ap_addr,
+                        index: None,
+                        disp: 16,
+                        src: Value::Reg(reg_save),
+                        width: 8,
+                    },
+                    span,
+                );
+                Some(())
+            },
+            "__builtin_va_end" => Some(()),
+            "__builtin_va_copy" => {
+                if args.len() < 2 {
+                    return None;
+                }
+                let dst = self.operand_as_address(&args[0], span)?;
+                let src = self.operand_as_address(&args[1], span)?;
+                self.copy_aggregate_between(dst, 0, src, 0, 24, span);
+                Some(())
+            },
             "__builtin_bswap16" | "__builtin_bswap32" | "__builtin_bswap64" => {
                 let dst = dst?;
                 let width = match name {
@@ -2516,6 +2972,165 @@ impl<'a> Lowerer<'a> {
         !matches!(v, 0 | 3 | 4)
     }
 
+    fn lower_va_arg(&mut self, dst: Reg, ap: &Operand, ty: &Type, span: &Span) -> Option<()> {
+        let sc = scalar_of(ty)?;
+        let ap_addr = self.operand_as_address(ap, span)?;
+        let (off_disp, limit, step) = if sc.is_float { (4i64, 160i64, 16i64) } else { (0, 40, 8) };
+        let off32 = self.tmp_reg(RegClass::Gp, 4);
+        self.emit(
+            MirInstKind::Load {
+                dst: off32,
+                base: ap_addr,
+                index: None,
+                disp: off_disp,
+                width: 4,
+                signed: false,
+            },
+            span,
+        );
+        let cond = self.tmp_reg(RegClass::Gp, 4);
+        self.emit(
+            MirInstKind::CmpSet {
+                dst: cond,
+                lhs: Value::Reg(off32),
+                rhs: Value::Imm(limit),
+                width: 4,
+                signed: false,
+                is_float: false,
+                cc: Cc::Le,
+            },
+            span,
+        );
+        let u32sc = Scalar {
+            is_bool: false,
+            is_float: false,
+            width: 4,
+            signed: false,
+        };
+        let u64sc = Scalar {
+            is_bool: false,
+            is_float: false,
+            width: 8,
+            signed: false,
+        };
+        let off64 = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Convert {
+                dst: off64,
+                src: Value::Reg(off32),
+                from: u32sc.cvt(),
+                to: u64sc.cvt(),
+            },
+            span,
+        );
+        let regsave = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Load {
+                dst: regsave,
+                base: ap_addr,
+                index: None,
+                disp: 16,
+                width: 8,
+                signed: false,
+            },
+            span,
+        );
+        let reg_src = self.add_reg_values(regsave, Value::Reg(off64), span);
+        let ovf = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Load {
+                dst: ovf,
+                base: ap_addr,
+                index: None,
+                disp: 8,
+                width: 8,
+                signed: false,
+            },
+            span,
+        );
+        let src = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Select {
+                dst: src,
+                cond,
+                then_: Value::Reg(reg_src),
+                else_: Value::Reg(ovf),
+            },
+            span,
+        );
+        let inc_off = self.tmp_reg(RegClass::Gp, 4);
+        self.emit(
+            MirInstKind::Mov {
+                dst: inc_off,
+                src: Value::Reg(off32),
+                width: 4,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::Add,
+                dst: inc_off,
+                src: Value::Imm(step),
+                width: 4,
+            },
+            span,
+        );
+        let new_off = self.tmp_reg(RegClass::Gp, 4);
+        self.emit(
+            MirInstKind::Select {
+                dst: new_off,
+                cond,
+                then_: Value::Reg(inc_off),
+                else_: Value::Reg(off32),
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Store {
+                base: ap_addr,
+                index: None,
+                disp: off_disp,
+                src: Value::Reg(new_off),
+                width: 4,
+            },
+            span,
+        );
+        let ovf_next = self.add_reg_values(ovf, Value::Imm(8), span);
+        let new_ovf = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Select {
+                dst: new_ovf,
+                cond,
+                then_: Value::Reg(ovf),
+                else_: Value::Reg(ovf_next),
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Store {
+                base: ap_addr,
+                index: None,
+                disp: 8,
+                src: Value::Reg(new_ovf),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Load {
+                dst,
+                base: src,
+                index: None,
+                disp: 0,
+                width: sc.width,
+                signed: sc.signed,
+            },
+            span,
+        );
+        Some(())
+    }
+
     fn lower_call(
         &mut self,
         dst: Option<Reg>,
@@ -2574,7 +3189,7 @@ impl<'a> Lowerer<'a> {
         };
         if let Some(name) = direct.as_deref() {
             if let Some(fwd) = mir_forward_builtin(name) {
-                direct = Some(fwd.to_string());
+                direct = Some(fwd);
             } else if mir_builtin_supported(name) {
                 return self.lower_builtin_call(dst, name, args, ret_ty, span);
             }
@@ -2594,6 +3209,8 @@ impl<'a> Lowerer<'a> {
                 _ => None,
             });
         let mut lowered = Vec::with_capacity(args.len());
+        let mut abi_gp = 0usize;
+        let mut abi_xmm = 0usize;
         for (i, a) in args.iter().enumerate() {
             let declared = param_tys.as_ref().and_then(|ps| ps.get(i));
             let ty = match declared {
@@ -2615,6 +3232,12 @@ impl<'a> Lowerer<'a> {
                             };
                         }
                     }
+                    // Array-typed expressions (string literals, array
+                    // temporaries from ?: or compound literals) decay to a
+                    // pointer in variadic argument context.
+                    if let Type::Array(elem, _) = t {
+                        t = Type::Ptr(elem);
+                    }
                     match t {
                         Type::Float => Type::Double,
                         Type::Bool
@@ -2631,9 +3254,40 @@ impl<'a> Lowerer<'a> {
                 },
             };
             if aggregate_ty(&ty) {
-                return None;
+                let n8 = mir_small_int_aggregate(&ty)?;
+                if abi_gp + n8 > 6 {
+                    return None;
+                }
+                let addr = self.aggregate_operand_addr(a, &ty, span)?;
+                let size = ty.size().max(1) as i64;
+                for k in 0..n8 {
+                    let rem = (size - (k as i64) * 8).min(8);
+                    let w = rem as u8;
+                    let tmp = self.tmp_reg(RegClass::Gp, 8);
+                    self.emit(
+                        MirInstKind::Load {
+                            dst: tmp,
+                            base: addr,
+                            index: None,
+                            disp: (k as i64) * 8,
+                            width: w,
+                            signed: false,
+                        },
+                        span,
+                    );
+                    lowered.push((Value::Reg(tmp), Type::ULongLong));
+                }
+                abi_gp += n8;
+                continue;
             }
             let sc = scalar_of(&ty)?;
+            if sc.is_float {
+                if abi_xmm < 8 {
+                    abi_xmm += 1;
+                }
+            } else if abi_gp < 6 {
+                abi_gp += 1;
+            }
             let v = self.lower_operand_value(a, Some(sc), span)?;
             let v = self.coerce_value(v, a, sc, span);
             lowered.push((v, ty));
@@ -2768,12 +3422,7 @@ impl<'a> Lowerer<'a> {
                     )?;
                     if matches!(dest.ty, Type::Bool) {
                         self.emit_bool_convert(dst, Value::Reg(work), res_sc, span)?;
-                    } else if (!res_sc.is_float
-                        && !dest_sc.is_float
-                        && dest_sc.width < res_sc.width)
-                        || res_sc.is_float != dest_sc.is_float
-                        || (res_sc.is_float && dest_sc.is_float && res_sc.width != dest_sc.width)
-                    {
+                    } else if res_sc.is_float != dest_sc.is_float || res_sc.width != dest_sc.width {
                         self.emit(
                             MirInstKind::Convert {
                                 dst,
@@ -2910,6 +3559,13 @@ impl<'a> Lowerer<'a> {
                     return Some(());
                 }
                 let dest = inst.dest.as_ref()?;
+                if aggregate_ty(ty) {
+                    let dst_addr = self.aggregate_dest_addr(dest, ty, span)?;
+                    let src_addr = self.aggregate_operand_addr(e, ty, span)?;
+                    let size = ty.size().max(1) as i64;
+                    self.copy_aggregate_between(dst_addr, 0, src_addr, 0, size, span);
+                    return Some(());
+                }
                 let dst = self.dest_vreg(dest)?;
                 self.lower_cast(dst, ty, e, span)
             },
@@ -2946,6 +3602,14 @@ impl<'a> Lowerer<'a> {
                 Some(())
             },
             InstKind::Load { e, ty, .. } => {
+                if aggregate_ty(ty) {
+                    let dest = inst.dest.as_ref()?;
+                    let dst_addr = self.aggregate_dest_addr(dest, ty, span)?;
+                    let src_addr = self.aggregate_operand_addr(e, ty, span)?;
+                    let size = ty.size().max(1) as i64;
+                    self.copy_aggregate_between(dst_addr, 0, src_addr, 0, size, span);
+                    return Some(());
+                }
                 let dest = inst.dest.as_ref()?;
                 let dst = self.dest_vreg(dest)?;
                 if matches!(ty, Type::Func(..)) {
@@ -2989,7 +3653,10 @@ impl<'a> Lowerer<'a> {
                 let base = self.operand_as_address(e, span)?;
                 let ty = Self::pointee_type_of_operand(e).unwrap_or(Type::Long);
                 if aggregate_ty(&ty) {
-                    return None;
+                    let src_addr = self.aggregate_operand_addr(src, &ty, span)?;
+                    let size = ty.size().max(1) as i64;
+                    self.copy_aggregate_between(base, 0, src_addr, 0, size, span);
+                    return Some(());
                 }
                 let sc = scalar_of(&ty)?;
                 let v = self.lower_operand_value(src, Some(sc), span)?;
@@ -3008,11 +3675,6 @@ impl<'a> Lowerer<'a> {
             },
             InstKind::IndexLoad { arr, idx, ty, .. } => {
                 let dest = inst.dest.as_ref()?;
-                let dst = self.dest_vreg(dest)?;
-                if aggregate_ty(ty) {
-                    return None;
-                }
-                let sc = scalar_of(ty)?;
                 let base = self.array_base_addr(arr, span)?;
                 let elem = ty.size().max(1) as i64;
                 let iv = self.scale_index_to_i64(idx, span)?;
@@ -3023,6 +3685,32 @@ impl<'a> Lowerer<'a> {
                         let off = self.scaled_index_value(iv, elem, span)?;
                         (self.add_reg_values(base, off, span), None, 0)
                     };
+                if aggregate_ty(ty) {
+                    let dst_addr = self.aggregate_dest_addr(dest, ty, span)?;
+                    let src_addr = if let Some((idxr, scale)) = index {
+                        let addr = self.tmp_reg(RegClass::Gp, 8);
+                        self.emit(
+                            MirInstKind::Lea {
+                                dst: addr,
+                                base,
+                                index: Some((idxr, scale)),
+                                disp,
+                                width: 8,
+                            },
+                            span,
+                        );
+                        addr
+                    } else if disp != 0 {
+                        self.add_reg_values(base, Value::Imm(disp), span)
+                    } else {
+                        base
+                    };
+                    let size = elem;
+                    self.copy_aggregate_between(dst_addr, 0, src_addr, 0, size, span);
+                    return Some(());
+                }
+                let dst = self.dest_vreg(dest)?;
+                let sc = scalar_of(ty)?;
                 self.emit(
                     MirInstKind::Load {
                         dst,
@@ -3039,10 +3727,6 @@ impl<'a> Lowerer<'a> {
             InstKind::IndexStore {
                 arr, idx, src, ty, ..
             } => {
-                if aggregate_ty(ty) {
-                    return None;
-                }
-                let sc = scalar_of(ty)?;
                 let base = self.array_base_addr(arr, span)?;
                 let elem = ty.size().max(1) as i64;
                 let iv = self.scale_index_to_i64(idx, span)?;
@@ -3053,6 +3737,30 @@ impl<'a> Lowerer<'a> {
                         let off = self.scaled_index_value(iv, elem, span)?;
                         (self.add_reg_values(base, off, span), None, 0)
                     };
+                if aggregate_ty(ty) {
+                    let dst_addr = if let Some((idxr, scale)) = index {
+                        let addr = self.tmp_reg(RegClass::Gp, 8);
+                        self.emit(
+                            MirInstKind::Lea {
+                                dst: addr,
+                                base,
+                                index: Some((idxr, scale)),
+                                disp,
+                                width: 8,
+                            },
+                            span,
+                        );
+                        addr
+                    } else if disp != 0 {
+                        self.add_reg_values(base, Value::Imm(disp), span)
+                    } else {
+                        base
+                    };
+                    let src_addr = self.aggregate_operand_addr(src, ty, span)?;
+                    self.copy_aggregate_between(dst_addr, 0, src_addr, 0, elem, span);
+                    return Some(());
+                }
+                let sc = scalar_of(ty)?;
                 let v = self.lower_operand_value(src, Some(sc), span)?;
                 let v = self.coerce_value(v, src, sc, span);
                 self.emit(
@@ -3107,11 +3815,6 @@ impl<'a> Lowerer<'a> {
                 ..
             } => {
                 let dest = inst.dest.as_ref()?;
-                let dst = self.dest_vreg(dest)?;
-                if aggregate_ty(ty) {
-                    return None;
-                }
-                let sc = scalar_of(ty)?;
                 let base = self.member_base_addr(obj, obj_ty, *is_arrow, span)?;
                 let sty = struct_of_member_ty(obj_ty, *is_arrow)?;
                 let (fty, off, bits) = field_layout(&sty, field, self.struct_defs)?;
@@ -3123,6 +3826,17 @@ impl<'a> Lowerer<'a> {
                 } else {
                     (self.add_reg_values(base, Value::Imm(off), span), 0)
                 };
+                if aggregate_ty(ty) {
+                    if bits.is_some() {
+                        return None;
+                    }
+                    let dst_addr = self.aggregate_dest_addr(dest, ty, span)?;
+                    let size = ty.size().max(1) as i64;
+                    self.copy_aggregate_between(dst_addr, 0, base, disp, size, span);
+                    return Some(());
+                }
+                let dst = self.dest_vreg(dest)?;
+                let sc = scalar_of(ty)?;
                 if let Some((bit_off, bw, unit)) = bits {
                     let width_reg = if unit <= 4 { 4u8 } else { 8u8 };
                     let total_bits = width_reg as u32 * 8;
@@ -3215,10 +3929,6 @@ impl<'a> Lowerer<'a> {
                 is_arrow,
                 ..
             } => {
-                if aggregate_ty(ty) {
-                    return None;
-                }
-                let sc = scalar_of(ty)?;
                 let base = self.member_base_addr(obj, obj_ty, *is_arrow, span)?;
                 let sty = struct_of_member_ty(obj_ty, *is_arrow)?;
                 let (_fty, off, bits) = field_layout(&sty, field, self.struct_defs)?;
@@ -3227,6 +3937,16 @@ impl<'a> Lowerer<'a> {
                 } else {
                     (self.add_reg_values(base, Value::Imm(off), span), 0)
                 };
+                if aggregate_ty(ty) {
+                    if bits.is_some() {
+                        return None;
+                    }
+                    let src_addr = self.aggregate_operand_addr(src, ty, span)?;
+                    let size = ty.size().max(1) as i64;
+                    self.copy_aggregate_between(base, disp, src_addr, 0, size, span);
+                    return Some(());
+                }
+                let sc = scalar_of(ty)?;
                 let v = self.lower_operand_value(src, Some(sc), span)?;
                 let v = self.coerce_value(v, src, sc, span);
                 if let Some((bit_off, bw, unit)) = bits {
@@ -3355,6 +4075,34 @@ impl<'a> Lowerer<'a> {
             },
             InstKind::Select { cond, then_, else_ } => {
                 let dest = inst.dest.as_ref()?;
+                if aggregate_ty(&dest.ty) {
+                    let dst_addr = self.aggregate_dest_addr(dest, &dest.ty, span)?;
+                    let c_sc = operand_type(cond)
+                        .and_then(|t| scalar_of(&t))
+                        .unwrap_or(Scalar {
+                            is_bool: false,
+                            is_float: false,
+                            width: 4,
+                            signed: true,
+                        });
+                    let c = self.lower_operand_value(cond, Some(c_sc), span)?;
+                    let cr = self.condition_reg(c, c_sc, span)?;
+                    let taddr = self.aggregate_operand_addr(then_, &dest.ty, span)?;
+                    let eaddr = self.aggregate_operand_addr(else_, &dest.ty, span)?;
+                    let sel = self.tmp_reg(RegClass::Gp, 8);
+                    self.emit(
+                        MirInstKind::Select {
+                            dst: sel,
+                            cond: cr,
+                            then_: Value::Reg(taddr),
+                            else_: Value::Reg(eaddr),
+                        },
+                        span,
+                    );
+                    let size = dest.ty.size().max(1) as i64;
+                    self.copy_aggregate_between(dst_addr, 0, sel, 0, size, span);
+                    return Some(());
+                }
                 let dst = self.dest_vreg(dest)?;
                 let sc = scalar_of(&dest.ty)?;
                 let c_sc = operand_type(cond)
@@ -3465,9 +4213,12 @@ impl<'a> Lowerer<'a> {
                 };
                 self.lower_call(dst, callee, args, ret_ty, span)
             },
+            InstKind::VaArg { ap, ty } => {
+                let dst = self.dest_vreg(inst.dest.as_ref()?)?;
+                self.lower_va_arg(dst, ap, ty, span)
+            },
             InstKind::InlineAsm { .. }
             | InstKind::PreservedDecl { .. }
-            | InstKind::VaArg { .. }
             | InstKind::Invoke { .. }
             | InstKind::EhLandingPad { .. } => None,
         }
@@ -3560,14 +4311,18 @@ impl<'a> Lowerer<'a> {
                     }
                     return None;
                 }
-                if scalar_of(&phi.dest.ty).is_some() && self.vreg_for_var(&phi.dest).is_none() {
-                    if std::env::var_os("DCC_MIR_DIAG").is_some() {
-                        eprintln!(
-                            "MIRDIAG phi dest vreg failed fn={} var={}",
-                            self.ssa.name, phi.dest.base
-                        );
+                if scalar_of(&phi.dest.ty).is_some() {
+                    if self.vreg_for_var(&phi.dest).is_none() {
+                        if std::env::var_os("DCC_MIR_DIAG").is_some() {
+                            eprintln!(
+                                "MIRDIAG phi dest vreg failed fn={} var={}",
+                                self.ssa.name, phi.dest.base
+                            );
+                        }
+                        return None;
                     }
-                    return None;
+                } else if aggregate_ty(&phi.dest.ty) {
+                    self.local_slot_for_ty(&phi.dest.base, &phi.dest.ty)?;
                 }
                 for (src, _) in &phi.incoming {
                     if scalar_of(&src.ty).is_some() {
@@ -3580,6 +4335,8 @@ impl<'a> Lowerer<'a> {
                             }
                             return None;
                         }
+                    } else if aggregate_ty(&src.ty) {
+                        self.local_slot_for_ty(&src.base, &src.ty)?;
                     } else {
                         if std::env::var_os("DCC_MIR_DIAG").is_some() {
                             eprintln!(
@@ -3626,8 +4383,7 @@ impl<'a> Lowerer<'a> {
                 },
                 Terminator::Jump(t) => {
                     let tid = self.block_id_named(&t)?;
-                    let copies = self.phi_copies_for(&t, &pred_name)?;
-                    self.emit_parallel_copies(&copies, &bb_name);
+                    self.emit_phi_copies(&t, &pred_name)?;
                     self.mir.blocks[cur_id as usize].term = MirTerm::Jmp(tid);
                 },
                 Terminator::Branch { cond, t, f } => {
@@ -3652,12 +4408,12 @@ impl<'a> Lowerer<'a> {
                             },
                         }
                     };
-                    let t_edge = if !self.phi_copies_for(&t, &pred_name)?.is_empty() {
+                    let t_edge = if self.phi_needs_edge(&t, &pred_name)? {
                         Some(self.make_edge_block(&t, &pred_name, &bb_span)?)
                     } else {
                         None
                     };
-                    let f_edge = if !self.phi_copies_for(&f, &pred_name)?.is_empty() {
+                    let f_edge = if self.phi_needs_edge(&f, &pred_name)? {
                         Some(self.make_edge_block(&f, &pred_name, &bb_span)?)
                     } else {
                         None
@@ -3701,8 +4457,7 @@ impl<'a> Lowerer<'a> {
                     };
                     // Build a compare/branch chain with edge blocks for phis.
                     let default_target = {
-                        let copies = self.phi_copies_for(&default, &pred_name)?;
-                        if copies.is_empty() {
+                        if !self.phi_needs_edge(&default, &pred_name)? {
                             self.block_id_named(&default)?
                         } else {
                             self.make_edge_block(&default, &pred_name, &bb_span)?
@@ -3710,8 +4465,7 @@ impl<'a> Lowerer<'a> {
                     };
                     let mut entries: Vec<(i64, u32)> = Vec::new();
                     for (val, tgt) in values.iter().zip(targets.iter()) {
-                        let copies = self.phi_copies_for(tgt, &pred_name)?;
-                        let tid = if copies.is_empty() {
+                        let tid = if !self.phi_needs_edge(tgt, &pred_name)? {
                             self.block_id_named(tgt)?
                         } else {
                             self.make_edge_block(tgt, &pred_name, &bb_span)?
@@ -3792,10 +4546,7 @@ impl<'a> Lowerer<'a> {
                     // cost nothing.
                     let mut succs: Vec<u32> = Vec::new();
                     for tgt in &targets {
-                        let copies = self.phi_copies_for(tgt, &pred_name)?;
-                        if !copies.is_empty() {
-                            self.emit_parallel_copies(&copies, &bb_name);
-                        }
+                        self.emit_phi_copies(tgt, &pred_name)?;
                         let tid = self.block_id_named(tgt)?;
                         succs.push(tid);
                     }
@@ -3847,13 +4598,10 @@ impl<'a> Lowerer<'a> {
         let mut out = Vec::new();
         for phi in &bb.phis {
             if aggregate_ty(&phi.dest.ty) {
-                if diag {
-                    eprintln!(
-                        "MIRDIAG phi aggregate dest fn={} target={} var={}",
-                        self.ssa.name, target, phi.dest.base
-                    );
-                }
-                return None;
+                // Aggregate SSA versions of one local share the base-name
+                // stack slot, so a same-base phi needs no copy.  Different
+                // bases are emitted as memory copies by `emit_phi_copies`.
+                continue;
             }
             let dst = match self.vreg_for_var(&phi.dest) {
                 Some(r) => r,
@@ -3917,8 +4665,75 @@ impl<'a> Lowerer<'a> {
         Some(out)
     }
 
-    fn make_edge_block(&mut self, target: &str, pred: &str, span: &Span) -> Option<u32> {
+    fn emit_aggregate_phi_copies(&mut self, target: &str, pred: &str) -> Option<()> {
+        let Some(bb) = self.ssa.blocks.get(target) else {
+            return Some(());
+        };
+        let phis: Vec<(SsaVar, Option<SsaVar>)> = bb
+            .phis
+            .iter()
+            .filter(|p| aggregate_ty(&p.dest.ty))
+            .map(|p| {
+                (
+                    p.dest.clone(),
+                    p.incoming
+                        .iter()
+                        .find(|(_, pred_name)| pred_name == pred)
+                        .map(|(v, _)| v.clone()),
+                )
+            })
+            .collect();
+        let span = Span::point("<mir>", 0, 0);
+        for (dest, src) in phis {
+            let Some(src) = src else { continue };
+            if dest.base == src.base {
+                continue;
+            }
+            let size = dest.ty.size().max(1) as i64;
+            let dst_addr = self.aggregate_dest_addr(&dest, &dest.ty, &span)?;
+            let src_op = Operand::Var(src.clone());
+            let src_addr = self.aggregate_operand_addr(&src_op, &dest.ty, &span)?;
+            let prev = self.cur_block;
+            let _ = prev;
+            self.copy_aggregate_between(dst_addr, 0, src_addr, 0, size, &span);
+        }
+        Some(())
+    }
+
+    fn emit_phi_copies(&mut self, target: &str, pred: &str) -> Option<()> {
         let copies = self.phi_copies_for(target, pred)?;
+        self.emit_parallel_copies(&copies, &self.ssa.name.clone());
+        self.emit_aggregate_phi_copies(target, pred)?;
+        Some(())
+    }
+
+    fn phi_needs_edge(&mut self, target: &str, pred: &str) -> Option<bool> {
+        if !self.phi_copies_for(target, pred)?.is_empty() {
+            return Some(true);
+        }
+        let Some(bb) = self.ssa.blocks.get(target) else {
+            return Some(false);
+        };
+        for p in &bb.phis {
+            if !aggregate_ty(&p.dest.ty) {
+                continue;
+            }
+            let Some(src) = p
+                .incoming
+                .iter()
+                .find(|(_, pred_name)| pred_name == pred)
+                .map(|(v, _)| v)
+            else {
+                continue;
+            };
+            if src.base != p.dest.base {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    fn make_edge_block(&mut self, target: &str, pred: &str, span: &Span) -> Option<u32> {
         let tid = self.block_id_named(target)?;
         let id = self.mir.blocks.len() as u32;
         let label = self.new_label();
@@ -3927,7 +4742,7 @@ impl<'a> Lowerer<'a> {
             .push(MirBlock::new(id, format!("__edge_{}", id), label));
         let prev = self.cur_block;
         self.cur_block = id;
-        self.emit_parallel_copies(&copies, &self.ssa.name.clone());
+        self.emit_phi_copies(target, pred)?;
         self.mir.blocks[id as usize].term = MirTerm::Jmp(tid);
         self.cur_block = prev;
         let _ = span;
@@ -4177,10 +4992,19 @@ fn mir_builtin_supported(name: &str) -> bool {
             | "__builtin_floorf"
             | "__builtin_trunc"
             | "__builtin_truncf"
+            | "__builtin_va_start"
+            | "__builtin_va_end"
+            | "__builtin_va_copy"
     ) || mir_forward_builtin(name).is_some()
 }
 
-fn mir_forward_builtin(name: &str) -> Option<&str> {
+fn mir_forward_builtin(name: &str) -> Option<String> {
+    if let Some(sym) = crate::libm_builtins::libm_symbol(name) {
+        if matches!(crate::libm_builtins::result_type(name), Some(Type::Float) | Some(Type::Double))
+        {
+            return Some(sym);
+        }
+    }
     const FORWARD: &[&str] = &[
         "__builtin_log",
         "__builtin_logf",
@@ -4220,7 +5044,7 @@ fn mir_forward_builtin(name: &str) -> Option<&str> {
         "__builtin_roundevenl",
     ];
     if FORWARD.contains(&name) {
-        Some(name.strip_prefix("__builtin_")?)
+        Some(name.strip_prefix("__builtin_")?.to_string())
     } else {
         None
     }
@@ -4654,7 +5478,6 @@ pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
         match e {
             Expr::AsmExpr { .. } => Some("asm-expr"),
             Expr::CompoundLit { .. } => Some("compound-lit"),
-            Expr::InitList { .. } => Some("init-list"),
             Expr::Call {
                 callee, args, ty, ..
             } => {
@@ -4679,7 +5502,7 @@ pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
                         if type_unsupported_leaf(&at) {
                             return Some("unsupported-arg-type");
                         }
-                        if type_aggregate_value(&at) {
+                        if type_aggregate_value(&at) && mir_small_int_aggregate(&at).is_none() {
                             return Some("aggregate-arg");
                         }
                         expr_bad(a)
@@ -4695,13 +5518,10 @@ pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
                 {
                     return Some("unsupported-assign-type");
                 }
-                if type_aggregate_value(&lt)
-                    || type_aggregate_value(&rt)
-                    || matches!(lt, Type::Array(..))
-                    || matches!(rt, Type::Array(..))
-                {
-                    return Some("aggregate-assign");
-                }
+                // Aggregate assignments and array-decayed values are lowered
+                // through MIR's aggregate copy path (or rejected by SSA
+                // lowering when the shape is unsupported).  Do not reject them
+                // here: `p = "text"` alone was excluded by the old array check.
                 expr_bad(l).or_else(|| expr_bad(r))
             },
             Expr::Binop { l, r, ty, .. } => {
@@ -4741,9 +5561,6 @@ pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
             } => {
                 if type_unsupported_leaf(ty) {
                     return Some("unsupported-cond-type");
-                }
-                if type_aggregate_value(ty) {
-                    return Some("aggregate-cond");
                 }
                 expr_bad(cond)
                     .or_else(|| expr_bad(then_))
@@ -4831,6 +5648,9 @@ pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
             BlockItem::Decl(Decl::Func(_)) => Some("nested-func"),
             BlockItem::Decl(Decl::Var(v)) => {
                 if ty_bad(&v.ty) {
+                    if std::env::var_os("DCC_MIR_DIAG").is_some() {
+                        eprintln!("MIRDIAG local-type reject var={} ty={:?}", v.name.name, v.ty);
+                    }
                     return Some(if v.ty.has_vla() {
                         "vla"
                     } else {
@@ -4874,9 +5694,6 @@ pub(crate) fn function_early_reject(f: &FuncDecl) -> Option<&'static str> {
     if f.is_nested {
         return Some("nested-func");
     }
-    if f.is_variadic {
-        return Some("variadic");
-    }
     if f.is_naked {
         return Some("naked");
     }
@@ -4897,7 +5714,10 @@ pub(crate) fn function_early_reject(f: &FuncDecl) -> Option<&'static str> {
     }
     for p in &f.params {
         let pt = &p.ty;
-        if type_unsupported_leaf(pt) || type_aggregate_value(pt) || matches!(pt, Type::Array(..)) {
+        if type_unsupported_leaf(pt)
+            || (type_aggregate_value(pt) && mir_small_int_aggregate(pt).is_none())
+            || matches!(pt, Type::Array(..))
+        {
             return Some("param-type");
         }
     }
@@ -5113,6 +5933,10 @@ pub(crate) fn lower_function(
         vregs: HashMap::new(),
         cur_block: 0,
         next_edge: 0,
+        va_reg_save_slot: None,
+        va_named_gp: 0,
+        va_named_xmm: 0,
+        va_overflow_disp: 0,
     };
 
     // Pre-allocate stack slots for aggregate locals and address-taken objects
@@ -5234,8 +6058,73 @@ pub(crate) fn lower_function(
     let mut xmm_idx = 0usize;
     let mut stack_off = if frame_pointer { 24i64 } else { 16i64 };
     let arg_gp = gp_arg_regs();
+    if f.is_variadic {
+        let va_span = Span::point("<mir>", 0, 0);
+        let slot = lw
+            .mir
+            .new_stack_slot(176, 8, Some("__va_reg_save".to_string()));
+        lw.va_reg_save_slot = Some(slot);
+        let addr = lw.frame_addr(slot, &va_span);
+        for (i, r) in arg_gp.iter().enumerate() {
+            lw.emit(
+                MirInstKind::Store {
+                    base: addr,
+                    index: None,
+                    disp: (i as i64) * 8,
+                    src: Value::Reg(Reg::Phys(PhysReg::gp(*r))),
+                    width: 8,
+                },
+                &va_span,
+            );
+        }
+        for i in 0..8u8 {
+            lw.emit(
+                MirInstKind::Store {
+                    base: addr,
+                    index: None,
+                    disp: 48 + (i as i64) * 16,
+                    src: Value::Reg(Reg::Phys(PhysReg::xmm(i))),
+                    width: 8,
+                },
+                &va_span,
+            );
+        }
+    }
     let params_clone: Vec<SsaVar> = lw.ssa.params.clone();
     for p in &params_clone {
+        if let Some(n8) = mir_small_int_aggregate(&p.ty) {
+            let size = p.ty.size().max(1) as i64;
+            let slot = lw.local_slot_for_ty(&p.base, &p.ty)?;
+            let dst_addr = lw.frame_addr(slot, &p.span);
+            if gp_idx + n8 <= arg_gp.len() {
+                for k in 0..n8 {
+                    let rem = (size - (k as i64) * 8).min(8);
+                    let w = rem as u8;
+                    lw.emit(
+                        MirInstKind::Store {
+                            base: dst_addr,
+                            index: None,
+                            disp: (k as i64) * 8,
+                            src: Value::Reg(Reg::Phys(PhysReg::gp(arg_gp[gp_idx + k]))),
+                            width: w,
+                        },
+                        &p.span,
+                    );
+                }
+                gp_idx += n8;
+            } else {
+                lw.copy_aggregate_between(
+                    dst_addr,
+                    0,
+                    Reg::Phys(PhysReg::gp(13)),
+                    stack_off,
+                    size,
+                    &p.span,
+                );
+                stack_off += (size + 7) & !7;
+            }
+            continue;
+        }
         let sc = match scalar_of(&p.ty) {
             Some(sc) => sc,
             None => {
@@ -5329,6 +6218,10 @@ pub(crate) fn lower_function(
             );
         }
     }
+
+    lw.va_named_gp = gp_idx.min(arg_gp.len()) as u32;
+    lw.va_named_xmm = xmm_idx.min(8) as u32;
+    lw.va_overflow_disp = stack_off;
 
     // Lower normal instructions block by block in deterministic order.
     for name in &order {

@@ -10087,10 +10087,14 @@ fn known_pointer_targets(
                 union.extend(found);
             }
             if known {
+                let was_present = targets.contains_key(name);
                 let slot = targets.entry(name.clone()).or_default();
                 let old_len = slot.len();
                 slot.extend(union);
-                changed |= slot.len() != old_len;
+                // Inserting a previously unknown pointer with an empty target
+                // set still changes the fact table: later writes that copy from
+                // this pointer only become resolvable on the next iteration.
+                changed |= !was_present || slot.len() != old_len;
             }
         }
         if !changed {

@@ -621,7 +621,9 @@ fn lower_swf_block(block: &mut Block, seq: &mut u32) -> bool {
                     modified = true;
                 }
             }
-            lower_swf_stmt(s, seq);
+            if lower_swf_stmt(s, seq) {
+                modified = true;
+            }
         } else if let BlockItem::Decl(Decl::Func(nf)) = &mut item {
             if let Some(b) = &mut nf.body {
                 if lower_swf_block(b, seq) {
@@ -635,27 +637,38 @@ fn lower_swf_block(block: &mut Block, seq: &mut u32) -> bool {
     modified
 }
 
-fn lower_swf_stmt(s: &mut Stmt, seq: &mut u32) {
+fn lower_swf_stmt(s: &mut Stmt, seq: &mut u32) -> bool {
+    if matches!(s, Stmt::Switch { .. }) {
+        if let Some(new_stmt) = lower_switch_fallthrough(s, seq) {
+            *s = new_stmt;
+            if let Stmt::Block { b, .. } = s {
+                let _ = lower_swf_block(b, seq);
+            }
+            return true;
+        }
+        return false;
+    }
     match s {
         Stmt::If { then_, else_, .. } => {
-            lower_swf_stmt(then_, seq);
+            let mut modified = lower_swf_stmt(then_, seq);
             if let Some(e) = else_ {
-                lower_swf_stmt(e, seq);
+                modified |= lower_swf_stmt(e, seq);
             }
+            modified
         },
         Stmt::While { body, .. } | Stmt::Do { body, .. } | Stmt::For { body, .. } => {
-            lower_swf_stmt(body, seq);
+            lower_swf_stmt(body, seq)
         },
-        Stmt::Block { b, .. } => {
-            lower_swf_block(b, seq);
-        },
+        Stmt::Block { b, .. } => lower_swf_block(b, seq),
         Stmt::Switch { cases, .. } => {
+            let mut modified = false;
             for c in cases.iter_mut() {
-                lower_swf_block(&mut c.body, seq);
+                modified |= lower_swf_block(&mut c.body, seq);
             }
+            modified
         },
         Stmt::Label { stmt, .. } => lower_swf_stmt(stmt, seq),
-        _ => {},
+        _ => false,
     }
 }
 

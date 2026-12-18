@@ -3113,10 +3113,24 @@ impl Builder {
                 }
                 val
             },
-            // 其余形态（`_Complex` 家族、VaArg、复合字面量、InitList、
-            // label 地址）在 SSA 里没有忠实表达：放弃整个函数的 SSA 化，而不是静默
-            // 返 0（原因与实测见 `Builder::unsupported`）。这里必须是 catch-all：
-            // 以后新增的 `Expr` 变体要落在「不优化」而不是「错值」这一边。
+            Expr::VaArg { ap, ty, span } => {
+                let ap_op = self.lower_lvalue_base_addr(ap);
+                let dest = target.unwrap_or_else(|| self.fresh("va", ty.clone(), span));
+                self.emit(Inst {
+                    dest: Some(dest.clone()),
+                    kind: InstKind::VaArg {
+                        ap: ap_op,
+                        ty: ty.clone(),
+                    },
+                    span: span.clone(),
+                });
+                self.define(dest.clone());
+                Operand::Var(dest)
+            },
+            // 其余形态（`_Complex` 家族、复合字面量、InitList、label 地址）在 SSA 里
+            // 没有忠实表达：放弃整个函数的 SSA 化，而不是静默返 0（原因与实测见
+            // `Builder::unsupported`）。这里必须是 catch-all：以后新增的 `Expr` 变体要
+            // 落在「不优化」而不是「错值」这一边。
             other => {
                 self.unsupported(&format!(
                     "表达式无法在 SSA 里忠实表达（{}）：{}",

@@ -341,6 +341,32 @@ done
     - VdbeExec 指令数 20,181 → **15,664**（legacy 10,285 / gcc 9,271）；
     - 同机交替计时 `--verify main`：MIR **2.34–2.38s** vs legacy 2.45–2.50s（约快 4–5%）；四档 `main,cte,orm,fp`：MIR 6.96–7.07s vs legacy 7.07–7.15s；两份验证哈希保持一致。
   - 门禁：`make test`、`make opt-eq`（0 OPT-DIFF / 0 COMPILE-FAIL）、`cargo clippy --all-targets -- -D warnings` 全绿。
+- P3 第三批：**补齐 MIR lowering 缺口与相关正确性修复**
+  - 聚合操作：支持 `InitList` 声明初始化、聚合赋值（`Load`/`Store`/`MemberLoad`/
+    `MemberStore`/`IndexLoad`/`IndexStore`/`Cast`/`Select`）的字节级内存拷贝；
+    支持小尺寸全整数聚合（如 SQLite `Token`，<=16B）按 SysV 寄存器/栈 ABI
+    传参和接收；支持同源聚合 phi（共享 base 栈槽）与跨 base 内存拷贝。
+    同时修正 `p = "text"` 等数组退化右值被误判为 aggregate-assign 的问题。
+  - 变参：移除 `variadic` 早退；函数入口为变参函数保存 6 GP + 8 XMM
+    `reg_save_area`；实现 `__builtin_va_start`/`va_end`/`va_copy` 与标量
+    `va_arg`（GP/XMM，寄存器区/溢出区无分支选择）；SSA 支持 `InstKind::VaArg`。
+  - 转换与 switch：实现 unsigned 64-bit <-> float 转换序列（halve+sticky /
+    2^63 拆分）；扩展 `__builtin_` libm 转发（log10/log2 等真实返回 float/double
+    的内建）；修正 `lower_swf_stmt` 未处理 `Label` 内嵌 fallthrough switch；修复
+    SSA/opt 位 `pointer_targets` 固定点未记录新插入空目标集导致的不确定结果。
+  - 正确性修复（由新覆盖暴露）：`frame::Occupied::from_live` 过去把 live 的保留
+    scratch `%xmm6/%xmm7` 也不计入占用，导致第 7/8 个 SSE 实参被 scratch 覆盖；
+    同时修复 MIR Bin 结果宽度窄于目标类型时用 64-bit Mov 零扩展而非符号扩展
+    （`precision = -1` 曾变成 0x00000000ffffffff）。
+  - 新指标（SQLite 3.54.1 `-O2`）：
+    - MIR 静态接受率 **2262/2400 (94.2%) → 2396/2400 (99.83%)**；
+      仅剩 4 个含 `__uint128_t` 的函数（`sqlite3Multiply128`、`powerOfTen`、
+      `sqlite3Fp10Convert2`、`sqlite3FpDecode`）安全回退 legacy；
+    - `.text` 1,467,438 → **1,442,478 B**；VdbeExec 等旧函数保持，新增 MIR 覆盖
+      的函数不再落入 legacy 低质量路径；
+    - `main` 与四档验证哈希保持 `23674002 573a4409...` / `65386787 199446be...`，
+      `DCC_MIR_VERIFY=1` 全量编译通过；新增 stage-d MIR 语义回归用例；
+    - 门禁：`make test`、`make opt-eq`（0 OPT-DIFF / 0 COMPILE-FAIL）、`cargo clippy --all-targets -- -D warnings` 全绿；disasm/g10 快照已更新。
 - 下一步：继续压缩 VdbeExec 指令数（mov 热点/32 位值模型/identity LEA 折叠与栈槽访存融合），
   再评估 P3 默认化门禁。
 

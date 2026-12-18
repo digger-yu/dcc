@@ -11,8 +11,10 @@ mov %rdx,%rax
 ret
 <nop padding>
 loop_u64:
-mov $0x0,%edx
-mov $0x0,%ecx
+mov $0x0,%eax
+movslq %eax,%rdx
+mov $0x0,%eax
+movslq %eax,%rcx
 cmp %rdi,%rcx
 jae <loop_u64>
 lea (%rcx,%rdx,1),%rdx
@@ -21,6 +23,7 @@ cmp %rdi,%rcx
 jb <loop_u64>
 mov %rdx,%rax
 ret
+<nop padding>
 plus_zero:
 mov %rdi,%rax
 ret

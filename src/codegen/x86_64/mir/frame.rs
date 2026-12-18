@@ -141,14 +141,10 @@ impl Occupied {
             if let Some(p) = p {
                 match p.class {
                     RegClass::Gp => {
-                        if p.num != 10 && p.num != 11 {
-                            gp.insert(p.num);
-                        }
+                        gp.insert(p.num);
                     },
                     RegClass::Xmm => {
-                        if p.num != 6 && p.num != 7 {
-                            xmm.insert(p.num);
-                        }
+                        xmm.insert(p.num);
                     },
                 }
             }
