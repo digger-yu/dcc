@@ -1928,6 +1928,283 @@ fn fold_single_use_frame_addrs(mir: &mut MirFunction, slot_offsets: &[i64]) {
     }
 }
 
+/// Forward stores to private frame slots into subsequent loads in the same
+/// block and drop stores to local slots that are never read or escaped.
+/// This mostly cleans up local temporaries created by inlined memcpy/memset
+/// (and small scalar copies) after address folding.
+fn forward_frame_store_loads(mir: &mut MirFunction, slot_offsets: &[i64]) {
+    let _ = slot_offsets;
+    let r13 = Reg::Phys(PhysReg::gp(13));
+    let stack_sizes: Vec<i64> = mir.stack_slots.iter().map(|s| s.size.max(1)).collect();
+    for bb in &mut mir.blocks {
+        let old = std::mem::take(&mut bb.insts);
+        let mut out: Vec<MirInst> = Vec::with_capacity(old.len());
+        let mut pending: HashMap<i64, (u8, Value)> = HashMap::new();
+        for mut inst in old {
+            let mut handled_store = false;
+            match &inst.kind {
+                MirInstKind::Call { .. } | MirInstKind::CallRaw { .. } => {
+                    pending.clear();
+                },
+                MirInstKind::SpillStore { .. } | MirInstKind::StoreOutgoing { .. } => {
+                    pending.clear();
+                },
+                MirInstKind::Store {
+                    base,
+                    index,
+                    disp,
+                    src,
+                    width,
+                } if *base == r13 && index.is_none() => {
+                    let lo = *disp;
+                    let hi = lo + *width as i64;
+                    pending.retain(|&off, (w, _)| {
+                        let ohi = off + *w as i64;
+                        !(off < hi && lo < ohi)
+                    });
+                    let storeable = matches!(src, Value::Imm(_))
+                        || matches!(src, Value::Reg(Reg::Phys(p)) if p.class == RegClass::Gp);
+                    if storeable {
+                        pending.insert(lo, (*width, src.clone()));
+                    }
+                    handled_store = true;
+                },
+                MirInstKind::Store { .. } => {
+                    pending.clear();
+                },
+                MirInstKind::Load {
+                    dst: Reg::Phys(dp),
+                    base,
+                    index,
+                    disp,
+                    width,
+                    signed,
+                } if dp.class == RegClass::Gp && *base == r13 && index.is_none() => {
+                    let dst = Reg::Phys(*dp);
+                    if let Some((pw, pv)) = pending.get(disp).cloned() {
+                        if pw == *width {
+                            let mut replacement: Option<Option<MirInstKind>> = None;
+                            match &pv {
+                                Value::Reg(Reg::Phys(sp))
+                                    if sp.class == RegClass::Gp && pw == 8 =>
+                                {
+                                    if dst == Reg::Phys(*sp) {
+                                        replacement = Some(None);
+                                    } else {
+                                        replacement = Some(Some(MirInstKind::Mov {
+                                            dst,
+                                            src: pv.clone(),
+                                            width: 8,
+                                        }));
+                                    }
+                                },
+                                Value::Reg(Reg::Phys(sp)) if sp.class == RegClass::Gp && pw < 8 => {
+                                    replacement = Some(Some(MirInstKind::Convert {
+                                        dst,
+                                        src: pv.clone(),
+                                        from: CvtType {
+                                            width: pw,
+                                            signed: *signed,
+                                            is_float: false,
+                                        },
+                                        to: CvtType {
+                                            width: 8,
+                                            signed: *signed,
+                                            is_float: false,
+                                        },
+                                    }));
+                                },
+                                Value::Imm(imm) if pw == 8 => {
+                                    replacement = Some(Some(MirInstKind::Mov {
+                                        dst,
+                                        src: Value::Imm(*imm),
+                                        width: 8,
+                                    }));
+                                },
+                                Value::Imm(imm) if pw < 8 => {
+                                    let bits = (pw as u32) * 8;
+                                    let mask =
+                                        if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                                    let raw = (*imm as u64) & mask;
+                                    let ext = if *signed {
+                                        let shift = 64 - bits;
+                                        ((raw << shift) as i64) >> shift
+                                    } else {
+                                        raw as i64
+                                    };
+                                    replacement = Some(Some(MirInstKind::Mov {
+                                        dst,
+                                        src: Value::Imm(ext),
+                                        width: 8,
+                                    }));
+                                },
+                                _ => {},
+                            }
+                            if let Some(rep) = replacement {
+                                match rep {
+                                    Some(kind) => inst.kind = kind,
+                                    None => inst.kind = MirInstKind::Nop,
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+            if !handled_store && matches!(inst.kind, MirInstKind::Call { .. }) {
+                pending.clear();
+            }
+            let (_u, defs) = super::regalloc::inst_uses_defs_raw(&inst);
+            if !defs.is_empty() && !pending.is_empty() {
+                pending.retain(|_, (_, v)| match v {
+                    Value::Reg(Reg::Phys(p)) => !defs.contains(&Reg::Phys(*p)),
+                    _ => true,
+                });
+            }
+            out.push(inst);
+        }
+        bb.insts = out;
+    }
+
+    // Goodbye stores to private local slots that are never read after the
+    // forwarding above.
+    let nslots = mir.stack_slots.len();
+    if nslots == 0 || slot_offsets.is_empty() {
+        return;
+    }
+    let mut ranges: Vec<(i64, i64)> = Vec::with_capacity(nslots);
+    for i in 0..nslots {
+        let off = slot_offsets.get(i).copied().unwrap_or(0);
+        let size = stack_sizes.get(i).copied().unwrap_or(1);
+        ranges.push((off, off + size));
+    }
+    let mut escaped = vec![false; nslots];
+    let mut read = vec![false; nslots];
+    let range_of = |disp: i64, width: i64| -> Option<(usize, i64, i64)> {
+        let lo = disp;
+        let hi = disp + width;
+        ranges
+            .iter()
+            .position(|&(a, b)| lo >= a && hi <= b)
+            .map(|i| (i, lo, hi))
+    };
+    let slot_for_mem =
+        |base: Reg, index: Option<(Reg, u8)>, disp: i64, width: u8| -> Option<usize> {
+            if base == r13 && index.is_none() {
+                range_of(disp, width as i64).map(|(i, _, _)| i)
+            } else {
+                None
+            }
+        };
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            match &inst.kind {
+                MirInstKind::FrameAddr { slot, .. } => {
+                    if (*slot as usize) < nslots {
+                        escaped[*slot as usize] = true;
+                    }
+                },
+                MirInstKind::Load {
+                    base,
+                    index,
+                    disp,
+                    width,
+                    ..
+                } => {
+                    if let Some(i) = slot_for_mem(*base, *index, *disp, *width) {
+                        read[i] = true;
+                    } else if *base == r13 {
+                        for (i, &(a, b)) in ranges.iter().enumerate() {
+                            let lo = *disp;
+                            let hi = lo + *width as i64;
+                            if lo < b && a < hi {
+                                escaped[i] = true;
+                            }
+                        }
+                    }
+                },
+                MirInstKind::Store {
+                    base,
+                    index,
+                    disp,
+                    width,
+                    ..
+                } => {
+                    if let Some(i) = slot_for_mem(*base, *index, *disp, *width) {
+                        let _ = i;
+                    } else if *base == r13 {
+                        for (i, &(a, b)) in ranges.iter().enumerate() {
+                            let lo = *disp;
+                            let hi = lo + *width as i64;
+                            if lo < b && a < hi {
+                                escaped[i] = true;
+                            }
+                        }
+                    }
+                },
+                MirInstKind::AluMem { mem, .. }
+                | MirInstKind::CmpSetMem { mem, .. }
+                | MirInstKind::CmovMem { mem, .. } => {
+                    if let Some(i) = slot_for_mem(mem.base, mem.index, mem.disp, mem.width) {
+                        read[i] = true;
+                    } else if mem.base == r13 {
+                        for (i, &(a, b)) in ranges.iter().enumerate() {
+                            let lo = mem.disp;
+                            let hi = lo + mem.width as i64;
+                            if lo < b && a < hi {
+                                escaped[i] = true;
+                            }
+                        }
+                    }
+                },
+                _ => {
+                    // Any other explicit r13-based address computation makes
+                    // the overlapping local slots potentially escaped (an
+                    // indexed Lea still carries the slot base displacement).
+                    if let MirInstKind::Lea { base, disp, .. } = &inst.kind {
+                        if *base == r13 {
+                            for (i, &(a, b)) in ranges.iter().enumerate() {
+                                let lo = *disp;
+                                if lo < b && a < lo + 8 {
+                                    escaped[i] = true;
+                                }
+                            }
+                        }
+                    } else {
+                        let (u, _d) = super::regalloc::inst_uses_defs_raw(inst);
+                        if u.contains(&r13) {
+                            for e in escaped.iter_mut() {
+                                *e = true;
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+    for bb in &mut mir.blocks {
+        bb.insts.retain(|inst| {
+            if let MirInstKind::Store {
+                base,
+                index,
+                disp,
+                width,
+                ..
+            } = &inst.kind
+            {
+                if *base == r13 && index.is_none() {
+                    if let Some((i, _, _)) = range_of(*disp, *width as i64) {
+                        if !escaped[i] && !read[i] {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        });
+    }
+}
+
 pub(crate) fn prepare(
     mir: &mut MirFunction,
     alloc: &RegAllocResult,
@@ -2017,6 +2294,7 @@ pub(crate) fn prepare(
         let _ = i;
     }
     fold_single_use_frame_addrs(mir, &slot_offsets);
+    forward_frame_store_loads(mir, &slot_offsets);
     let mut outgoing = 0i64;
     for bb in &mir.blocks {
         for inst in &bb.insts {

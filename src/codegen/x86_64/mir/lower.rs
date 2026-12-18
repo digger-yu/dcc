@@ -384,6 +384,7 @@ struct Lowerer<'a> {
     f: &'a FuncDecl,
     ssa: &'a SsaFunction,
     func_names: &'a HashSet<String>,
+    defined_funcs: &'a HashSet<String>,
     global_names: &'a HashSet<String>,
     func_params: &'a HashMap<String, Vec<Type>>,
     struct_defs: &'a HashMap<String, (Vec<crate::ast::Field>, bool)>,
@@ -4286,7 +4287,9 @@ impl<'a> Lowerer<'a> {
                 (Some(n.clone()), None)
             },
             Operand::SymAddr(n, _)
-                if mir_builtin_supported(n) || mir_forward_builtin(n).is_some() =>
+                if mir_builtin_supported(n)
+                    || mir_forward_builtin(n).is_some()
+                    || mir_mem_builtin(n) =>
             {
                 (Some(n.clone()), None)
             },
@@ -4324,6 +4327,11 @@ impl<'a> Lowerer<'a> {
         if let Some(name) = direct.as_deref() {
             if let Some(fwd) = mir_forward_builtin(name) {
                 direct = Some(fwd);
+            } else if mir_mem_builtin(name)
+                && !self.defined_funcs.contains(name)
+                && mir_mem_inline_size(args).is_some()
+            {
+                return self.lower_inline_memory_call(dst, name, args, ret_ty, span);
             } else if mir_builtin_supported(name) {
                 return self.lower_builtin_call(dst, name, args, ret_ty, span);
             }
@@ -6026,6 +6034,7 @@ fn bb_name_span(bb: &BasicBlock) -> Span {
 /// re-scanned all declarations and cloned every parameter type list.
 pub struct ProgramSigs {
     pub(crate) func_names: HashSet<String>,
+    pub(crate) defined_funcs: HashSet<String>,
     pub(crate) global_names: HashSet<String>,
     pub(crate) func_params: HashMap<String, Vec<Type>>,
     /// Function name -> (source name, mangled symbol, line, col) for static
@@ -6043,12 +6052,16 @@ pub struct ProgramSigs {
 impl ProgramSigs {
     pub(crate) fn build(prog: &Program) -> Self {
         let mut names = HashSet::new();
+        let mut defined = HashSet::new();
         let mut globals = HashSet::new();
         let mut params = HashMap::new();
         for d in &prog.decls {
             match d {
                 crate::ast::Decl::Func(f) => {
                     names.insert(f.name.name.to_string());
+                    if f.body.is_some() {
+                        defined.insert(f.name.name.to_string());
+                    }
                     params.insert(
                         f.name.name.to_string(),
                         f.params.iter().map(|p| p.ty.clone()).collect(),
@@ -6134,12 +6147,211 @@ impl ProgramSigs {
         scan_decls(&prog.decls, &mut struct_defs);
         Self {
             func_names: names,
+            defined_funcs: defined,
             global_names: globals,
             func_params: params,
             static_locals,
             static_table_labels,
             struct_defs,
         }
+    }
+}
+
+/// Memory builtins expanded inline when the length is a small compile-time
+/// constant (matching the legacy emitter's small-memcpy lowering).
+fn mir_mem_builtin(name: &str) -> bool {
+    matches!(name, "memcpy" | "__builtin_memcpy" | "memset" | "__builtin_memset")
+}
+
+fn const_int_operand(op: &Operand) -> Option<i64> {
+    match op {
+        Operand::Int(v) | Operand::IntTy(v, _) => i64::try_from(*v).ok(),
+        _ => None,
+    }
+}
+
+fn mir_mem_inline_size(args: &[Operand]) -> Option<i64> {
+    if args.len() < 3 {
+        return None;
+    }
+    let n = const_int_operand(&args[2])?;
+    if (0..=32).contains(&n) {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+impl<'a> Lowerer<'a> {
+    fn lower_inline_memory_call(
+        &mut self,
+        dst: Option<Reg>,
+        name: &str,
+        args: &[Operand],
+        ret_ty: &Type,
+        span: &Span,
+    ) -> Option<()> {
+        let n = mir_mem_inline_size(args)?;
+        let ptr_sc = Scalar {
+            is_bool: false,
+            is_float: false,
+            width: 8,
+            signed: false,
+        };
+        let dst_val = self.lower_operand_value(&args[0], Some(ptr_sc), span)?;
+        let dst_reg = match dst_val {
+            Value::Reg(r) => r,
+            Value::Imm(x) => self.materialize_imm(x, ptr_sc, span),
+        };
+        if name == "memcpy" || name == "__builtin_memcpy" {
+            let src_val = self.lower_operand_value(&args[1], Some(ptr_sc), span)?;
+            let src_reg = match src_val {
+                Value::Reg(r) => r,
+                Value::Imm(x) => self.materialize_imm(x, ptr_sc, span),
+            };
+            if n > 0 {
+                let tmp = self.tmp_reg(RegClass::Gp, 8);
+                let mut off = 0i64;
+                let mut rem = n;
+                for w in [8i64, 4, 2, 1] {
+                    while rem >= w {
+                        self.emit(
+                            MirInstKind::Load {
+                                dst: tmp,
+                                base: src_reg,
+                                index: None,
+                                disp: off,
+                                width: w as u8,
+                                signed: false,
+                            },
+                            span,
+                        );
+                        self.emit(
+                            MirInstKind::Store {
+                                base: dst_reg,
+                                index: None,
+                                disp: off,
+                                src: Value::Reg(tmp),
+                                width: w as u8,
+                            },
+                            span,
+                        );
+                        off += w;
+                        rem -= w;
+                    }
+                }
+            }
+        } else {
+            // memset: build the repeated-byte pattern in a temp register (or
+            // constants for a constant fill byte), then store 8/4/2/1 chunks.
+            let int_sc = Scalar {
+                is_bool: false,
+                is_float: false,
+                width: 4,
+                signed: true,
+            };
+            let val = self.lower_operand_value(&args[1], Some(int_sc), span)?;
+            let val = self.coerce_value(val, &args[1], int_sc, span);
+            let imm_pat = match &val {
+                Value::Imm(c) => {
+                    let b = *c as u8 as u64;
+                    Some((
+                        b.wrapping_mul(0x0101_0101_0101_0101) as i64,
+                        b.wrapping_mul(0x0101_0101) as i64,
+                        b.wrapping_mul(0x0101) as i64,
+                        b as i64,
+                    ))
+                },
+                _ => None,
+            };
+            if n > 0 {
+                let pat_reg: Option<Reg> = if imm_pat.is_none() {
+                    let r = match val {
+                        Value::Reg(r) => r,
+                        _ => return None,
+                    };
+                    let byte = self.tmp_reg(RegClass::Gp, 1);
+                    self.emit(
+                        MirInstKind::Convert {
+                            dst: byte,
+                            src: Value::Reg(r),
+                            from: CvtType {
+                                width: 4,
+                                signed: true,
+                                is_float: false,
+                            },
+                            to: CvtType {
+                                width: 1,
+                                signed: false,
+                                is_float: false,
+                            },
+                        },
+                        span,
+                    );
+                    let pat = self.tmp_reg(RegClass::Gp, 8);
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: pat,
+                            src: Value::Reg(byte),
+                            width: 4,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Imul {
+                            dst: pat,
+                            src: Value::Imm(0x0101_0101_0101_0101),
+                            width: 8,
+                        },
+                        span,
+                    );
+                    Some(pat)
+                } else {
+                    None
+                };
+                let mut off = 0i64;
+                let mut rem = n;
+                for w in [8i64, 4, 2, 1] {
+                    while rem >= w {
+                        let src = if let Some(pat) = pat_reg {
+                            Value::Reg(pat)
+                        } else {
+                            let (p8, p4, p2, p1) = imm_pat.unwrap_or((0, 0, 0, 0));
+                            Value::Imm(match w {
+                                8 => p8,
+                                4 => p4,
+                                2 => p2,
+                                _ => p1,
+                            })
+                        };
+                        self.emit(
+                            MirInstKind::Store {
+                                base: dst_reg,
+                                index: None,
+                                disp: off,
+                                src,
+                                width: w as u8,
+                            },
+                            span,
+                        );
+                        off += w;
+                        rem -= w;
+                    }
+                }
+            }
+        }
+        if let Some(d) = dst {
+            let w = scalar_of(ret_ty).map(|s| s.width.max(4)).unwrap_or(8);
+            self.emit(
+                MirInstKind::Mov {
+                    dst: d,
+                    src: Value::Reg(dst_reg),
+                    width: w,
+                },
+                span,
+            );
+        }
+        Some(())
     }
 }
 
@@ -7111,6 +7323,7 @@ pub(crate) fn lower_function(
         f,
         ssa,
         func_names: &sigs.func_names,
+        defined_funcs: &sigs.defined_funcs,
         global_names: &sigs.global_names,
         func_params: &sigs.func_params,
         struct_defs: &sigs.struct_defs,

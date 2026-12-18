@@ -401,6 +401,27 @@ done
     - 护栏诊断复现：`DCC_MIR=1 DCC_MIR_STATS=1 DCC_MIR_BUDGET_US=1 dcc -S -O2 x.c`
       输出 `MIRSTAT fn=... ok=0 reason=budget-*` 并成功产出 legacy 汇编；
       `DCC_MIR_RSS_BUDGET_MB=1` 同理输出 `reason=rss-*`。
+  - P3 第五批：**MIR 小常量 memcpy/memset 内联 + frame 槽 store→load 转发**
+    - `mir/lower.rs` 补齐 `memcpy`/`__builtin_memcpy`/`memset`/`__builtin_memset`
+      的常长度（≤32B）内联：按 8/4/2/1 字节块精确展开 load/store，不再调用 libc；
+      非常量/大长度继续走普通调用，用户自定义同名函数按 `defined_funcs` 保留调用语义。
+      memset 常量填充字节直接生成重复模式立即数，变量填充字节用 `movzbl`+乘
+      `0x0101010101010101` 复制到 8 字节模式。
+    - `mir/frame.rs` 在地址折叠后做块内 frame 槽 store→load 转发（仅 GP 目的寄存器，
+      跟踪内存写/调用/源寄存器重定义失效），并删除无读取且未取址的私有栈槽死 store。
+      `vdbeRecordCompareInt` 的热路径从 `memcpy` 调用 + `load/store/load` 变为单条
+      `mov + bswap`。
+    - 新指标（SQLite 3.54.1 `-O2`）：
+      - `.text` 1,308,924 → **1,300,924 B**；静态指令 291,967 → **290,764**；
+      - VdbeExec 9,701 → **9,636**；剩余 `memcpy` 调用仅来自 >32B/非常量，
+        `memset` 常长度调用多数展开（剩余 >32B/非常量）；
+      - `main` 与四档哈希保持 `23674002 573a4409...` / `65386787 199446be...`；
+      - 同机交替计时 `--verify main`：MIR **2.14s** vs legacy 2.50s vs gcc 1.54s；
+        四档 `main,cte,orm,fp`：MIR **6.08s** vs legacy 7.28s vs gcc 4.21s；
+      - 编译期/RSS（同机）：MIR wall **16.5s / peak RSS 545MB**（legacy 9.75s/490MB，
+        gcc 18.0s/366MB）；`DCC_MIR_VERIFY=1` 全量通过。
+    - 门禁：`make test`、`make opt-eq`（0 OPT-DIFF / 0 COMPILE-FAIL）、
+      `cargo clippy --all-targets -- -D warnings` 全绿；disasm/g10 快照更新。
   - 下一步：继续压缩 VdbeExec 剩余的 mov/访存与 32 位值模型冗余扩展，并评估 P3
     默认化门禁（-O2/-O3 默认启用 MIR）。
 

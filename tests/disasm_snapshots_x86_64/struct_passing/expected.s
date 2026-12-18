@@ -2,10 +2,8 @@ sum_pair:
 push %r13
 mov %rsp,%r13
 sub $0x10,%rsp
-mov %rdi,-0x10(%r13)
-mov %rsi,-0x8(%r13)
-mov -0x10(%r13),%rcx
-mov -0x8(%r13),%rax
+mov %rdi,%rcx
+mov %rsi,%rax
 lea (%rcx,%rax,1),%rax
 add $0x10,%rsp
 pop %r13
