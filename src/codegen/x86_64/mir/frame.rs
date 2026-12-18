@@ -38,6 +38,10 @@ pub struct FrameLayout {
     /// Linear emission order, arranged so all pre-prologue (fast-path) blocks
     /// are emitted before the prologue point and all framed blocks after it.
     pub emit_order: Vec<u32>,
+    /// True when some instruction forms an address into the local frame
+    /// (e.g. passes `&local` to a callee).  Tail calls are then unsafe because
+    /// the epilogue would release that frame before the jump.
+    pub escaped_frame_addr: bool,
 }
 
 fn align_up(v: i64, a: i64) -> i64 {
@@ -387,11 +391,23 @@ fn strip_redundant_converts(mir: &mut MirFunction) {
                 to,
             } = &inst.kind
             {
-                if !from.is_float && !to.is_float && to.width > from.width {
+                if !from.is_float && !to.is_float {
                     if let (Some(di), Some(si)) =
                         (gp_slot_reg(Reg::Phys(*d)), gp_slot_reg(Reg::Phys(*s)))
                     {
-                        if ext[si] == Some((from.width, from.signed)) {
+                        let same_value = if to.width >= 8 && from.width >= 8 {
+                            true
+                        } else if let Some((kw, ks)) = ext[si] {
+                            let (target_w, target_signed) = if to.width > from.width {
+                                (from.width, from.signed)
+                            } else {
+                                (to.width, to.signed)
+                            };
+                            kw <= target_w && ks == target_signed
+                        } else {
+                            false
+                        };
+                        if same_value {
                             if di == si {
                                 continue;
                             }
@@ -2205,6 +2221,44 @@ fn forward_frame_store_loads(mir: &mut MirFunction, slot_offsets: &[i64]) {
     }
 }
 
+fn frame_address_escapes(mir: &MirFunction) -> bool {
+    let r13 = Reg::Phys(PhysReg::gp(13));
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            let mem_ok = match &inst.kind {
+                MirInstKind::Load { base, index, .. } | MirInstKind::Store { base, index, .. } => {
+                    *base == r13 && index.is_none()
+                },
+                MirInstKind::AluMem { mem, .. }
+                | MirInstKind::CmpSetMem { mem, .. }
+                | MirInstKind::CmovMem { mem, .. } => {
+                    mem.base == r13 && !mem.index.is_some_and(|(r, _)| r == r13)
+                },
+                _ => false,
+            };
+            if mem_ok {
+                continue;
+            }
+            match &inst.kind {
+                MirInstKind::FrameAddr { .. } => return true,
+                MirInstKind::Lea { base, .. } if *base == r13 => return true,
+                _ => {
+                    let (u, d) = super::regalloc::inst_uses_defs_raw(inst);
+                    if u.contains(&r13) || d.contains(&r13) {
+                        return true;
+                    }
+                },
+            }
+        }
+        let mut tu = Vec::new();
+        super::regalloc::term_uses(&bb.term, &mut tu);
+        if tu.contains(&r13) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn prepare(
     mir: &mut MirFunction,
     alloc: &RegAllocResult,
@@ -2562,6 +2616,7 @@ pub(crate) fn prepare(
         call_masks: alloc.call_masks.clone(),
     });
 
+    let escaped_frame_addr = frame_address_escapes(mir);
     Some(FrameLayout {
         base: PhysReg::gp(13),
         frame_pointer,
@@ -2573,5 +2628,6 @@ pub(crate) fn prepare(
         prologue_block,
         restore_blocks,
         emit_order,
+        escaped_frame_addr,
     })
 }

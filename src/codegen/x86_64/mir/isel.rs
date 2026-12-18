@@ -38,8 +38,8 @@ pub(crate) fn select(mir: &mut MirFunction, _frame_pointer: bool) {
     cfgopt::optimize(mir);
     cleanup_machine(mir);
     cfgopt::cleanup_cfg(mir);
-    mark_branch_only_cmps(mir);
     fuse_memory_ops(mir);
+    mark_branch_only_cmps(mir);
     finalize_operand_flags(mir);
 }
 
@@ -279,7 +279,7 @@ fn fuse_memory_ops(mir: &mut MirFunction) {
                         },
                     ) => {
                         let ok = *lw == *cw
-                            && (*lw == 4 || *lw == 8)
+                            && matches!(*lw, 1 | 2 | 4 | 8)
                             && uses.get(tmp).copied().unwrap_or(0) == 1
                             && defs.get(tmp).copied().unwrap_or(0) == 1
                             && bb.insts[i].call_group.is_none()
@@ -287,31 +287,61 @@ fn fuse_memory_ops(mir: &mut MirFunction) {
                             && !bb.insts[i + 1].branch_only
                             && gp_regs.contains(base)
                             && index.is_none_or(|(r, _)| gp_regs.contains(&r));
+                        let imm_fits = |v: &Value| -> bool {
+                            match v {
+                                Value::Imm(x) => {
+                                    *cw < 8 || (*x >= i32::MIN as i64 && *x <= i32::MAX as i64)
+                                },
+                                _ => false,
+                            }
+                        };
                         if !ok {
                             None
                         } else if *lhs == Value::Reg(*tmp) {
-                            match rhs {
-                                Value::Reg(r) => swap_cc(*cc).map(|sc| MirInstKind::CmpSetMem {
+                            let mem = MemOperand::new(*base, *index, *disp, *lw, *signed);
+                            if let Value::Reg(r) = rhs {
+                                swap_cc(*cc).map(|sc| MirInstKind::CmpSetMem {
                                     dst: *dst,
                                     lhs: Value::Reg(*r),
-                                    mem: MemOperand::new(*base, *index, *disp, *lw, *signed),
+                                    mem,
                                     width: *cw,
                                     signed: *csigned,
                                     cc: sc,
-                                }),
-                                _ => None,
-                            }
-                        } else if *rhs == Value::Reg(*tmp) {
-                            match lhs {
-                                Value::Reg(r) => Some(MirInstKind::CmpSetMem {
+                                })
+                            } else if imm_fits(rhs) {
+                                Some(MirInstKind::CmpSetMem {
                                     dst: *dst,
-                                    lhs: Value::Reg(*r),
-                                    mem: MemOperand::new(*base, *index, *disp, *lw, *signed),
+                                    lhs: rhs.clone(),
+                                    mem,
                                     width: *cw,
                                     signed: *csigned,
                                     cc: *cc,
-                                }),
-                                _ => None,
+                                })
+                            } else {
+                                None
+                            }
+                        } else if *rhs == Value::Reg(*tmp) {
+                            let mem = MemOperand::new(*base, *index, *disp, *lw, *signed);
+                            if let Value::Reg(r) = lhs {
+                                Some(MirInstKind::CmpSetMem {
+                                    dst: *dst,
+                                    lhs: Value::Reg(*r),
+                                    mem,
+                                    width: *cw,
+                                    signed: *csigned,
+                                    cc: *cc,
+                                })
+                            } else if imm_fits(lhs) {
+                                swap_cc(*cc).map(|sc| MirInstKind::CmpSetMem {
+                                    dst: *dst,
+                                    lhs: lhs.clone(),
+                                    mem,
+                                    width: *cw,
+                                    signed: *csigned,
+                                    cc: sc,
+                                })
+                            } else {
+                                None
                             }
                         } else {
                             None
@@ -764,7 +794,10 @@ fn mark_branch_only_cmps(mir: &mut MirFunction) {
                 dst,
                 is_float: false,
                 ..
-            } => *dst == cond && uses.get(&cond).copied().unwrap_or(0) == 1,
+            }
+            | MirInstKind::CmpSetMem { dst, .. } => {
+                *dst == cond && uses.get(&cond).copied().unwrap_or(0) == 1
+            },
             _ => false,
         };
         if is_cmp_branch {

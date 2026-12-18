@@ -422,6 +422,25 @@ done
         gcc 18.0s/366MB）；`DCC_MIR_VERIFY=1` 全量通过。
     - 门禁：`make test`、`make opt-eq`（0 OPT-DIFF / 0 COMPILE-FAIL）、
       `cargo clippy --all-targets -- -D warnings` 全绿；disasm/g10 快照更新。
+  - P3 第六批：**内存比较融合/分支直比 + 扩展状态去冗余转换 + 尾调用**
+    - `isel` 把 `fuse_memory_ops` 提前到 `mark_branch_only_cmps` 之前，并放宽 Load+CmpSet
+      融合到 1/2/4/8 字节，支持寄存器-内存和立即数-内存比较；`emit` 新增直接 `cmp
+      imm/reg, mem` 分支发射（避免把 8/16 位加载物化成 movzbl/movzwl + test）。
+    - `frame::strip_redundant_converts` 的已知扩展状态推广到任意 int→int 转换，删除
+      重复/可证明恒等的窄化与连续转换链（如 `movzbl %al,%eax` 双份）。
+    - `emit` 增加尾调用：同块 `call+ret` 或跳到空 `ret` 块的 `call+jmp` 在无栈参数、
+      返回寄存器一致、非变参/noreturn、且未取本地栈帧地址时改为 `epilogue; jmp`；间接
+      调用目标限制在 caller-saved 寄存器，并避免为共享 ret 块重复复制 epilogue。
+    - 新指标（SQLite 3.54.1 `-O2`）：
+      - `.text` 1,300,924 → **1,288,140 B**；总静态指令 290,764 → **285,832**；
+      - VdbeExec 9,636 → **9,407**；
+      - `main`/四档验证哈希保持 `23674002 573a4409...` / `65386787 199446be...`；
+      - 同机交替计时 `--verify main`：MIR **2.09s** vs legacy 2.51s vs gcc 1.55s；
+        四档 `main,cte,orm,fp`：MIR **5.85s** vs legacy 7.28s vs gcc 4.15s；
+      - 编译期/RSS：MIR wall **17.0s / peak RSS 543MB**（legacy 9.75s/490MB，gcc
+        18.0s/366MB）；`DCC_MIR_VERIFY=1` 全量通过。
+    - 门禁：`make test`、`make opt-eq`（0 OPT-DIFF / 0 COMPILE-FAIL）、
+      `cargo clippy --all-targets -- -D warnings` 全绿；disasm/g10 快照更新。
   - 下一步：继续压缩 VdbeExec 剩余的 mov/访存与 32 位值模型冗余扩展，并评估 P3
     默认化门禁（-O2/-O3 默认启用 MIR）。
 

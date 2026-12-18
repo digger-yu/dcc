@@ -385,6 +385,54 @@ fn emit_alu_mem(cg: &mut Codegen, op: AluOp, dst: Reg, mem: &MemOperand) {
     emit(cg, &out);
 }
 
+fn emit_cmp_mem(cg: &mut Codegen, lhs: &Value, mem: &MemOperand, width: u8) {
+    let base = gp_of(mem.base).unwrap_or(RSP);
+    let idx = mem.index.and_then(|(r, s)| gp_of(r).map(|n| (n, s)));
+    let x = idx.map(|(n, _)| n).unwrap_or(0);
+    let mut out = Vec::new();
+    match lhs {
+        Value::Reg(Reg::Phys(PhysReg {
+            class: RegClass::Gp,
+            num: lhs_n,
+        })) => {
+            if width == 2 {
+                out.push(0x66);
+            }
+            push_rex(&mut out, width == 8, *lhs_n, x, base, false);
+            // cmp r, r/m  (0x3B r32/64, r/m; 0x3A r8, r/m; 0x3B with 66 for r16)
+            out.push(if width == 1 { 0x3A } else { 0x3B });
+            push_modrm_mem(&mut out, *lhs_n, base, idx, mem.disp);
+        },
+        Value::Imm(imm) => {
+            // Immediate lhs encodes `cmp imm, r/m`: flags correspond to
+            // `mem cc imm`, which is what the fused CmpSet condition expects.
+            if width == 2 {
+                out.push(0x66);
+            }
+            push_rex(&mut out, width == 8, 0, x, base, false);
+            if width == 1 {
+                out.push(0x80);
+                push_modrm_mem(&mut out, 7, base, idx, mem.disp);
+                out.push(*imm as u8);
+            } else if *imm >= i8::MIN as i64 && *imm <= i8::MAX as i64 {
+                out.push(0x83);
+                push_modrm_mem(&mut out, 7, base, idx, mem.disp);
+                out.push(*imm as i8 as u8);
+            } else {
+                out.push(0x81);
+                push_modrm_mem(&mut out, 7, base, idx, mem.disp);
+                if width == 2 {
+                    out.extend_from_slice(&(*imm as u16).to_le_bytes());
+                } else {
+                    out.extend_from_slice(&(*imm as u32).to_le_bytes());
+                }
+            }
+        },
+        _ => return,
+    }
+    emit(cg, &out);
+}
+
 fn emit_cmp_set_mem(
     cg: &mut Codegen,
     dst: Reg,
@@ -394,23 +442,27 @@ fn emit_cmp_set_mem(
     signed: bool,
     cc_in: Cc,
 ) {
-    let Some(lhs_n) = lhs.reg().and_then(gp_of) else {
-        return;
-    };
-    let base = gp_of(mem.base).unwrap_or(RSP);
-    let idx = mem.index.and_then(|(r, s)| gp_of(r).map(|n| (n, s)));
-    let x = idx.map(|(n, _)| n).unwrap_or(0);
-    let mut out = Vec::new();
-    if width == 2 {
-        out.push(0x66);
-    }
-    push_rex(&mut out, width == 8, lhs_n, x, base, false);
-    // cmp r, r/m  (0x3B r32/64, r/m; 0x38 r8, r/m; 0x3B with 66 prefix for r16)
-    out.push(if width == 1 { 0x3A } else { 0x3B });
-    push_modrm_mem(&mut out, lhs_n, base, idx, mem.disp);
-    emit(cg, &out);
+    emit_cmp_mem(cg, lhs, mem, width);
     let cc = cc_for_cmp(false, signed, cc_in);
     emit_setcc(cg, cc, dst);
+}
+
+#[derive(Clone)]
+enum FusedBranchCmp {
+    Reg {
+        lhs: Value,
+        rhs: Value,
+        width: u8,
+        signed: bool,
+        cc: Cc,
+    },
+    Mem {
+        lhs: Value,
+        mem: MemOperand,
+        width: u8,
+        signed: bool,
+        cc: Cc,
+    },
 }
 
 fn alu_digit(op: AluOp) -> Option<u8> {
@@ -1502,6 +1554,53 @@ fn dwarf_reg_of_gp(n: u8) -> Option<u8> {
     }
 }
 
+fn tail_call_parts(
+    mir: &MirFunction,
+    layout: &FrameLayout,
+    inst: &MirInst,
+    ret_val: &Option<Value>,
+) -> Option<(Option<String>, Option<Reg>)> {
+    if mir.is_variadic
+        || mir.is_noreturn
+        || layout.escaped_frame_addr
+        || (!matches!(mir.ret_ty, Type::Void) && lower::scalar_of(&mir.ret_ty).is_none())
+    {
+        return None;
+    }
+    let MirInstKind::Call {
+        direct,
+        indirect,
+        stack_bytes,
+        ret,
+        ..
+    } = &inst.kind
+    else {
+        return None;
+    };
+    if *stack_bytes != 0 {
+        return None;
+    }
+    let ret_ok = match ret_val {
+        None => true,
+        Some(Value::Reg(Reg::Phys(p))) => ret.as_ref().is_some_and(|r| r == p),
+        _ => false,
+    };
+    let target_ok = direct.is_some()
+        || indirect.is_some_and(|r| {
+            matches!(
+                r,
+                Reg::Phys(p)
+                    if p.class == RegClass::Gp
+                        && matches!(p.num, 0 | 1 | 2 | 6 | 7 | 8 | 9 | 10 | 11)
+            )
+        });
+    if ret_ok && target_ok {
+        Some((direct.clone(), *indirect))
+    } else {
+        None
+    }
+}
+
 fn emit_function_body(
     cg: &mut Codegen,
     mir: &MirFunction,
@@ -1560,20 +1659,82 @@ fn emit_function_body(
                     signed,
                     is_float: false,
                     cc,
-                } if dst == cond => Some((lhs.clone(), rhs.clone(), *width, *signed, *cc)),
+                } if dst == cond => Some(FusedBranchCmp::Reg {
+                    lhs: lhs.clone(),
+                    rhs: rhs.clone(),
+                    width: *width,
+                    signed: *signed,
+                    cc: *cc,
+                }),
+                MirInstKind::CmpSetMem {
+                    dst,
+                    lhs,
+                    mem,
+                    width,
+                    signed,
+                    cc,
+                } if dst == cond => Some(FusedBranchCmp::Mem {
+                    lhs: lhs.clone(),
+                    mem: *mem,
+                    width: *width,
+                    signed: *signed,
+                    cc: *cc,
+                }),
                 _ => None,
             },
             _ => None,
         };
         let inst_len = bb.insts.len();
+        let (tail_call, tail_restore) = match (&bb.term, bb.insts.last()) {
+            (MirTerm::Ret { val, .. }, Some(inst)) if inst_len > 0 => {
+                match tail_call_parts(mir, layout, inst, val) {
+                    Some(tc) => (Some(tc), layout.restore_blocks.contains(&bid)),
+                    None => (None, false),
+                }
+            },
+            (MirTerm::Jmp(t), Some(inst)) if inst_len > 0 => {
+                let mut found = (None, false);
+                if let Some(tb) = mir.blocks.get(*t as usize) {
+                    if tb.insts.is_empty() && layout.prologue_block != Some(*t) {
+                        if let MirTerm::Ret { val: tval, .. } = &tb.term {
+                            let restore_b = layout.restore_blocks.contains(&bid);
+                            let restore_t = layout.restore_blocks.contains(t);
+                            // If only the shared ret block restores, tail-calling
+                            // from here would duplicate its epilogue at every
+                            // predecessor; leave those paths on the shared tail.
+                            if (restore_b || !restore_t)
+                                && layout.restore_blocks.contains(&bid) == restore_b
+                            {
+                                if let Some(tc) = tail_call_parts(mir, layout, inst, tval) {
+                                    found = (Some(tc), restore_b || restore_t);
+                                }
+                            }
+                        }
+                    }
+                }
+                found
+            },
+            _ => (None, false),
+        };
         for (i, inst) in bb.insts.iter().enumerate() {
-            if fused_cmp.is_some() && i + 1 == inst_len {
+            if (fused_cmp.is_some() || tail_call.is_some()) && i + 1 == inst_len {
                 continue;
             }
             emit_inst(cg, mir, layout, inst, bb);
         }
         match &bb.term {
             MirTerm::Jmp(t) => {
+                if let Some((direct, indirect)) = tail_call {
+                    if tail_restore {
+                        emit_epilogue(cg, layout);
+                    }
+                    if let Some(name) = direct {
+                        cg.jmp_external(&name);
+                    } else if let Some(r) = indirect {
+                        emit_indirect_jmp(cg, r);
+                    }
+                    continue;
+                }
                 let restore = layout.restore_blocks.contains(&bid);
                 if restore {
                     emit_epilogue(cg, layout);
@@ -1589,9 +1750,30 @@ fn emit_function_body(
                 let tl = &mir.blocks[*t as usize].label;
                 let fl = &mir.blocks[*f as usize].label;
                 let next = fallthrough_equiv(order_idx);
-                if let Some((lhs, rhs, cwidth, signed, cc)) = fused_cmp.clone() {
-                    let (pcc, pl, pr) = prepare_cmp(cc, lhs, rhs, cwidth, signed);
-                    let _ = emit_cmp_prepared(cg, pl, pr, cwidth);
+                if let Some(fc) = fused_cmp.clone() {
+                    let pcc = match fc {
+                        FusedBranchCmp::Reg {
+                            lhs,
+                            rhs,
+                            width,
+                            signed,
+                            cc,
+                        } => {
+                            let (pcc, pl, pr) = prepare_cmp(cc, lhs, rhs, width, signed);
+                            let _ = emit_cmp_prepared(cg, pl, pr, width);
+                            pcc
+                        },
+                        FusedBranchCmp::Mem {
+                            lhs,
+                            mem,
+                            width,
+                            signed,
+                            cc,
+                        } => {
+                            emit_cmp_mem(cg, &lhs, &mem, width);
+                            cc_for_cmp(false, signed, cc)
+                        },
+                    };
                     if t == f {
                         if next != Some(*t) {
                             cg.jmp_rel32(tl, JumpKind::Jmp);
@@ -1624,6 +1806,17 @@ fn emit_function_body(
                 }
             },
             MirTerm::Ret { val, ret_ty } => {
+                if let Some((direct, indirect)) = tail_call {
+                    if tail_restore {
+                        emit_epilogue(cg, layout);
+                    }
+                    if let Some(name) = direct {
+                        cg.jmp_external(&name);
+                    } else if let Some(r) = indirect {
+                        emit_indirect_jmp(cg, r);
+                    }
+                    continue;
+                }
                 if let Some(v) = val {
                     if let Some(r) = v.reg() {
                         match r {
