@@ -358,14 +358,17 @@ done
     scratch `%xmm6/%xmm7` 也不计入占用，导致第 7/8 个 SSE 实参被 scratch 覆盖；
     同时修复 MIR Bin 结果宽度窄于目标类型时用 64-bit Mov 零扩展而非符号扩展
     （`precision = -1` 曾变成 0x00000000ffffffff）。
+  - `__int128` 标量：把 `Int128/UInt128` SSA 值映射到 16B 栈槽高低 64 位对，
+    实现 128 位 Cast/Mul（32 位分解 mulhi）/Add/Sub/And/Or/Xor/常量移位与窄化
+    Store，并补齐 `__builtin_inf/f` 常量；支持有符号/无符号窄值到 128 位扩展。
   - 新指标（SQLite 3.54.1 `-O2`）：
-    - MIR 静态接受率 **2262/2400 (94.2%) → 2396/2400 (99.83%)**；
-      仅剩 4 个含 `__uint128_t` 的函数（`sqlite3Multiply128`、`powerOfTen`、
-      `sqlite3Fp10Convert2`、`sqlite3FpDecode`）安全回退 legacy；
-    - `.text` 1,467,438 → **1,442,478 B**；VdbeExec 等旧函数保持，新增 MIR 覆盖
+    - MIR 静态接受率 **2262/2400 (94.2%) → 2396/2400 → 2400/2400 (100%)**；
+      SQLite 全量函数全部进入 MIR，无 legacy fallback；
+    - `.text` 1,467,438 → 1,442,434 B；VdbeExec 等旧函数保持，新增 MIR 覆盖
       的函数不再落入 legacy 低质量路径；
     - `main` 与四档验证哈希保持 `23674002 573a4409...` / `65386787 199446be...`，
-      `DCC_MIR_VERIFY=1` 全量编译通过；新增 stage-d MIR 语义回归用例；
+      `DCC_MIR_VERIFY=1` 全量编译通过；新增 stage-d MIR 聚合/变参/转换/`__uint128_t`
+      语义回归用例；
     - 门禁：`make test`、`make opt-eq`（0 OPT-DIFF / 0 COMPILE-FAIL）、`cargo clippy --all-targets -- -D warnings` 全绿；disasm/g10 快照已更新。
 - 下一步：继续压缩 VdbeExec 指令数（mov 热点/32 位值模型/identity LEA 折叠与栈槽访存融合），
   再评估 P3 默认化门禁。

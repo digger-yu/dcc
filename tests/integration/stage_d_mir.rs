@@ -132,3 +132,48 @@ int main(void) {
         &[("DCC_MIR", "1")],
     );
 }
+
+#[test]
+fn mir_stage_d_uint128_ops() {
+    const SRC: &str = r#"
+#include <stdio.h>
+typedef unsigned long long u64;
+typedef unsigned int u32;
+typedef __uint128_t u128;
+
+static u64 mul128(u64 a, u64 b, u64 *pLo) {
+    u128 r = (u128)a * b;
+    *pLo = (u64)r;
+    return (u64)(r >> 64);
+}
+
+static u64 mul160(u64 a, u32 aLo, u64 b, u32 *pLo) {
+    u128 r = (u128)a * b;
+    r += ((u128)aLo * b) >> 32;
+    *pLo = (u32)((r >> 32) & 0xffffffffu);
+    return (u64)(r >> 64);
+}
+
+static void check(u64 a, u64 b) {
+    u64 lo;
+    u64 hi = mul128(a, b, &lo);
+    u32 p;
+    u64 h = mul160(a, (u32)a, b, &p);
+    printf("%llu %llu %llu %llu %u %llu\n", a, b, lo, hi, p, h);
+}
+
+int main(void) {
+    check(0x123456789abcdef0ULL, 0xfedcba9876543210ULL);
+    check(0xffffffffffffffffULL, 0xffffffffffffffffULL);
+    check(0x8000000000000000ULL, 0x8000000000000000ULL);
+    check(0x00000000ffffffffULL, 0x0000000000000000ULL);
+    return 0;
+}
+"#;
+    assert_all_levels_match_gcc_env(
+        "stage-d-mir-uint128",
+        SRC,
+        "MIR __uint128_t 乘/加/移位低位语义错误",
+        &[("DCC_MIR", "1")],
+    );
+}
