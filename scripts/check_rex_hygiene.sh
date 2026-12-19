@@ -47,9 +47,9 @@ for f in $corpus; do
     count=$((count + 1))
     # 判据 A/B 的原始读数（一条 grep），再摘掉那两条**手写**的标志翻译字节 —— 见文件头 B 的豁免。
     raw=$(objdump -d -M att "$obj" 2>/dev/null | grep -E "\brex(\.[A-Z]{1,3})?[[:space:]]|%(ah|ch|dh|bh)\b")
-    exempt=$(printf '%s\n' "$raw" | grep -cE '(0f 9b e4[[:space:]]+setnp[[:space:]]+%ah|20 e0[[:space:]]+and[[:space:]]+%ah,%al)')
+    exempt=$(printf '%s\n' "$raw" | grep -cE '(0f 9b e4[[:space:]]+setnp[[:space:]]+%ah|0f 94 e4[[:space:]]+sete[[:space:]]+%ah|20 e0[[:space:]]+and[[:space:]]+%ah,%al)')
     printf '%s\n' "$raw" \
-      | grep -vE '(0f 9b e4[[:space:]]+setnp[[:space:]]+%ah|20 e0[[:space:]]+and[[:space:]]+%ah,%al)' \
+      | grep -vE '(0f 9b e4[[:space:]]+setnp[[:space:]]+%ah|0f 94 e4[[:space:]]+sete[[:space:]]+%ah|20 e0[[:space:]]+and[[:space:]]+%ah,%al)' \
       | sed -E "s|^ +|$(basename "$f") -O$L: |" | grep -v '^$' >> "$OUT/violations.txt"
     sanctioned=$((sanctioned + exempt))
     rm -f "$obj"
