@@ -1942,6 +1942,373 @@ fn fold_single_use_frame_addrs(mir: &mut MirFunction, slot_offsets: &[i64]) {
     }
 }
 
+/// Number of GP physical registers tracked by [`CopyMap`].
+const COPY_NGP: usize = 16;
+/// Marker bit in a [`CopyMap`] entry: the copied value is 32-bit, i.e. the
+/// destination holds the zero-extension of the source.
+const COPY_NARROW: u16 = 0x100;
+
+/// Must-copy fact per GP physical register: `e[k]` is `0` when nothing is
+/// known, otherwise `(target + 1) | COPY_NARROW`.  Entries are normalized:
+/// targets are roots (never keys themselves), so a lookup is one step.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct CopyMap {
+    e: [u16; COPY_NGP],
+}
+
+impl CopyMap {
+    fn get(&self, id: usize) -> Option<(usize, u8)> {
+        let v = *self.e.get(id)?;
+        if v == 0 {
+            return None;
+        }
+        let t = (v & 0xff) as usize - 1;
+        let w = if v & COPY_NARROW != 0 { 4 } else { 8 };
+        Some((t, w))
+    }
+
+    /// Follow a copy chain, keeping the narrowest width seen: a 32-bit copy
+    /// only guarantees the low 32 bits even if its source was copied widely.
+    fn resolve(&self, id: usize) -> (usize, u8) {
+        let (mut cur, mut w) = (id, 8u8);
+        for _ in 0..COPY_NGP {
+            match self.get(cur) {
+                Some((t, cw)) => {
+                    w = w.min(cw);
+                    cur = t;
+                },
+                None => break,
+            }
+        }
+        (cur, w)
+    }
+
+    /// Drop every fact that mentions `id`, as a key or as a target: once the
+    /// register is redefined neither side of a copy is valid any more.
+    fn kill(&mut self, id: usize) {
+        for e in &mut self.e {
+            if *e != 0 && (*e & 0xff) as usize - 1 == id {
+                *e = 0;
+            }
+        }
+        self.e[id] = 0;
+    }
+
+    fn set(&mut self, key: usize, target: usize, width: u8) {
+        if key == target {
+            return;
+        }
+        let mut v = target as u16 + 1;
+        if width <= 4 {
+            v |= COPY_NARROW;
+        }
+        self.e[key] = v;
+    }
+
+    fn intersect(&self, other: &Self) -> Self {
+        let mut out = Self::default();
+        for i in 0..COPY_NGP {
+            let (a, b) = (self.e[i], other.e[i]);
+            if a == 0 || b == 0 || (a & 0xff) != (b & 0xff) {
+                continue;
+            }
+            // Same target on both paths; the narrower path still guarantees
+            // its low bits, so keep the narrow marker if either side has it.
+            out.e[i] = (a & 0xff) | ((a | b) & COPY_NARROW);
+        }
+        out
+    }
+}
+
+/// The copy shape of an instruction, if it is one: `dst = src` at a width that
+/// can be tracked.  8/16-bit moves are excluded because they preserve the
+/// upper bits of the destination.
+fn copy_shape(kind: &MirInstKind) -> Option<(PhysReg, PhysReg, u8)> {
+    let (d, s, w) = match kind {
+        MirInstKind::Mov {
+            dst: Reg::Phys(d),
+            src: Value::Reg(Reg::Phys(s)),
+            width,
+        } => (*d, *s, *width),
+        MirInstKind::Lea {
+            dst: Reg::Phys(d),
+            base: Reg::Phys(s),
+            index: None,
+            disp: 0,
+            width,
+        } => (*d, *s, *width),
+        _ => return None,
+    };
+    if d.class != RegClass::Gp || s.class != RegClass::Gp || !matches!(w, 4 | 8) {
+        return None;
+    }
+    // %rsp changes implicitly at calls and %r13 is the frame base; neither is
+    // ever a copy target.
+    if d.num == 4 || d.num == 13 || s.num == 4 {
+        return None;
+    }
+    Some((d, s, w))
+}
+
+/// Destination of a copy whose write is narrower than the register, i.e. a
+/// 32-bit `mov`/`lea` that zero-extends.  Such an instruction is not a no-op
+/// even when source and destination coincide, so a rewrite must never turn it
+/// into a self-copy: the emitter would drop it and lose the zero-extension.
+fn narrow_copy_dst(kind: &MirInstKind) -> Option<PhysReg> {
+    let d = match kind {
+        MirInstKind::Mov {
+            dst: Reg::Phys(d),
+            width: 4,
+            ..
+        }
+        | MirInstKind::Lea {
+            dst: Reg::Phys(d),
+            width: 4,
+            ..
+        } => *d,
+        _ => return None,
+    };
+    (d.class == RegClass::Gp).then_some(d)
+}
+
+/// Rewrite the read slots of `kind` through `state`.  Two sweeps are needed
+/// because each tracked copy carries its own width: wide copies may feed any
+/// read, narrow (32-bit) copies only reads of at most 32 bits.
+fn rewrite_uses(kind: &mut MirInstKind, state: &CopyMap) {
+    let forbid = narrow_copy_dst(kind);
+    for maxw in [8u8, 4u8] {
+        map_use_regs_in_kind(kind, maxw, &mut |r| {
+            let Reg::Phys(p) = *r else { return };
+            if p.class != RegClass::Gp {
+                return;
+            }
+            if let Some((t, w)) = state.get(p.num as usize) {
+                if w >= maxw && forbid != Some(PhysReg::gp(t as u8)) {
+                    *r = Reg::Phys(PhysReg::gp(t as u8));
+                }
+            }
+        });
+    }
+}
+
+fn rewrite_term_uses(term: &mut MirTerm, state: &CopyMap) {
+    for maxw in [8u8, 4u8] {
+        map_use_regs_in_term(term, maxw, &mut |r| {
+            let Reg::Phys(p) = *r else { return };
+            if p.class != RegClass::Gp {
+                return;
+            }
+            if let Some((t, w)) = state.get(p.num as usize) {
+                if w >= maxw {
+                    *r = Reg::Phys(PhysReg::gp(t as u8));
+                }
+            }
+        });
+    }
+}
+
+/// Kills every copy fact that mentions a register defined by `kind`, then
+/// records the fact created by a copy instruction.
+fn step_state(kind: &MirInstKind, state: &mut CopyMap) {
+    visit_def_regs(kind, &mut |r| {
+        if let Reg::Phys(p) = r {
+            if p.class == RegClass::Gp {
+                state.kill(p.num as usize);
+            }
+        }
+    });
+    if let Some((d, s, w)) = copy_shape(kind) {
+        let (t, tw) = state.resolve(s.num as usize);
+        state.set(d.num as usize, t, w.min(tw));
+    }
+}
+
+/// Transfer function used by the dataflow phase: facts at block exit.
+fn copy_transfer(bb: &MirBlock, state: &mut CopyMap) {
+    for inst in &bb.insts {
+        step_state(&inst.kind, state);
+    }
+}
+
+/// Physical-register liveness (one u64 per instruction position holds 32 GP +
+/// XMM registers).  Returns live-after per instruction.
+fn phys_live_after(mir: &MirFunction) -> Vec<Vec<u64>> {
+    let n = mir.blocks.len();
+    let mut inst_masks: Vec<Vec<(u64, u64)>> = Vec::with_capacity(n);
+    let mut block_use = vec![0u64; n];
+    let mut block_def = vec![0u64; n];
+    let mut term_use = vec![0u64; n];
+    for bid in 0..n {
+        let bb = &mir.blocks[bid];
+        let mut defined = 0u64;
+        let mut used = 0u64;
+        let mut masks = Vec::with_capacity(bb.insts.len());
+        for inst in &bb.insts {
+            let (u, d) = super::regalloc::inst_uses_defs(mir, inst);
+            let mut um = 0u64;
+            let mut dm = 0u64;
+            for r in &u {
+                if let Some(bit) = phys_reg_bit(*r) {
+                    um |= bit;
+                    if defined & bit == 0 {
+                        used |= bit;
+                    }
+                }
+            }
+            for r in &d {
+                if let Some(bit) = phys_reg_bit(*r) {
+                    dm |= bit;
+                }
+            }
+            defined |= dm;
+            masks.push((um, dm));
+        }
+        let mut tu = Vec::new();
+        super::regalloc::term_uses(&bb.term, &mut tu);
+        let mut tm = 0u64;
+        for r in tu {
+            if let Some(bit) = phys_reg_bit(r) {
+                tm |= bit;
+                if defined & bit == 0 {
+                    used |= bit;
+                }
+            }
+        }
+        inst_masks.push(masks);
+        block_use[bid] = used;
+        block_def[bid] = defined;
+        term_use[bid] = tm;
+    }
+    let mut live_in = vec![0u64; n];
+    let mut live_out = vec![0u64; n];
+    loop {
+        let mut changed = false;
+        for bid in (0..n).rev() {
+            let mut out = 0u64;
+            for s in mir.succs(bid as u32) {
+                if let Some(&lin) = live_in.get(s as usize) {
+                    out |= lin;
+                }
+            }
+            let lin = block_use[bid] | (out & !block_def[bid]);
+            if out != live_out[bid] || lin != live_in[bid] {
+                live_out[bid] = out;
+                live_in[bid] = lin;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut after = Vec::with_capacity(n);
+    for bid in 0..n {
+        let len = mir.blocks[bid].insts.len();
+        let mut a = vec![0u64; len];
+        let mut live = live_out[bid] | term_use[bid];
+        for idx in (0..len).rev() {
+            a[idx] = live;
+            let (um, dm) = inst_masks[bid][idx];
+            live = (live & !dm) | um;
+        }
+        after.push(a);
+    }
+    after
+}
+
+/// Post-RA copy propagation and dead copy elimination.
+///
+/// After allocation a `mov d, s` between two physical registers means the
+/// allocator could not coalesce `d` into `s`.  As long as `d` still holds the
+/// value of `s` -- neither register is redefined and no call clobbers one of
+/// them -- every read of `d` can read `s` instead, which makes the copy dead.
+///
+/// The analysis is a forward must-copy dataflow over the machine CFG: a fact
+/// is available at a block entry only if every predecessor agrees on it.
+/// 32-bit copies are tracked separately from 64-bit ones because a 32-bit
+/// write zero-extends: such a copy may feed reads of at most 32 bits, never a
+/// 64-bit address or argument read.  Only GP registers participate; XMM moves
+/// are left alone because their width semantics depend on the encoded scalar
+/// form.
+fn copy_propagate_post_ra(mir: &mut MirFunction) {
+    let nblocks = mir.blocks.len();
+    if nblocks == 0 {
+        return;
+    }
+    if !mir
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| copy_shape(&i.kind).is_some()))
+    {
+        return;
+    }
+    // Must-analysis to fixpoint.  `None` is the top element (no information
+    // yet); maps only ever lose entries, so the iteration terminates quickly.
+    let mut in_state: Vec<Option<CopyMap>> = vec![None; nblocks];
+    if (mir.entry as usize) < nblocks {
+        in_state[mir.entry as usize] = Some(CopyMap::default());
+    }
+    // Maps only lose entries, so the iteration terminates; the round bound is
+    // a compile-time guard.  Bailing out without applying anything keeps the
+    // pass sound if it were ever hit: an unconverged map is still optimistic.
+    let mut rounds = 0;
+    loop {
+        let mut changed = false;
+        for bid in 0..nblocks {
+            let Some(entry) = in_state[bid] else { continue };
+            let mut out = entry;
+            copy_transfer(&mir.blocks[bid], &mut out);
+            for s in mir.succs(bid as u32) {
+                let si = s as usize;
+                let merged = match in_state.get(si) {
+                    Some(Some(cur)) => cur.intersect(&out),
+                    _ => out,
+                };
+                if in_state.get(si) != Some(&Some(merged)) {
+                    if let Some(slot) = in_state.get_mut(si) {
+                        *slot = Some(merged);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+        rounds += 1;
+        if rounds >= 64 {
+            return;
+        }
+    }
+    // Apply the rewrites.
+    for bid in 0..nblocks {
+        let mut state = in_state[bid].unwrap_or_default();
+        for inst in &mut mir.blocks[bid].insts {
+            rewrite_uses(&mut inst.kind, &state);
+            step_state(&inst.kind, &mut state);
+        }
+        rewrite_term_uses(&mut mir.blocks[bid].term, &state);
+    }
+    // Dead copy elimination: a copy whose destination is not live afterwards
+    // has no observable effect.
+    let after = phys_live_after(mir);
+    for (bid, bb) in mir.blocks.iter_mut().enumerate() {
+        for (idx, inst) in bb.insts.iter_mut().enumerate() {
+            let dead = match copy_shape(&inst.kind) {
+                Some((d, s, _)) => {
+                    let bit = phys_reg_bit(Reg::Phys(d)).unwrap_or(0);
+                    d == s || (bit != 0 && after[bid].get(idx).is_none_or(|a| a & bit == 0))
+                },
+                None => false,
+            };
+            if dead {
+                inst.kind = MirInstKind::Nop;
+            }
+        }
+        bb.insts.retain(|i| !matches!(i.kind, MirInstKind::Nop));
+    }
+}
+
 /// Forward stores to private frame slots into subsequent loads in the same
 /// block and drop stores to local slots that are never read or escaped.
 /// This mostly cleans up local temporaries created by inlined memcpy/memset
@@ -2351,6 +2718,9 @@ pub(crate) fn prepare(
     }
     strip_redundant_converts(mir);
     strip_post_ra_noops(mir);
+    // Run copy propagation before the callee-saved register set is collected:
+    // the set must describe the final code, not a version with extra copies.
+    copy_propagate_post_ra(mir);
     let total_spill_slots = next_spill_slot as usize;
     let used_phys = collect_phys_used(mir);
     let mut saved_nums: Vec<u8> = Vec::new();
@@ -2706,4 +3076,205 @@ pub(crate) fn prepare(
         emit_order,
         escaped_frame_addr,
     })
+}
+
+#[cfg(test)]
+mod copy_prop_tests {
+    use super::*;
+    use crate::ast::Type;
+
+    fn sp() -> Span {
+        Span::point("copy_prop_test.c", 1, 1)
+    }
+
+    fn func(blocks: Vec<MirBlock>) -> MirFunction {
+        let mut f = MirFunction::new("t".to_string(), Type::Void, Vec::new(), false);
+        f.blocks = blocks;
+        f.entry = 0;
+        f
+    }
+
+    fn block(id: u32, insts: Vec<MirInstKind>, term: MirTerm) -> MirBlock {
+        let mut b = MirBlock::new(id, format!("bb{id}"), format!(".L{id}"));
+        b.insts = insts.into_iter().map(|k| MirInst::new(k, sp())).collect();
+        b.term = term;
+        b
+    }
+
+    fn ret() -> MirTerm {
+        MirTerm::Ret {
+            val: None,
+            ret_ty: Type::Void,
+        }
+    }
+
+    fn mov(d: u8, s: u8, width: u8) -> MirInstKind {
+        MirInstKind::Mov {
+            dst: Reg::Phys(PhysReg::gp(d)),
+            src: Value::Reg(Reg::Phys(PhysReg::gp(s))),
+            width,
+        }
+    }
+
+    fn alu(d: u8, s: u8, width: u8) -> MirInstKind {
+        MirInstKind::Alu {
+            op: AluOp::Add,
+            dst: Reg::Phys(PhysReg::gp(d)),
+            src: Value::Reg(Reg::Phys(PhysReg::gp(s))),
+            width,
+        }
+    }
+
+    /// Source register of the first `Alu` in block `bid`.
+    fn alu_src(f: &MirFunction, bid: usize) -> Reg {
+        for inst in &f.blocks[bid].insts {
+            if let MirInstKind::Alu {
+                src: Value::Reg(r), ..
+            } = &inst.kind
+            {
+                return *r;
+            }
+        }
+        panic!("no Alu in block {bid}: {:?}", f.blocks[bid].insts)
+    }
+
+    fn count_copies(f: &MirFunction) -> usize {
+        f.blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| copy_shape(&i.kind).is_some())
+            .count()
+    }
+
+    #[test]
+    fn wide_copy_feeds_use_and_dies() {
+        // rbx = rax; rcx += rbx  ==>  rcx += rax, copy removed.
+        let mut f = func(vec![block(0, vec![mov(3, 0, 8), alu(1, 3, 8)], ret())]);
+        copy_propagate_post_ra(&mut f);
+        assert_eq!(count_copies(&f), 0, "dead copy not removed: {:?}", f.blocks[0].insts);
+        assert_eq!(alu_src(&f, 0), Reg::Phys(PhysReg::gp(0)));
+    }
+
+    #[test]
+    fn narrow_copy_does_not_feed_64bit_address() {
+        // movl eax, ebx; rcx = [rbx]  ==>  base must stay rbx (upper bits!).
+        let mut f = func(vec![block(
+            0,
+            vec![
+                mov(3, 0, 4),
+                MirInstKind::Load {
+                    dst: Reg::Phys(PhysReg::gp(1)),
+                    base: Reg::Phys(PhysReg::gp(3)),
+                    index: None,
+                    disp: 0,
+                    width: 8,
+                    signed: false,
+                },
+            ],
+            ret(),
+        )]);
+        copy_propagate_post_ra(&mut f);
+        match &f.blocks[0].insts.last().unwrap().kind {
+            MirInstKind::Load { base, .. } => {
+                assert_eq!(
+                    *base,
+                    Reg::Phys(PhysReg::gp(3)),
+                    "32-bit copy leaked into a 64-bit address"
+                )
+            },
+            other => panic!("expected Load, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn narrow_copy_feeds_narrow_use() {
+        // movl eax, ebx; ecx += ebx (32-bit)  ==>  ecx += eax.
+        let mut f = func(vec![block(0, vec![mov(3, 0, 4), alu(1, 3, 4)], ret())]);
+        copy_propagate_post_ra(&mut f);
+        assert_eq!(alu_src(&f, 0), Reg::Phys(PhysReg::gp(0)));
+    }
+
+    #[test]
+    fn call_clobber_kills_copy() {
+        // rbx = rax; call (clobbers rax); rcx += rbx  ==>  must not read rax.
+        let call = MirInstKind::Call {
+            direct: None,
+            indirect: None,
+            args: Vec::new(),
+            stack_bytes: 0,
+            ret: Some(PhysReg::gp(0)),
+            clobbers: vec![PhysReg::gp(0), PhysReg::gp(1)],
+            sse_vararg_count: 0,
+        };
+        let mut f = func(vec![block(0, vec![mov(3, 0, 8), call, alu(1, 3, 8)], ret())]);
+        copy_propagate_post_ra(&mut f);
+        assert_eq!(alu_src(&f, 0), Reg::Phys(PhysReg::gp(3)));
+    }
+
+    #[test]
+    fn join_keeps_only_agreed_copies() {
+        // bb0: rbx = rax; if (rdx) goto bb1 else bb2
+        // bb1: rbx = rcx; goto bb2
+        // bb2: rsi += rbx  ==>  cannot pick either source.
+        let entry = block(
+            0,
+            vec![mov(3, 0, 8)],
+            MirTerm::Branch {
+                cond: Reg::Phys(PhysReg::gp(2)),
+                width: 8,
+                t: 1,
+                f: 2,
+            },
+        );
+        let b1 = block(1, vec![mov(3, 1, 8)], MirTerm::Jmp(2));
+        let b2 = block(2, vec![alu(6, 3, 8)], ret());
+        let mut f = func(vec![entry, b1, b2]);
+        copy_propagate_post_ra(&mut f);
+        assert_eq!(alu_src(&f, 2), Reg::Phys(PhysReg::gp(3)));
+    }
+
+    #[test]
+    fn join_propagates_agreed_copy() {
+        // Both predecessors establish rbx = rax, so bb2 may read rax.
+        let entry = block(
+            0,
+            vec![mov(3, 0, 8)],
+            MirTerm::Branch {
+                cond: Reg::Phys(PhysReg::gp(2)),
+                width: 8,
+                t: 1,
+                f: 2,
+            },
+        );
+        let b1 = block(1, vec![mov(3, 0, 8)], MirTerm::Jmp(2));
+        let b2 = block(2, vec![alu(6, 3, 8)], ret());
+        let mut f = func(vec![entry, b1, b2]);
+        copy_propagate_post_ra(&mut f);
+        assert_eq!(alu_src(&f, 2), Reg::Phys(PhysReg::gp(0)));
+    }
+
+    #[test]
+    fn narrow_copy_never_becomes_self_copy() {
+        // movl eax, ebx; movl ebx, eax; rcx += rax (64-bit)
+        // The middle move must not become `movl eax, eax`: the emitter drops
+        // self-moves, which would lose the zero-extension the 64-bit read
+        // relies on.
+        let mut f = func(vec![block(
+            0,
+            vec![mov(3, 0, 4), mov(0, 3, 4), alu(1, 0, 8)],
+            ret(),
+        )]);
+        copy_propagate_post_ra(&mut f);
+        match &f.blocks[0].insts[1].kind {
+            MirInstKind::Mov {
+                dst: Reg::Phys(d),
+                src: Value::Reg(Reg::Phys(s)),
+                ..
+            } => {
+                assert_ne!(*d, *s, "narrow copy turned into a droppable self-move");
+                assert_eq!(*s, PhysReg::gp(3));
+            },
+            other => panic!("expected Mov, got {other:?}"),
+        }
+    }
 }

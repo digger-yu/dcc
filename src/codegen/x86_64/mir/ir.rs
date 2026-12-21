@@ -1248,6 +1248,282 @@ pub(crate) fn replace_reg_in_kind(kind: &mut MirInstKind, old: Reg, new: Reg) {
     });
 }
 
+/// Map the *read* operands of an instruction, leaving definitions and
+/// two-address tied operands alone.
+///
+/// `map_regs_in_kind` deliberately rewrites every register slot, which is what
+/// rename passes want.  Copy propagation instead needs to redirect a value
+/// *use* to a different register while keeping the definition site fixed.
+/// Two-address instructions (`Alu`, `Shift`, `AluMem`, ...) read their
+/// destination as their first operand; those slots cannot be redirected
+/// independently of the write, so they are not mapped here.
+///
+/// `max_width` is the width of the value being substituted.  A slot is only
+/// mapped when the instruction reads it at a width that fits: a 32-bit copy
+/// zero-extends into the 64-bit register, so it can feed 8/16/32-bit reads but
+/// never a 64-bit read (address formation always reads the full register).
+/// Call argument registers and other ABI-fixed roles are never mapped.
+pub(crate) fn map_use_regs_in_kind(
+    kind: &mut MirInstKind,
+    max_width: u8,
+    map: &mut dyn FnMut(&mut Reg),
+) {
+    fn r(x: &mut Reg, map: &mut dyn FnMut(&mut Reg)) {
+        map(x);
+    }
+    fn v(x: &mut Value, map: &mut dyn FnMut(&mut Reg)) {
+        if let Value::Reg(reg) = x {
+            map(reg);
+        }
+    }
+    fn addr(
+        base: &mut Reg,
+        index: &mut Option<(Reg, u8)>,
+        max_width: u8,
+        map: &mut dyn FnMut(&mut Reg),
+    ) {
+        if max_width < 8 {
+            return;
+        }
+        r(base, map);
+        if let Some((i, _)) = index.as_mut() {
+            r(i, map);
+        }
+    }
+    use MirInstKind::*;
+    match kind {
+        Mov { src, width, .. } => {
+            if *width <= max_width {
+                v(src, map);
+            }
+        },
+        AddrOf { .. }
+        | StringAddr { .. }
+        | FrameAddr { .. }
+        | FloatConst { .. }
+        | Unary { .. }
+        | FloatNeg { .. }
+        | Bswap { .. }
+        | FloatAbs { .. }
+        | FloatRound { .. }
+        | BitScan { .. }
+        | SetRdxSign { .. }
+        | SpillLoad { .. }
+        | Select { .. }
+        | Fence
+        | Nop => {},
+        Lea { base, index, .. } => addr(base, index, max_width, map),
+        Load { base, index, .. } => addr(base, index, max_width, map),
+        Store {
+            base,
+            index,
+            src,
+            width,
+            ..
+        } => {
+            addr(base, index, max_width, map);
+            if *width <= max_width {
+                v(src, map);
+            }
+        },
+        AluMem { mem, .. } => addr(&mut mem.base, &mut mem.index, max_width, map),
+        CmpSetMem {
+            lhs, mem, width, ..
+        } => {
+            addr(&mut mem.base, &mut mem.index, max_width, map);
+            if *width <= max_width {
+                v(lhs, map);
+            }
+        },
+        CmovMem {
+            cond,
+            cond_width,
+            mem,
+            else_,
+            width,
+            ..
+        } => {
+            addr(&mut mem.base, &mut mem.index, max_width, map);
+            if *cond_width <= max_width {
+                v(cond, map);
+            }
+            if *width <= max_width {
+                v(else_, map);
+            }
+        },
+        Alu { src, width, .. } | Imul { src, width, .. } => {
+            if *width <= max_width {
+                v(src, map);
+            }
+        },
+        Shift { .. } | FloatAlu { .. } => {},
+        OverflowOp { lhs, rhs, .. } => {
+            v(lhs, map);
+            v(rhs, map);
+        },
+        Div { divisor, width, .. } => {
+            if *width <= max_width {
+                r(divisor, map);
+            }
+        },
+        CmpSet {
+            lhs, rhs, width, ..
+        } => {
+            if *width <= max_width {
+                v(lhs, map);
+                v(rhs, map);
+            }
+        },
+        Convert { src, from, .. } => {
+            if from.width <= max_width {
+                v(src, map);
+            }
+        },
+        Cmov {
+            cond,
+            cond_width,
+            then_,
+            else_,
+            width,
+            ..
+        } => {
+            if *cond_width <= max_width {
+                v(cond, map);
+            }
+            if *width <= max_width {
+                v(then_, map);
+                v(else_, map);
+            }
+        },
+        CmovCmp {
+            lhs,
+            rhs,
+            cmp_width,
+            then_,
+            else_,
+            width,
+            ..
+        } => {
+            if *cmp_width <= max_width {
+                v(lhs, map);
+                v(rhs, map);
+            }
+            if *width <= max_width {
+                v(then_, map);
+                v(else_, map);
+            }
+        },
+        CallRaw { .. } => {},
+        Call { indirect, .. } => {
+            if max_width >= 8 {
+                if let Some(i) = indirect.as_mut() {
+                    r(i, map);
+                }
+            }
+        },
+        StoreOutgoing { src, width, .. } | SpillStore { src, width, .. } => {
+            if *width <= max_width {
+                v(src, map);
+            }
+        },
+    }
+}
+
+/// Visit the *written* operands of an instruction, including implicit ABI
+/// definitions (call clobbers and return register, `div`'s `rax:rdx` pair).
+/// Consumers use this to invalidate facts that mention a register after it is
+/// redefined; the instruction itself is not modified.
+pub(crate) fn visit_def_regs(kind: &MirInstKind, f: &mut dyn FnMut(Reg)) {
+    use MirInstKind::*;
+    match kind {
+        Mov { dst, .. }
+        | AddrOf { dst, .. }
+        | StringAddr { dst, .. }
+        | FrameAddr { dst, .. }
+        | FloatConst { dst, .. }
+        | Lea { dst, .. }
+        | Load { dst, .. }
+        | Convert { dst, .. }
+        | CmpSet { dst, .. }
+        | CmpSetMem { dst, .. }
+        | CmovMem { dst, .. }
+        | Alu { dst, .. }
+        | AluMem { dst, .. }
+        | Imul { dst, .. }
+        | Shift { dst, .. }
+        | Unary { dst, .. }
+        | FloatAlu { dst, .. }
+        | FloatNeg { dst, .. }
+        | Bswap { dst, .. }
+        | BitScan { dst, .. }
+        | FloatAbs { dst, .. }
+        | FloatRound { dst, .. }
+        | Cmov { dst, .. }
+        | CmovCmp { dst, .. }
+        | Select { dst, .. }
+        | SpillLoad { dst, .. } => f(*dst),
+        OverflowOp {
+            result, overflow, ..
+        } => {
+            f(*result);
+            f(*overflow);
+        },
+        Div { .. } => {
+            f(Reg::Phys(PhysReg::gp(0)));
+            f(Reg::Phys(PhysReg::gp(2)));
+        },
+        SetRdxSign { .. } => f(Reg::Phys(PhysReg::gp(2))),
+        Call { ret, clobbers, .. } => {
+            for c in clobbers {
+                f(Reg::Phys(*c));
+            }
+            if let Some(rr) = ret {
+                f(Reg::Phys(*rr));
+            }
+        },
+        CallRaw { dst, .. } => {
+            if let Some(d) = dst {
+                f(*d);
+            }
+        },
+        Store { .. } | StoreOutgoing { .. } | SpillStore { .. } | Fence | Nop => {},
+    }
+}
+
+/// Read-operand mapping for a block terminator; see `map_use_regs_in_kind` for
+/// the meaning of `max_width`.
+pub(crate) fn map_use_regs_in_term(
+    term: &mut MirTerm,
+    max_width: u8,
+    map: &mut dyn FnMut(&mut Reg),
+) {
+    fn v(x: &mut Value, map: &mut dyn FnMut(&mut Reg)) {
+        if let Value::Reg(reg) = x {
+            map(reg);
+        }
+    }
+    match term {
+        MirTerm::Jmp(_) | MirTerm::Unreachable => {},
+        MirTerm::Branch { cond, width, .. } => {
+            if *width <= max_width {
+                map(cond);
+            }
+        },
+        MirTerm::Ret { val, .. } => {
+            if max_width >= 8 {
+                if let Some(val) = val.as_mut() {
+                    v(val, map);
+                }
+            }
+        },
+        MirTerm::IndirectJump { target, .. } => {
+            if max_width >= 8 {
+                map(target);
+            }
+        },
+    }
+}
+
 /// Compare condition code for ordered/unsigned/signed predicates.
 pub fn cc_for_cmp(is_float: bool, signed: bool, cc: Cc) -> Cc {
     if is_float {

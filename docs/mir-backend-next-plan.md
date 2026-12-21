@@ -513,6 +513,24 @@ done
       0 COMPILE-FAIL；`make test` 6281 项全绿；SQLite `DCC_MIR_VERIFY=1`
       2400 函数全通过；`cargo clippy --all-targets -- -D warnings` 全绿；
       disasm/g10 快照通过。
+  - P3 第十批：**post-RA 拷贝传播与死拷贝消除**
+    - `frame.rs` 新增 `copy_propagate_post_ra`：分配之后，`Mov d, s`（以及
+      `lea 0(s), d`）只要 `d` 仍持有 `s` 的值，后续读取就改读 `s`。分析是机器 CFG
+      上的前向 must-copy 数据流（只有全部前驱一致时事实才在块入口成立），任何定义
+      点都使相关事实失效，包括 `Call` 的 clobbers/返回寄存器与 `div` 的 `rax:rdx`。
+    - 32 位拷贝单独建模：`movl` 会零扩展，因此它只能喂宽度 ≤32 的读取，绝不进入
+      64 位地址或实参读取；也绝不把窄拷贝改写成自复制（发射器会丢弃自复制，从而
+      丢掉零扩展）。
+    - 数据流收敛后，按物理寄存器活性删除目的寄存器已死的拷贝（`Nop` 清理）。
+    - 新指标（SQLite 3.54.1 `-O2`，本树 objdump 静态计数，同机 A/B）：
+      - `.text` 1,110,239 → **1,089,498 B**（−20,741）；
+      - 静态指令总数 265,936 → **260,623**（−5,313）；
+      - reg→reg mov 49,558 → **44,224**（−10.8%）；
+      - VdbeExec 指令数 9,354 → **9,175**；其中 reg→reg mov 1,759 → **1,587**；
+      - `--verify main` 验证哈希保持 `23674002 573a4409...`。
+    - 门禁：`make test` 6297 项全绿、`make opt-eq`（0 OPT-DIFF / 0 COMPILE-FAIL）、
+      `cargo clippy --all-targets -- -D warnings` 全绿；`va_arg_simple`/`pr28982a`
+      disasm 快照在 gcc 语义对照确认后重录。
   - 下一步：继续压缩 VdbeExec 剩余的 mov/访存与 32 位值模型冗余扩展，并评估 P3
     默认化门禁（-O2/-O3 默认启用 MIR）。
 

@@ -251,6 +251,17 @@ int main(void){ struct P p = mk(10); char b[16]; memset(b, 0, sizeof b);
     );
 
     // 两臂指令条数必须一字不变（体量档只改编码）。
+    // 注意：`DCC_IMM32_SHORT_MOV` 属于 legacy 旋钮（emit.rs 的 legacy_knob_set），
+    // 所以门关臂跑的是 legacy 后端，而另一臂在 -O2 默认走 MIR 后端。跨后端的
+    // 条数相等不是不变式（MIR 的拷贝消除会合法地少一条），「纯体量交换」只能在
+    // 同一个后端内验证，因此这里再编一份 legacy 的门开臂来对比。
+    let on_legacy = crate::harness::compile_asm_text_with_env(
+        "immx-on-legacy",
+        SRC,
+        &["-std=gnu23", "-O2"],
+        &[("DCC_MIR", "0")],
+    )
+    .0;
     let n_lines = |t: &str| {
         t.lines()
             .map(str::trim)
@@ -259,7 +270,7 @@ int main(void){ struct P p = mk(10); char b[16]; memset(b, 0, sizeof b);
             })
             .count()
     };
-    assert_eq!(n_lines(&off), n_lines(&on), "两臂指令条数不同 ⇒ 这一档不再是纯体量交换");
+    assert_eq!(n_lines(&off), n_lines(&on_legacy), "两臂指令条数不同 ⇒ 这一档不再是纯体量交换");
 
     // 值必须与 gcc 一致（迁移过的站点如果错改符号，这里就红）。注意
     // `run_compile_and_run` 返回的是**编译**那一步的 Output，退出码得从真跑一遍拿；
