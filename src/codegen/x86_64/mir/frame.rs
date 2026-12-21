@@ -2681,16 +2681,91 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
         }
     }
     // 应用：用已收敛的块入口事实重放每个块，删除冗余指令。
+    // 掩码改写可能让前一条 `mov $mask,%r` 变成死定义；候选按 (块, 指令下标) 记下，
+    // 等最终活性算完再删（此时不能再删别的立即数 mov：变参调用的 `%al` 计数等
+    // 隐式使用不在 MIR 的 use 列表里）。
+    let mut dead_mov_candidates: Vec<(usize, usize)> = Vec::new();
     for bid in 0..nblocks {
         let mut facts = in_state[bid].clone().unwrap_or_default();
-        for inst in &mut mir.blocks[bid].insts {
+        // 上一条指令若是「立即数 mov 到 GP 寄存器」，记下 (下标, 号, 值)。
+        // `%r10` 不进事实集（隐式 scratch），而 `movabs mask,%r10; and %r10,d`
+        // 正是相邻两条，所以掩码改写对这一对用局部前视判定。
+        let mut prev_imm: Option<(usize, u8, u64)> = None;
+        for (idx, inst) in mir.blocks[bid].insts.iter_mut().enumerate() {
             if step(inst, &mut facts) {
                 inst.kind = MirInstKind::Nop;
+                continue;
             }
+            // 64 位 `and $mask` 且 mask 落在 32 位内：32 位形式结果完全相同
+            // （32 位写会清零高位，而 64 位 and 的结果本来就在 32 位内），
+            // 且掩码不再需要 movabs 物化。仅当掩码是常量时改写。
+            let mut mask_mov: Option<usize> = None;
+            let mask = match &inst.kind {
+                MirInstKind::Alu {
+                    op: AluOp::And,
+                    src,
+                    width: 8,
+                    ..
+                } => match src {
+                    Value::Imm(x) if (*x as u64) <= u32::MAX as u64 => Some(*x as u64),
+                    Value::Reg(Reg::Phys(r)) if r.class == RegClass::Gp => {
+                        let known = facts.get(&r.num).and_then(|f| match f.ext {
+                            KnownExt::Const(m) => Some(m),
+                            _ => None,
+                        });
+                        match known {
+                            Some(m) if m <= u32::MAX as u64 => Some(m),
+                            Some(_) => None,
+                            None => match prev_imm {
+                                Some((midx, n, m)) if n == r.num && m <= u32::MAX as u64 => {
+                                    mask_mov = Some(midx);
+                                    Some(m)
+                                },
+                                _ => None,
+                            },
+                        }
+                    },
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(mask) = mask {
+                if let MirInstKind::Alu { src, width, .. } = &mut inst.kind {
+                    *src = Value::Imm(mask as i64);
+                    *width = 4;
+                }
+                if let Some(midx) = mask_mov {
+                    dead_mov_candidates.push((bid, midx));
+                }
+            }
+            prev_imm = match &inst.kind {
+                MirInstKind::Mov {
+                    dst: Reg::Phys(d),
+                    src: Value::Imm(x),
+                    ..
+                } if d.class == RegClass::Gp => Some((idx, d.num, *x as u64)),
+                _ => None,
+            };
         }
-        mir.blocks[bid]
-            .insts
-            .retain(|i| !matches!(i.kind, MirInstKind::Nop));
+    }
+    // 只清理「掩码被改成立即数之后变死」的那几条 mov。
+    let after = phys_live_after(mir);
+    for (bid, idx) in dead_mov_candidates {
+        let bit = match mir.blocks[bid].insts.get(idx).map(|i| &i.kind) {
+            Some(MirInstKind::Mov {
+                dst: Reg::Phys(d),
+                src: Value::Imm(_),
+                ..
+            }) => phys_reg_bit(Reg::Phys(*d)).unwrap_or(0),
+            _ => 0,
+        };
+        let dead = bit != 0 && after[bid].get(idx).is_none_or(|a| a & bit == 0);
+        if dead {
+            mir.blocks[bid].insts[idx].kind = MirInstKind::Nop;
+        }
+    }
+    for bb in &mut mir.blocks {
+        bb.insts.retain(|i| !matches!(i.kind, MirInstKind::Nop));
     }
 }
 
@@ -3679,6 +3754,50 @@ mod copy_prop_tests {
             .flat_map(|b| &b.insts)
             .filter(|i| matches!(i.kind, MirInstKind::Convert { .. }))
             .count()
+    }
+
+    #[test]
+    fn and_with_constant_mask_narrows_to_32bit() {
+        let mut f = func(vec![block(
+            0,
+            vec![
+                MirInstKind::Mov {
+                    dst: Reg::Phys(PhysReg::gp(10)),
+                    src: Value::Imm(0xffff_ffff),
+                    width: 8,
+                },
+                MirInstKind::Alu {
+                    op: AluOp::And,
+                    dst: Reg::Phys(PhysReg::gp(1)),
+                    src: Value::Reg(Reg::Phys(PhysReg::gp(10))),
+                    width: 8,
+                },
+            ],
+            ret(),
+        )]);
+        eliminate_redundant_extensions(&mut f);
+        let alu = f.blocks[0]
+            .insts
+            .iter()
+            .find_map(|i| match &i.kind {
+                MirInstKind::Alu { .. } => Some(&i.kind),
+                _ => None,
+            })
+            .expect("And must survive");
+        match alu {
+            MirInstKind::Alu {
+                src: Value::Imm(m),
+                width: 4,
+                ..
+            } => assert_eq!(*m as u64, 0xffff_ffff),
+            other => panic!("expected narrowed Alu, got {other:?}"),
+        }
+        assert!(
+            !f.blocks[0].insts.iter().any(
+                |i| matches!(&i.kind, MirInstKind::Mov { dst: Reg::Phys(d), .. } if d.num == 10)
+            ),
+            "dead mask mov must be removed"
+        );
     }
 
     #[test]
