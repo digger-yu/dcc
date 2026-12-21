@@ -8,7 +8,6 @@ lea 0x0(%rip),%rcx
 movslq %edi,%rax
 movsd %xmm0,(%rcx,%rax,8)
 lea 0x0(%rip),%rcx
-movslq %edi,%rax
 movsd (%rcx,%rax,8),%xmm0
 ret
 <nop padding>
@@ -22,6 +21,5 @@ lea 0x0(%rip),%rcx
 movslq %edi,%rax
 movss %xmm0,(%rcx,%rax,4)
 lea 0x0(%rip),%rcx
-movslq %edi,%rax
 movss (%rcx,%rax,4),%xmm0
 ret

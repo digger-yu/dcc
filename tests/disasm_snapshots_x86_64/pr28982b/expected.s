@@ -711,16 +711,13 @@ lea 0x0(%rip),%rcx
 movslq %edx,%rax
 lea (%rcx,%rax,4),%rsi
 lea 0x0(%rip),%rcx
-movslq %edx,%rax
 mov %rsi,(%rcx,%rax,8)
 lea 0x0(%rip),%rcx
-movslq %edx,%rax
 mov (%rcx,%rax,8),%rax
 lea 0x0(%rip),%rcx
 movslq %edx,%rax
 mov %edx,(%rcx,%rax,4)
 lea 0x0(%rip),%rcx
-movslq %edx,%rax
 movslq (%rcx,%rax,4),%rax
 lea 0x1(%rdx),%edx
 cmp $0x14,%edx
@@ -732,7 +729,6 @@ movslq %edx,%rax
 cvtsi2ss %edx,%xmm0
 movss %xmm0,(%rcx,%rax,4)
 lea 0x0(%rip),%rcx
-movslq %edx,%rax
 movss (%rcx,%rax,4),%xmm0
 lea 0x1(%rdx),%edx
 cmp $0x50,%edx

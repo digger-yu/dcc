@@ -2309,6 +2309,391 @@ fn copy_propagate_post_ra(mir: &mut MirFunction) {
     }
 }
 
+/// 单个物理 GP 寄存器的已知扩展事实。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KnownExt {
+    /// 高于给定宽度的位全为 0。
+    Zext(u8),
+    /// 值是给定宽度的符号扩展。
+    Sext(u8),
+    /// 精确常量。
+    Const(u64),
+}
+
+/// 发射器的隐式 scratch 寄存器：多立即数比较、cmov 的立即数臂等会写它，
+/// 但这些写不在 MIR 的 def 列表里，所以优化事实一律不引用它。
+const HIDDEN_SCRATCH: u8 = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExtFact {
+    /// 事实依赖的寄存器（`None` 表示只由本定义决定）。
+    src: Option<u8>,
+    ext: KnownExt,
+}
+
+/// 从 `n` 位按 `signed` 扩展回原宽度是否恒等。
+fn ext_is_identity(ext: KnownExt, n: u8, signed: bool) -> bool {
+    let n = n.min(64);
+    match ext {
+        KnownExt::Zext(k) => {
+            if signed {
+                // 符号位（第 n 位）必须已知为 0。
+                k < n
+            } else {
+                k <= n
+            }
+        },
+        KnownExt::Sext(k) => signed && k <= n,
+        KnownExt::Const(x) => {
+            if !signed {
+                n >= 64 || x < (1u64 << n)
+            } else if n >= 64 {
+                true
+            } else {
+                let masked = x & ((1u64 << n) - 1);
+                let sign = 1u64 << (n - 1);
+                let sext = if masked & sign != 0 {
+                    masked | !((1u64 << n) - 1)
+                } else {
+                    masked
+                };
+                sext == x
+            }
+        },
+    }
+}
+
+/// `value & mask` 是否恒等（即 value 在 mask 之外没有置位）。
+fn and_mask_is_identity(ext: KnownExt, mask: u64) -> bool {
+    if mask == u64::MAX {
+        return true;
+    }
+    let keep = 64 - mask.leading_zeros();
+    match ext {
+        KnownExt::Zext(k) => u32::from(k) <= keep,
+        KnownExt::Sext(_) => false,
+        KnownExt::Const(x) => x & !mask == 0,
+    }
+}
+
+/// 块内冗余扩展/冗余掩码消除（post-RA）。
+///
+/// 每个块做一次前向抽象解释，事实是「寄存器 = 某个已知扩展 / 常量」：
+///   * 已持有 `sext32(x)` 的寄存器再执行一次 `sext32(x)` 是冗余的；
+///   * 已知高 16 位为 0 的值再 `movzwl %ax,%eax` 是冗余的；
+///   * 已知值在掩码位之外没有置位时 `and $mask` 是冗余的。
+/// 定义点用 `inst_uses_defs_raw` 统一失效相关事实，因此任何未列举的指令都只会
+/// 保守地清掉事实，不会留下过期事实。
+fn redundant_ext_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DCC_MIR_REDUNDANT_EXT").as_deref() != Ok("0"))
+}
+
+fn eliminate_redundant_extensions(mir: &mut MirFunction) {
+    /// 一次「把值原样复制/截断到 `width` 宽」之后能继承的事实。
+    fn inherited(src_fact: Option<ExtFact>, width: u8) -> Option<ExtFact> {
+        match width {
+            8 => src_fact,
+            4 => match src_fact {
+                // 值本身已确定落在 32 位内：32 位写不改变它。
+                Some(f)
+                    if matches!(f.ext, KnownExt::Zext(k) if k <= 32)
+                        || matches!(f.ext, KnownExt::Const(x) if x <= u32::MAX as u64) =>
+                {
+                    Some(f)
+                },
+                // 32 位写清高位，但结果与原 64 位值的低位关系未知。
+                _ => Some(ExtFact {
+                    src: None,
+                    ext: KnownExt::Zext(32),
+                }),
+            },
+            _ => None,
+        }
+    }
+
+    /// 一条指令对事实集的作用。返回 `true` 表示该指令本身是冗余的
+    /// （冗余指令没有定义点，事实原地不动）。
+    fn step(inst: &MirInst, facts: &mut HashMap<u8, ExtFact>) -> bool {
+        let kind = &inst.kind;
+        let redundant = match kind {
+            MirInstKind::Convert {
+                dst: Reg::Phys(d),
+                src: Value::Reg(Reg::Phys(s)),
+                from,
+                to,
+            } if !from.is_float
+                && !to.is_float
+                && d.class == RegClass::Gp
+                && s.class == RegClass::Gp
+                && to.width > from.width =>
+            {
+                facts.get(&d.num).is_some_and(|f| {
+                    if d.num == s.num {
+                        // 自扩展：已知位足以证明这次扩展是恒等的。
+                        // 扩展的符号性由**源**类型决定（`emit_int_extend`）。
+                        ext_is_identity(f.ext, from.width * 8, from.signed)
+                    } else {
+                        // 跨寄存器：必须已持有**完全相同**的扩展。
+                        let want = if from.signed {
+                            KnownExt::Sext(from.width * 8)
+                        } else {
+                            KnownExt::Zext(from.width * 8)
+                        };
+                        f.src == Some(s.num) && f.ext == want
+                    }
+                })
+            },
+            MirInstKind::Alu {
+                op: AluOp::And,
+                dst: Reg::Phys(d),
+                src,
+                width: 8,
+            } if d.class == RegClass::Gp => {
+                let mask = match src {
+                    Value::Reg(Reg::Phys(s)) if s.class == RegClass::Gp => {
+                        facts.get(&s.num).and_then(|f| match f.ext {
+                            KnownExt::Const(m) => Some(m),
+                            _ => None,
+                        })
+                    },
+                    Value::Imm(x) => Some(*x as u64),
+                    _ => None,
+                };
+                match (mask, facts.get(&d.num)) {
+                    (Some(mask), Some(df)) => and_mask_is_identity(df.ext, mask),
+                    _ => false,
+                }
+            },
+            _ => false,
+        };
+        if redundant {
+            return true;
+        }
+        // 定义点统一失效（含 call 的隐式 clobber 与 div 的 rax:rdx）。
+        let (_uses, defs) = inst_uses_defs_raw(inst);
+        let mut defines_scratch = false;
+        for r in defs {
+            if let Reg::Phys(p) = r {
+                if p.class != RegClass::Gp {
+                    continue;
+                }
+                defines_scratch |= p.num == HIDDEN_SCRATCH;
+                facts.remove(&p.num);
+                facts.retain(|_, f| f.src != Some(p.num));
+            }
+        }
+        // `%r10` 是发射器的隐式 scratch（多立即数比较 / cmov 立即数臂等），
+        // 这些写不在 MIR 的 def 列表里。因此不为它记任何事实，也就永远不会
+        // 以它的旧值做冗余判定。
+        if defines_scratch {
+            return false;
+        }
+        // 记录本指令能确定的新事实。
+        match kind {
+            MirInstKind::Convert {
+                dst: Reg::Phys(d),
+                src: Value::Reg(Reg::Phys(s)),
+                from,
+                to,
+            } if !from.is_float
+                && !to.is_float
+                && d.class == RegClass::Gp
+                && s.class == RegClass::Gp =>
+            {
+                let width = to.width;
+                let fact = if width > from.width {
+                    Some(ExtFact {
+                        src: Some(s.num),
+                        ext: if from.signed {
+                            KnownExt::Sext(from.width * 8)
+                        } else {
+                            KnownExt::Zext(from.width * 8)
+                        },
+                    })
+                } else {
+                    inherited(facts.get(&s.num).copied(), width)
+                };
+                if let Some(fact) = fact {
+                    facts.insert(d.num, fact);
+                }
+            },
+            MirInstKind::Mov {
+                dst: Reg::Phys(d),
+                src: Value::Reg(Reg::Phys(s)),
+                width,
+            } if d.class == RegClass::Gp && s.class == RegClass::Gp => {
+                if let Some(fact) = inherited(facts.get(&s.num).copied(), *width) {
+                    facts.insert(d.num, fact);
+                }
+            },
+            MirInstKind::Mov {
+                dst: Reg::Phys(d),
+                src: Value::Imm(x),
+                width,
+            } if d.class == RegClass::Gp => {
+                let fact = match width {
+                    8 => Some(ExtFact {
+                        src: None,
+                        ext: KnownExt::Const(*x as u64),
+                    }),
+                    4 => Some(ExtFact {
+                        src: None,
+                        ext: KnownExt::Const(*x as u32 as u64),
+                    }),
+                    _ => None,
+                };
+                if let Some(fact) = fact {
+                    facts.insert(d.num, fact);
+                }
+            },
+            MirInstKind::Load {
+                dst: Reg::Phys(d),
+                width,
+                signed,
+                ..
+            } if d.class == RegClass::Gp => {
+                let ext = match (*width, *signed) {
+                    (4, _) => KnownExt::Zext(32),
+                    (w, true) if w < 4 => KnownExt::Sext(w * 8),
+                    (w, false) if w < 4 => KnownExt::Zext(w * 8),
+                    _ => return false,
+                };
+                facts.insert(d.num, ExtFact { src: None, ext });
+            },
+            MirInstKind::Alu {
+                op: AluOp::And,
+                dst: Reg::Phys(d),
+                src,
+                width,
+            } if d.class == RegClass::Gp => {
+                let mask = match src {
+                    Value::Reg(Reg::Phys(s)) if s.class == RegClass::Gp => {
+                        facts.get(&s.num).and_then(|f| match f.ext {
+                            KnownExt::Const(m) => Some(m),
+                            _ => None,
+                        })
+                    },
+                    Value::Imm(x) => Some(*x as u64),
+                    _ => None,
+                };
+                let ext = match (mask, *width) {
+                    (Some(m), _) => KnownExt::Zext((64 - m.leading_zeros()) as u8),
+                    (None, 4) => KnownExt::Zext(32),
+                    _ => return false,
+                };
+                facts.insert(d.num, ExtFact { src: None, ext });
+            },
+            MirInstKind::Alu {
+                dst: Reg::Phys(d),
+                width: 4,
+                ..
+            }
+            | MirInstKind::Imul {
+                dst: Reg::Phys(d),
+                width: 4,
+                ..
+            }
+            | MirInstKind::Shift {
+                dst: Reg::Phys(d),
+                width: 4,
+                ..
+            }
+            | MirInstKind::Unary {
+                dst: Reg::Phys(d),
+                width: 4,
+                ..
+            } if d.class == RegClass::Gp => {
+                facts.insert(
+                    d.num,
+                    ExtFact {
+                        src: None,
+                        ext: KnownExt::Zext(32),
+                    },
+                );
+            },
+            MirInstKind::CmpSet {
+                dst: Reg::Phys(d), ..
+            } if d.class == RegClass::Gp => {
+                facts.insert(
+                    d.num,
+                    ExtFact {
+                        src: None,
+                        ext: KnownExt::Zext(1),
+                    },
+                );
+            },
+            _ => {},
+        }
+        false
+    }
+
+    /// 事实集的 must-合并：只有两个前驱推出完全相同的事实才在汇合点成立。
+    fn intersect(a: &HashMap<u8, ExtFact>, b: &HashMap<u8, ExtFact>) -> HashMap<u8, ExtFact> {
+        let (small, big) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+        small
+            .iter()
+            .filter(|(k, v)| big.get(*k) == Some(*v))
+            .map(|(k, v)| (*k, *v))
+            .collect()
+    }
+
+    let nblocks = mir.blocks.len();
+    if nblocks == 0 {
+        return;
+    }
+    // 前向 must 数据流：块入口事实 = 各前驱出口事实的交集。
+    let mut in_state: Vec<Option<HashMap<u8, ExtFact>>> = vec![None; nblocks];
+    if (mir.entry as usize) < nblocks {
+        in_state[mir.entry as usize] = Some(HashMap::new());
+    }
+    let mut rounds = 0;
+    loop {
+        let mut changed = false;
+        for bid in 0..nblocks {
+            let Some(entry) = in_state[bid].clone() else {
+                continue;
+            };
+            let mut out = entry;
+            for inst in &mir.blocks[bid].insts {
+                step(inst, &mut out);
+            }
+            for s in mir.succs(bid as u32) {
+                let si = s as usize;
+                let merged = match in_state.get(si) {
+                    Some(Some(cur)) => intersect(cur, &out),
+                    _ => out.clone(),
+                };
+                if in_state.get(si) != Some(&Some(merged.clone())) {
+                    if let Some(slot) = in_state.get_mut(si) {
+                        *slot = Some(merged);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+        rounds += 1;
+        if rounds >= 64 {
+            return; // 未收敛则不应用任何改写（保守）。
+        }
+    }
+    // 应用：用已收敛的块入口事实重放每个块，删除冗余指令。
+    for bid in 0..nblocks {
+        let mut facts = in_state[bid].clone().unwrap_or_default();
+        for inst in &mut mir.blocks[bid].insts {
+            if step(inst, &mut facts) {
+                inst.kind = MirInstKind::Nop;
+            }
+        }
+        mir.blocks[bid]
+            .insts
+            .retain(|i| !matches!(i.kind, MirInstKind::Nop));
+    }
+}
+
 /// Forward stores to private frame slots into subsequent loads in the same
 /// block and drop stores to local slots that are never read or escaped.
 /// This mostly cleans up local temporaries created by inlined memcpy/memset
@@ -2327,7 +2712,10 @@ fn forward_frame_store_loads(mir: &mut MirFunction, slot_offsets: &[i64]) {
                 MirInstKind::Call { .. } | MirInstKind::CallRaw { .. } => {
                     pending.clear();
                 },
-                MirInstKind::SpillStore { .. } | MirInstKind::StoreOutgoing { .. } => {
+                MirInstKind::SpillStore { .. } => {
+                    pending.clear();
+                },
+                MirInstKind::StoreOutgoing { .. } => {
                     pending.clear();
                 },
                 MirInstKind::Store {
@@ -2343,6 +2731,7 @@ fn forward_frame_store_loads(mir: &mut MirFunction, slot_offsets: &[i64]) {
                         let ohi = off + *w as i64;
                         !(off < hi && lo < ohi)
                     });
+
                     let storeable = matches!(src, Value::Imm(_))
                         || matches!(src, Value::Reg(Reg::Phys(p)) if p.class == RegClass::Gp);
                     if storeable {
@@ -2721,6 +3110,9 @@ pub(crate) fn prepare(
     // Run copy propagation before the callee-saved register set is collected:
     // the set must describe the final code, not a version with extra copies.
     copy_propagate_post_ra(mir);
+    if redundant_ext_enabled() {
+        eliminate_redundant_extensions(mir);
+    }
     let total_spill_slots = next_spill_slot as usize;
     let used_phys = collect_phys_used(mir);
     let mut saved_nums: Vec<u8> = Vec::new();
@@ -3251,6 +3643,99 @@ mod copy_prop_tests {
         let mut f = func(vec![entry, b1, b2]);
         copy_propagate_post_ra(&mut f);
         assert_eq!(alu_src(&f, 2), Reg::Phys(PhysReg::gp(0)));
+    }
+
+    fn convert(d: u8, s: u8, from: (u8, bool), to: (u8, bool)) -> MirInstKind {
+        MirInstKind::Convert {
+            dst: Reg::Phys(PhysReg::gp(d)),
+            src: Value::Reg(Reg::Phys(PhysReg::gp(s))),
+            from: CvtType {
+                width: from.0,
+                signed: from.1,
+                is_float: false,
+            },
+            to: CvtType {
+                width: to.0,
+                signed: to.1,
+                is_float: false,
+            },
+        }
+    }
+
+    fn load(d: u8, width: u8, signed: bool) -> MirInstKind {
+        MirInstKind::Load {
+            dst: Reg::Phys(PhysReg::gp(d)),
+            base: Reg::Phys(PhysReg::gp(13)),
+            index: None,
+            disp: -8,
+            width,
+            signed,
+        }
+    }
+
+    fn count_converts(f: &MirFunction) -> usize {
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i.kind, MirInstKind::Convert { .. }))
+            .count()
+    }
+
+    #[test]
+    fn duplicate_sign_extension_is_removed() {
+        // movslq %eax,%rsi; and then movslq %eax,%rsi again with a use between.
+        let mut f = func(vec![block(
+            0,
+            vec![
+                convert(6, 0, (4, true), (8, true)),
+                alu(3, 6, 8),
+                convert(6, 0, (4, true), (8, true)),
+                alu(4, 6, 8),
+            ],
+            ret(),
+        )]);
+        eliminate_redundant_extensions(&mut f);
+        assert_eq!(count_converts(&f), 1);
+    }
+
+    #[test]
+    fn extension_is_kept_when_source_is_redefined() {
+        let mut f = func(vec![block(
+            0,
+            vec![
+                convert(6, 0, (4, true), (8, true)),
+                alu(0, 3, 8), // redefines %rax
+                convert(6, 0, (4, true), (8, true)),
+                alu(4, 6, 8),
+            ],
+            ret(),
+        )]);
+        eliminate_redundant_extensions(&mut f);
+        assert_eq!(count_converts(&f), 2);
+    }
+
+    #[test]
+    fn self_zero_extension_after_wide_load_is_removed() {
+        // load16u %rax; movzwl %ax,%eax  (2u -> 4s) is a no-op.
+        let mut f = func(vec![block(
+            0,
+            vec![load(0, 2, false), convert(0, 0, (2, false), (4, true))],
+            ret(),
+        )]);
+        eliminate_redundant_extensions(&mut f);
+        assert_eq!(count_converts(&f), 0);
+    }
+
+    #[test]
+    fn self_zero_extension_after_32bit_def_is_kept() {
+        // A 32-bit definition does not prove the value fits in 16 bits.
+        let mut f = func(vec![block(
+            0,
+            vec![mov(0, 1, 4), convert(0, 0, (2, false), (4, true))],
+            ret(),
+        )]);
+        eliminate_redundant_extensions(&mut f);
+        assert_eq!(count_converts(&f), 1);
     }
 
     #[test]

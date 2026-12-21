@@ -531,6 +531,22 @@ done
     - 门禁：`make test` 6297 项全绿、`make opt-eq`（0 OPT-DIFF / 0 COMPILE-FAIL）、
       `cargo clippy --all-targets -- -D warnings` 全绿；`va_arg_simple`/`pr28982a`
       disasm 快照在 gcc 语义对照确认后重录。
+  - P3 第十一批：**跨块冗余扩展与冗余掩码消除**
+    - `frame.rs` 新增 `eliminate_redundant_extensions`（post-RA，紧跟拷贝传播）：
+      前向 must 数据流跟踪每个物理 GP 寄存器的「已知扩展」事实
+      （`Zext(k)` / `Sext(k)` / 精确常量），块入口取全部前驱的交集。扩展指令在
+      两种情况下删除：自扩展且已知位足以证明恒等（`movzwl %ax,%eax` 读一个
+      已 `Zext(16)` 的值），或跨寄存器且目标已持有**完全相同**的扩展
+      （重复的 `movslq %eax,%rsi`）。`and $mask` 在已知值于掩码外无置位时删除。
+    - `%r10` 是发射器的隐式 scratch（多立即数比较、cmov 立即数臂），这些写不在
+      MIR 的 def 列表里；因此事实一律不引用 `%r10`，避免以过期读数做判定。
+    - 回退开关 `DCC_MIR_REDUNDANT_EXT=0`（关掉即回到改动前的产物）。
+    - 新指标（SQLite 3.54.1 `-O2`，同机 A/B，仅本 pass 差异）：
+      - 静态指令总数 272,894 → **272,532**（−362），对象 1,979,424 → **1,978,272 B**；
+      - callgrind `main` 总 Ir 23,041 M → **22,949 M**（−0.40%）；
+      - `--verify` 哈希保持 `65386787 199446be...`；墙钟在噪声内。
+    - 门禁：`make test`、`make opt-eq`（0 OPT-DIFF / 0 COMPILE-FAIL）、
+      SQLite 运行时/编译期门禁全绿。
   - 下一步：继续压缩 VdbeExec 剩余的 mov/访存与 32 位值模型冗余扩展，并评估 P3
     默认化门禁（-O2/-O3 默认启用 MIR）。
 
