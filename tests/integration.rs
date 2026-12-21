@@ -84,4 +84,5 @@ include!("integration/parallel_rodata.rs");
 include!("integration/dwarf_gdb.rs");
 
 include!("integration/stage_d_mir.rs");
+include!("integration/stage_e_mir_inline.rs");
 include!("integration/x86_shared_mir.rs");

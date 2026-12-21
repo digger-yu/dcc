@@ -50,21 +50,37 @@ fn write_tmp(name: &str, content: &str) -> PathBuf {
 /// `tag` 必须由每个测试单独提供: cargo 默认并行跑测试且它们共用同一个 pid,
 /// 临时产物名若只带 pid 会相互踩文件 (曾因此把 A 测试的 .o 读进 B 测试的断言)。
 fn compile_runs(src: &PathBuf, args: &[&str], tag: &str, runs: usize) -> Vec<Vec<u8>> {
+    compile_runs_env(src, args, &[], tag, runs)
+}
+
+/// 同 [`compile_runs`]，但每次子进程额外下发环境变量。
+///
+/// 用于 opt-in 的 MIR 内联路径（`DCC_MIR=1 DCC_MIR_INLINE=1`）：内联会重命名
+/// vreg / 分配新块，任何依赖 HashMap 迭代序的映射都会在跨进程时暴露为字节抖动。
+fn compile_runs_env(
+    src: &PathBuf,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    tag: &str,
+    runs: usize,
+) -> Vec<Vec<u8>> {
     let mut outputs = Vec::with_capacity(runs);
     for i in 0..runs {
         let out =
             std::env::temp_dir().join(format!("dcc-repro-{}-{tag}-{i}.out", std::process::id()));
-        let status = Command::new(env!("CARGO_BIN_EXE_dcc"))
-            .arg("--target")
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dcc"));
+        cmd.arg("--target")
             .arg("x86_64-linux-gnu")
             .args(args)
             .arg(src)
             .arg("-o")
             .arg(&out)
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("run dcc");
+            .stderr(std::process::Stdio::null());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let status = cmd.status().expect("run dcc");
         assert!(status.success(), "dcc {args:?} 编译失败 (exit {status:?})");
         let bytes = fs::read(&out).unwrap_or_else(|e| panic!("读取 {out:?} 失败: {e}"));
         let _ = fs::remove_file(&out);
@@ -142,6 +158,47 @@ fn o0_and_o1_stay_byte_reproducible() {
     for level in ["-O0", "-O1"] {
         let runs = compile_runs(&src, &[level, "-c"], "o", 5);
         assert_all_identical(&runs, &format!("{level} -c 产物"));
+    }
+    let _ = fs::remove_file(&src);
+}
+
+/// MIR 内联夹具：`heavy` 的 vreg 数明显多于 `small`，正对内联时
+/// vmap 若按 HashMap 顺序逐条原地改写就会形成替换链（跨进程哈希种子不同）。
+/// 同时包含多块循环/边拷贝与栈数组内联，锁定块映射与栈槽偏移的确定性。
+const MIR_INLINE_REPRO_SOURCE: &str = r#"
+static int inc(int x) { return x + 1; }
+static int dbl(int x) { return x + x; }
+static int mix(int a, int b) { return (a + 1) * 3 - (b ^ 5) + ((a << 2) - b); }
+static int heavy(int a, int b) {
+    return (a + 1) * 3 - (b ^ 5) + ((a << 2) - b) + (a * 7) - (b * 11);
+}
+static int loopy(int n) {
+    int a[2] = {n, n + 1};
+    int s = 0;
+    for (int i = 0; i < n; i++) s += a[i & 1] + i;
+    return s;
+}
+int small(int x) { return heavy(x, x + 2); }
+int repro(int x) {
+    int a = inc(x);
+    int b = dbl(a);
+    int c = mix(b, a);
+    return small(c) + loopy(c & 3) + inc(c) + dbl(b) + mix(a, x);
+}
+"#;
+
+#[test]
+fn mir_inline_object_is_byte_reproducible() {
+    let src = write_tmp("mirinl", MIR_INLINE_REPRO_SOURCE);
+    for level in ["-O0", "-O2"] {
+        let runs = compile_runs_env(
+            &src,
+            &[level, "-c"],
+            &[("DCC_MIR", "1"), ("DCC_MIR_INLINE", "1")],
+            "mirinl",
+            8,
+        );
+        assert_all_identical(&runs, &format!("DCC_MIR_INLINE {level} -c 产物"));
     }
     let _ = fs::remove_file(&src);
 }

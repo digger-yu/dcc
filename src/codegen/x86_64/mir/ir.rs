@@ -1066,62 +1066,60 @@ impl MirInstKind {
 }
 
 /// Replace every explicit register operand in `kind` from `old` to `new`.
-pub(crate) fn replace_reg_in_kind(kind: &mut MirInstKind, old: Reg, new: Reg) {
-    fn r(x: &mut Reg, old: Reg, new: Reg) {
-        if *x == old {
-            *x = new;
-        }
+pub(crate) fn map_regs_in_kind(kind: &mut MirInstKind, map: &mut dyn FnMut(&mut Reg)) {
+    fn r(x: &mut Reg, map: &mut dyn FnMut(&mut Reg)) {
+        map(x);
     }
-    fn v(x: &mut Value, old: Reg, new: Reg) {
+    fn v(x: &mut Value, map: &mut dyn FnMut(&mut Reg)) {
         if let Value::Reg(reg) = x {
-            r(reg, old, new);
+            map(reg);
         }
     }
     use MirInstKind::*;
     match kind {
         Mov { dst, src, .. } => {
-            r(dst, old, new);
-            v(src, old, new);
+            r(dst, map);
+            v(src, map);
         },
         AddrOf { dst, .. }
         | StringAddr { dst, .. }
         | FrameAddr { dst, .. }
-        | FloatConst { dst, .. } => r(dst, old, new),
+        | FloatConst { dst, .. } => r(dst, map),
         Lea {
             dst, base, index, ..
         } => {
-            r(dst, old, new);
-            r(base, old, new);
+            r(dst, map);
+            r(base, map);
             if let Some((i, _)) = index.as_mut() {
-                r(i, old, new);
+                r(i, map);
             }
         },
         Load {
             dst, base, index, ..
         } => {
-            r(dst, old, new);
-            r(base, old, new);
+            r(dst, map);
+            r(base, map);
             if let Some((i, _)) = index.as_mut() {
-                r(i, old, new);
+                r(i, map);
             }
         },
         Store {
             base, index, src, ..
         } => {
-            r(base, old, new);
+            r(base, map);
             if let Some((i, _)) = index.as_mut() {
-                r(i, old, new);
+                r(i, map);
             }
-            v(src, old, new);
+            v(src, map);
         },
         AluMem { dst, mem, .. } => {
-            r(dst, old, new);
-            mem.map_regs(&mut |x| r(x, old, new));
+            r(dst, map);
+            mem.map_regs(map);
         },
         CmpSetMem { dst, lhs, mem, .. } => {
-            r(dst, old, new);
-            v(lhs, old, new);
-            mem.map_regs(&mut |x| r(x, old, new));
+            r(dst, map);
+            v(lhs, map);
+            mem.map_regs(map);
         },
         CmovMem {
             dst,
@@ -1130,21 +1128,21 @@ pub(crate) fn replace_reg_in_kind(kind: &mut MirInstKind, old: Reg, new: Reg) {
             else_,
             ..
         } => {
-            r(dst, old, new);
-            v(cond, old, new);
-            mem.map_regs(&mut |x| r(x, old, new));
-            v(else_, old, new);
+            r(dst, map);
+            v(cond, map);
+            mem.map_regs(map);
+            v(else_, map);
         },
         Alu { dst, src, .. } | Imul { dst, src, .. } => {
-            r(dst, old, new);
-            v(src, old, new);
+            r(dst, map);
+            v(src, map);
         },
         Unary { dst, .. }
         | FloatNeg { dst, .. }
         | Bswap { dst, .. }
         | FloatAbs { dst, .. }
         | FloatRound { dst, .. }
-        | BitScan { dst, .. } => r(dst, old, new),
+        | BitScan { dst, .. } => r(dst, map),
         OverflowOp {
             result,
             overflow,
@@ -1152,30 +1150,30 @@ pub(crate) fn replace_reg_in_kind(kind: &mut MirInstKind, old: Reg, new: Reg) {
             rhs,
             ..
         } => {
-            r(result, old, new);
-            r(overflow, old, new);
-            v(lhs, old, new);
-            v(rhs, old, new);
+            r(result, map);
+            r(overflow, map);
+            v(lhs, map);
+            v(rhs, map);
         },
         Fence => {},
         Shift { dst, count, .. } => {
-            r(dst, old, new);
-            v(count, old, new);
+            r(dst, map);
+            v(count, map);
         },
-        Div { divisor, .. } => r(divisor, old, new),
+        Div { divisor, .. } => r(divisor, map),
         SetRdxSign { .. } => {},
         CmpSet { dst, lhs, rhs, .. } => {
-            r(dst, old, new);
-            v(lhs, old, new);
-            v(rhs, old, new);
+            r(dst, map);
+            v(lhs, map);
+            v(rhs, map);
         },
         FloatAlu { dst, src, .. } => {
-            r(dst, old, new);
-            r(src, old, new);
+            r(dst, map);
+            r(src, map);
         },
         Convert { dst, src, .. } => {
-            r(dst, old, new);
-            v(src, old, new);
+            r(dst, map);
+            v(src, map);
         },
         Cmov {
             dst,
@@ -1184,10 +1182,10 @@ pub(crate) fn replace_reg_in_kind(kind: &mut MirInstKind, old: Reg, new: Reg) {
             else_,
             ..
         } => {
-            r(dst, old, new);
-            v(cond, old, new);
-            v(then_, old, new);
-            v(else_, old, new);
+            r(dst, map);
+            v(cond, map);
+            v(then_, map);
+            v(else_, map);
         },
         CmovCmp {
             dst,
@@ -1197,11 +1195,11 @@ pub(crate) fn replace_reg_in_kind(kind: &mut MirInstKind, old: Reg, new: Reg) {
             else_,
             ..
         } => {
-            r(dst, old, new);
-            v(lhs, old, new);
-            v(rhs, old, new);
-            v(then_, old, new);
-            v(else_, old, new);
+            r(dst, map);
+            v(lhs, map);
+            v(rhs, map);
+            v(then_, map);
+            v(else_, map);
         },
         Select {
             dst,
@@ -1209,10 +1207,10 @@ pub(crate) fn replace_reg_in_kind(kind: &mut MirInstKind, old: Reg, new: Reg) {
             then_,
             else_,
         } => {
-            r(dst, old, new);
-            r(cond, old, new);
-            v(then_, old, new);
-            v(else_, old, new);
+            r(dst, map);
+            r(cond, map);
+            v(then_, map);
+            v(else_, map);
         },
         CallRaw {
             dst,
@@ -1221,25 +1219,33 @@ pub(crate) fn replace_reg_in_kind(kind: &mut MirInstKind, old: Reg, new: Reg) {
             ..
         } => {
             if let Some(d) = dst.as_mut() {
-                r(d, old, new);
+                r(d, map);
             }
             if let Some(i) = indirect.as_mut() {
-                r(i, old, new);
+                r(i, map);
             }
             for (a, _) in args.iter_mut() {
-                v(a, old, new);
+                v(a, map);
             }
         },
         Call { indirect, .. } => {
             if let Some(i) = indirect.as_mut() {
-                r(i, old, new);
+                r(i, map);
             }
         },
-        StoreOutgoing { src, .. } => v(src, old, new),
-        SpillLoad { dst, .. } => r(dst, old, new),
-        SpillStore { src, .. } => v(src, old, new),
+        StoreOutgoing { src, .. } => v(src, map),
+        SpillLoad { dst, .. } => r(dst, map),
+        SpillStore { src, .. } => v(src, map),
         Nop => {},
     }
+}
+
+pub(crate) fn replace_reg_in_kind(kind: &mut MirInstKind, old: Reg, new: Reg) {
+    map_regs_in_kind(kind, &mut |x| {
+        if *x == old {
+            *x = new;
+        }
+    });
 }
 
 /// Compare condition code for ordered/unsigned/signed predicates.

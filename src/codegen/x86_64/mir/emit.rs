@@ -11,11 +11,13 @@ use crate::codegen::x86_64::eh_tables::FuncCfi;
 use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::Codegen;
 use crate::location::{Location, RegBank, RegId};
+use std::sync::Arc;
 
 use super::frame::{self, FrameLayout};
 use super::ir::*;
 use super::isel;
 use super::lower;
+use super::lower::ProgramSigs;
 use super::regalloc::{self, AllocLoc};
 
 const RAX: u8 = 0;
@@ -2561,6 +2563,14 @@ fn mir_budget_us() -> u64 {
     })
 }
 
+/// True once the per-function MIR time budget is exhausted.  Exposed to the
+/// inline pass so it can stop lowering/splicing callees and keep the remaining
+/// call sites rather than overrunning the stage budget.
+pub(crate) fn mir_budget_exceeded(t_start: std::time::Instant) -> bool {
+    let budget_us = mir_budget_us();
+    budget_us > 0 && t_start.elapsed().as_micros() as u64 > budget_us
+}
+
 /// Per-TU RSS budget for continuing MIR work, in MiB.  Zero disables it.
 /// Once the process exceeds the budget, remaining functions take the legacy
 /// path instead of allocating more MIR/SSA state on top of an already large
@@ -2702,12 +2712,112 @@ fn tu_eligible(cg: &Codegen, prog: &Program) -> bool {
     !legacy_knob_set()
 }
 
+/// Drop blocks unreachable from `mir.entry` and renumber ids/indices so the
+/// verifier invariant `block.id == block index` still holds.
+///
+/// The SSA builder always appends a `*.dead` block after `return`/`goto`, so a
+/// trivial straight-line callee lowers to two blocks (entry + dead).  Inline
+/// candidate selection counts reachable blocks, hence pruning here.
+fn prune_unreachable_blocks(mir: &mut MirFunction) {
+    use std::collections::{HashMap, HashSet};
+    let mut reachable: HashSet<u32> = HashSet::new();
+    let mut stack = vec![mir.entry];
+    while let Some(id) = stack.pop() {
+        if !reachable.insert(id) {
+            continue;
+        }
+        let Some(bb) = mir.blocks.get(id as usize) else {
+            continue;
+        };
+        match &bb.term {
+            MirTerm::Jmp(t) => stack.push(*t),
+            MirTerm::Branch { t, f, .. } => {
+                stack.push(*t);
+                stack.push(*f);
+            },
+            MirTerm::IndirectJump { targets, .. } => {
+                stack.extend(targets.iter().copied());
+            },
+            MirTerm::Ret { .. } | MirTerm::Unreachable => {},
+        }
+    }
+    if reachable.len() == mir.blocks.len() {
+        return;
+    }
+    let mut remap: HashMap<u32, u32> = HashMap::new();
+    let mut new_blocks = Vec::with_capacity(reachable.len());
+    for bb in &mir.blocks {
+        if reachable.contains(&bb.id) {
+            let new_id = new_blocks.len() as u32;
+            remap.insert(bb.id, new_id);
+            let mut nb = bb.clone();
+            nb.id = new_id;
+            new_blocks.push(nb);
+        }
+    }
+    for nb in &mut new_blocks {
+        match &mut nb.term {
+            MirTerm::Jmp(t) => {
+                if let Some(&n) = remap.get(t) {
+                    *t = n;
+                }
+            },
+            MirTerm::Branch { t, f, .. } => {
+                if let Some(&n) = remap.get(t) {
+                    *t = n;
+                }
+                if let Some(&n) = remap.get(f) {
+                    *f = n;
+                }
+            },
+            MirTerm::IndirectJump { targets, .. } => {
+                *targets = targets
+                    .iter()
+                    .filter_map(|t| remap.get(t).copied())
+                    .collect();
+            },
+            _ => {},
+        }
+    }
+    mir.blocks = new_blocks;
+    if let Some(&e) = remap.get(&mir.entry) {
+        mir.entry = e;
+    }
+}
+
+/// Lower a callee `f` to MIR for inlining into a caller.  Unlike the full
+/// `try_emit_function` pipeline this stops after lowering: no isel, no RA, no
+/// frame pass.  The inlined callee MIR is spliced into the caller and then the
+/// caller's own isel/RA/frame pass handles everything uniformly.
+///
+/// Returns `None` when the function cannot be lowered (e.g. SSA rejection,
+/// static-local init failure, or `lower_function` decline), so the call site
+/// is simply kept as-is.
+pub(crate) fn lower_mir_for_inline(
+    cg: &Codegen,
+    f: &FuncDecl,
+    sigs: &Arc<ProgramSigs>,
+) -> Option<MirFunction> {
+    let mut cf = f.clone();
+    strip_auto_homes(&mut cf);
+    if !lower::rewrite_static_locals(&mut cf, sigs) {
+        return None;
+    }
+    let ssa = crate::ssa::build_from_func_mir_with_tables(&cf, Some(&sigs.static_table_labels))?;
+    let mut mir = lower::lower_function(&cf, &ssa, sigs, cg.target.frame_pointer)?;
+    prune_unreachable_blocks(&mut mir);
+    Some(mir)
+}
+
 /// Compute TU-wide MIR facts once (eligibility + program symbol/param tables)
 /// and stash them on the Codegen snapshot for workers/L1 reuse.
 pub(crate) fn prepare_tu(cg: &mut Codegen, prog: &Program) {
     if !is_enabled() {
         return;
     }
+    // Per-TU cache clear: a callee lowered for one caller may be reused by
+    // every later caller in the same TU.
+    super::inline::clear_cache();
     if cg.mir_tu_eligible.is_none() {
         cg.mir_tu_eligible = Some(tu_eligible(cg, prog));
     }
@@ -2857,6 +2967,17 @@ pub(crate) fn try_emit_function(
     mir_stage_dump(&mir, effective_name, "lower", None);
     let lower_us = t.elapsed().as_micros();
     mir_budget_check!("lower");
+    // MIR-level inlining of small direct callees (opt-in via DCC_MIR_INLINE=1).
+    // Runs after lowering and before isel, while calls are still CallRaw.
+    if super::inline::enabled() {
+        super::inline::selectively_inline(&mut mir, cg, prog, &sigs, t_start);
+        if mir_check(&mir, effective_name, "inline").is_err() {
+            mir_bail!("verify-inline");
+        }
+        mir_stage_dump(&mir, effective_name, "inline", None);
+        mir_budget_check!("inline");
+        mir_rss_check!("inline");
+    }
     let t = std::time::Instant::now();
     isel::select(&mut mir, cg.target.frame_pointer);
     if mir_check(&mir, effective_name, "isel").is_err() {

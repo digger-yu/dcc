@@ -110,6 +110,16 @@ pub(crate) fn check(mir: &MirFunction, phase: &str) -> Result<(), String> {
                         ));
                     }
                 }
+                if let Some(RematKind::FrameAddr { slot, .. }) = &inst.remat {
+                    if (*slot as usize) >= mir.stack_slots.len() {
+                        return Err(format!(
+                            "block {} remat FrameAddr references stack slot {} (slots={})",
+                            bid,
+                            slot,
+                            mir.stack_slots.len()
+                        ));
+                    }
+                }
                 if let Some(m) = inst.kind.mem_operand() {
                     check_mem(mir, &m)?;
                 }
@@ -189,6 +199,16 @@ pub(crate) fn check(mir: &MirFunction, phase: &str) -> Result<(), String> {
                     ));
                 },
                 _ => {},
+            }
+            if let Some(RematKind::FrameAddr { slot, .. }) = &inst.remat {
+                if (*slot as usize) >= mir.stack_slots.len() {
+                    return Err(format!(
+                        "block {} remat FrameAddr references stack slot {} (slots={})",
+                        bid,
+                        slot,
+                        mir.stack_slots.len()
+                    ));
+                }
             }
         }
         match &bb.term {
