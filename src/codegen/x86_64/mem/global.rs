@@ -109,7 +109,7 @@ pub fn materialize_compound_literal(cg: &mut Codegen, e: &Expr) -> Option<(Strin
     let vaddr = cg.entry + section.0;
 
     // Register anonymous object
-    cg.globals_raw.insert(
+    std::sync::Arc::make_mut(&mut cg.globals_raw).insert(
         anon_name.clone(),
         GlobalVar {
             offset: section.0,

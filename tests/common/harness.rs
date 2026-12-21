@@ -2038,6 +2038,16 @@ pub(crate) fn dcc_fn_body_at(tag: &str, src: &str, opt: &str, func: &str) -> Str
     body
 }
 
+/// Legacy-emitter body probe for assertions that pin x86_64 AST-emitter
+/// instruction shapes rather than default -O2 MIR output.
+pub(crate) fn dcc_legacy_fn_body_at(tag: &str, src: &str, opt: &str, func: &str) -> String {
+    let (asm, _err) =
+        compile_asm_text_with_env(tag, src, &["-std=gnu23", opt], &[("DCC_MIR", "0")]);
+    let body = extract_function_body(&asm, func);
+    assert!(!body.is_empty(), "{opt}: 汇编文本里找不到函数 {func}:\n{asm}");
+    body
+}
+
 /// 逐条摘出助记符。标签（`.L0:`）与指示符（`.size`/`.p2align`）不是指令，略过。
 fn mnemonics(body: &str) -> impl Iterator<Item = &str> {
     body.lines().filter_map(|l| {

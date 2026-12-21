@@ -19,6 +19,63 @@ use crate::ssa::ir::{Function, Inst, InstKind, Operand, Phi, SsaVar, Terminator}
 use crate::ssa::lower::{collect_local_decls, insert_label_phis, insert_loop_phis, lower_lvalue};
 use crate::ssa::structure::is_structured;
 
+/// Bit-field width of a direct member lvalue expression, matching the legacy
+/// emitter's `expr_bitfield_width` (field `bit_width` non-None).
+fn ast_expr_bitfield_width(e: &Expr) -> Option<u32> {
+    let Expr::Member {
+        expr: inner, field, ..
+    } = e
+    else {
+        return None;
+    };
+    let inner_ty = inner.ty();
+    let struct_ty: &Type = match &inner_ty {
+        Type::Ptr(p) => &p.base,
+        Type::Array(elem, _) => &elem.base,
+        other => other,
+    };
+    match struct_ty {
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => {
+            crate::ast::find_field(fields, &field.name).and_then(|(f, _)| f.bit_width)
+        },
+        _ => None,
+    }
+}
+
+/// GCC clamps arithmetic involving a >32-bit bit-field operand to the field's
+/// width.  The legacy emitter applies this in the AST emitter; the MIR path
+/// consumes SSA directly, so mirror the same rule while lowering in MIR mode.
+fn mir_bitfield_result_width(op: BinOp, l: &Expr, r: &Expr) -> Option<u32> {
+    if matches!(
+        op,
+        BinOp::EqEq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Gt
+            | BinOp::Le
+            | BinOp::Ge
+            | BinOp::AndAnd
+            | BinOp::OrOr
+    ) {
+        return None;
+    }
+    let bf_l = ast_expr_bitfield_width(l);
+    let bf_r = if matches!(op, BinOp::Shl | BinOp::Shr) {
+        None
+    } else {
+        ast_expr_bitfield_width(r)
+    };
+    let r_is_const = matches!(r, Expr::Int { .. });
+    let l_is_const = matches!(l, Expr::Int { .. });
+    let width = match (bf_l, bf_r) {
+        (Some(wl), Some(wr)) => Some(wl.max(wr)),
+        (Some(w), None) if r_is_const || matches!(op, BinOp::Shl | BinOp::Shr) => Some(w),
+        (None, Some(w)) if l_is_const => Some(w),
+        _ => None,
+    }?;
+    (width > 32 && width < 64).then_some(width)
+}
+
 /// D65/D66: 字符串字面量的**元素类型** —— 从它自己的 AST 类型取出, 交给
 /// [`Operand::Str`] (那条操作数带着元素类型, 重建出的 `Array(elem, n)` 才有正确的
 /// 下标步长)。`Expr::String` 的 `ty` 在两条链上分别是 `char[N]` (C 前端) 与
@@ -1965,7 +2022,44 @@ impl Builder {
                     self.unsupported("&& / || 右操作数带副作用或可陷获（急切求值改变语义）");
                     return Operand::Int(0);
                 }
-                let dest = target.unwrap_or_else(|| self.fresh("bin", ty.clone(), span));
+                let bf_width = if self.mir_mode {
+                    mir_bitfield_result_width(*op, l, r)
+                } else {
+                    None
+                };
+                let dest = if let Some(width) = bf_width {
+                    let raw = self.fresh("binraw", ty.clone(), span);
+                    let is_cmp_raw = matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge);
+                    let (lt, rt) = (l.ty(), r.ty());
+                    if is_cmp_raw || (lt.is_int() && rt.is_int()) {
+                        self.func.note_bin_operand_tys_var(&raw, &lt, &rt);
+                    }
+                    self.emit(Inst {
+                        dest: Some(raw.clone()),
+                        kind: InstKind::Bin {
+                            op: *op,
+                            l: lo.clone(),
+                            r: ro.clone(),
+                        },
+                        span: span.clone(),
+                    });
+                    self.define(raw.clone());
+                    let out = target.unwrap_or_else(|| self.fresh("bfmask", ty.clone(), span));
+                    let mask = (1u64 << width) - 1;
+                    self.emit(Inst {
+                        dest: Some(out.clone()),
+                        kind: InstKind::Bin {
+                            op: BinOp::And,
+                            l: Operand::Var(raw),
+                            r: Operand::IntTy(mask as i128, ty.clone()),
+                        },
+                        span: span.clone(),
+                    });
+                    self.define(out.clone());
+                    out
+                } else {
+                    target.unwrap_or_else(|| self.fresh("bin", ty.clone(), span))
+                };
                 // 操作数的 AST 类型只能在这里记下：`Operand::Int` 不带类型，SCCP/拷贝
                 // 传播会把 `Var(y.1: UInt)` 换成 `Int(1)`，`Expr::Cast{u64, 常量}` 也会
                 // 被折叠成裸 `Operand::Int` —— 字面量的**符号性与宽度**就在这一步
@@ -1975,21 +2069,23 @@ impl Builder {
                 // 比较那一支保持旧口径（浮点比较的整型字面量也要被刷成操作数自己的
                 // 类型，今天就是那样工作的）；其余运算只在**两边都是整数**时记账，
                 // 指针算术里的 `1` 不该被刷成指针型。
-                let is_cmp = matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge);
-                let (lt, rt) = (l.ty(), r.ty());
-                if is_cmp || (lt.is_int() && rt.is_int()) {
-                    self.func.note_bin_operand_tys_var(&dest, &lt, &rt);
+                if bf_width.is_none() {
+                    let is_cmp = matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge);
+                    let (lt, rt) = (l.ty(), r.ty());
+                    if is_cmp || (lt.is_int() && rt.is_int()) {
+                        self.func.note_bin_operand_tys_var(&dest, &lt, &rt);
+                    }
+                    self.emit(Inst {
+                        dest: Some(dest.clone()),
+                        kind: InstKind::Bin {
+                            op: *op,
+                            l: lo,
+                            r: ro,
+                        },
+                        span: span.clone(),
+                    });
+                    self.define(dest.clone());
                 }
-                self.emit(Inst {
-                    dest: Some(dest.clone()),
-                    kind: InstKind::Bin {
-                        op: *op,
-                        l: lo,
-                        r: ro,
-                    },
-                    span: span.clone(),
-                });
-                self.define(dest.clone());
                 Operand::Var(dest)
             },
             Expr::Unary {
@@ -3279,36 +3375,51 @@ impl Builder {
                 // 前置裁剪后 -O2 与 -O0 行为一致: 纯内建的常量调用彻底消失。
                 // 闸门与 opt.rs 的 fold_branches_block 同一条: 条件本身带可观察
                 // 副作用 (非纯内建) 时不裁, 条件求值必须保留。
-                if let Ok(cv) = crate::const_eval::eval_full(cond, false) {
-                    if crate::semantics::dropping_value_is_safe(cond) {
-                        let taken = match cv {
-                            crate::const_eval::ConstValue::Int(i) => i != 0,
-                            crate::const_eval::ConstValue::Float(f) => !f.is_zero(),
-                            _ => true,
-                        };
-                        let dead: Option<&Stmt> =
-                            if taken { else_.as_deref() } else { Some(then_.as_ref()) };
-                        if !dead.is_some_and(Self::stmt_has_label) {
-                            if taken {
-                                self.lower_stmt(then_);
-                            } else if let Some(el) = else_ {
-                                self.lower_stmt(el);
+                let cond_has_linkage_addr = {
+                    let mut has = false;
+                    crate::opt::walk_expr_ref(cond, &mut |e| match e {
+                        Expr::AddrOf { .. } | Expr::LabelAddr { .. } => has = true,
+                        Expr::Ident {
+                            ty: Type::Func(..) | Type::Array(..),
+                            ..
+                        } => {
+                            has = true;
+                        },
+                        _ => {},
+                    });
+                    has
+                };
+                if !cond_has_linkage_addr {
+                    if let Ok(cv) = crate::const_eval::eval_full(cond, false) {
+                        if crate::semantics::dropping_value_is_safe(cond) {
+                            let taken = match cv {
+                                crate::const_eval::ConstValue::Int(i) => i != 0,
+                                crate::const_eval::ConstValue::Float(f) => !f.is_zero(),
+                                _ => true,
+                            };
+                            let dead: Option<&Stmt> =
+                                if taken { else_.as_deref() } else { Some(then_.as_ref()) };
+                            if !dead.is_some_and(Self::stmt_has_label) {
+                                if taken {
+                                    self.lower_stmt(then_);
+                                } else if let Some(el) = else_ {
+                                    self.lower_stmt(el);
+                                }
+                                // 被选中分支若已终结当前 BB (return/break/continue/
+                                // goto), 块内后续语句必须落到新的不可达块。否则
+                                // 后面 `lower_stmt` 的 `set_term` 会把刚设好的终结符
+                                // 覆盖掉 —— 实测 `for (i=0;i<1;i++) if (i==0) return 1;
+                                // return 0;` 在 -O3 整个丢掉 `return 1`。
+                                let terminated =
+                                    self.func.blocks.get(&self.cur).is_some_and(|b| {
+                                        !matches!(b.term, Terminator::Unreachable)
+                                    });
+                                if terminated {
+                                    let dead = self.new_dead_bb();
+                                    self.cur = dead;
+                                }
+                                return;
                             }
-                            // 被选中分支若已终结当前 BB (return/break/continue/
-                            // goto), 块内后续语句必须落到新的不可达块。否则
-                            // 后面 `lower_stmt` 的 `set_term` 会把刚设好的终结符
-                            // 覆盖掉 —— 实测 `for (i=0;i<1;i++) if (i==0) return 1;
-                            // return 0;` 在 -O3 整个丢掉 `return 1`。
-                            let terminated = self
-                                .func
-                                .blocks
-                                .get(&self.cur)
-                                .is_some_and(|b| !matches!(b.term, Terminator::Unreachable));
-                            if terminated {
-                                let dead = self.new_dead_bb();
-                                self.cur = dead;
-                            }
-                            return;
                         }
                     }
                 }

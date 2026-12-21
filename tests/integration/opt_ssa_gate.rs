@@ -1807,7 +1807,7 @@ fn o2_static_inline_cost_model_inlines_small_helper() {
 /// 直接 RIP 相对直写」。判据取两头：① 存储确实是 RIP 相对直写；② 除帧指针外零 push/pop。
 #[test]
 fn o2_scalar_store_of_constant_emits_no_frame_round_trip() {
-    let body = harness::dcc_fn_body_at(
+    let body = harness::dcc_legacy_fn_body_at(
         "p13-store-const",
         "int g;\nvoid store_const(void) { g = 1; }\n",
         "-O2",
@@ -1873,7 +1873,7 @@ fn o2_int_compare_in_if_emits_jcc_without_setcc() {
 /// `direct_cond_branch` 两个夹具从执行侧钉这件事）；本条只钉「发射层选的是哪一侧」。
 #[test]
 fn o2_unsigned_compare_in_if_uses_jae_not_setae() {
-    let body = harness::dcc_fn_body_at(
+    let body = harness::dcc_legacy_fn_body_at(
         "p13-cmp-uns",
         "int f(unsigned a, unsigned b) { if (a < b) return 1; return 0; }\n",
         "-O2",
@@ -2044,7 +2044,7 @@ fn o2_ternary_ifconversion_runs_like_gcc() {
 /// —— `gcc.dg/tree-ssa/scev-2.c` 当年就是被这条读陈旧 rax 打红的。
 #[test]
 fn float_compare_in_if_still_materializes_bool() {
-    let body = harness::dcc_fn_body_at(
+    let body = harness::dcc_legacy_fn_body_at(
         "p13-cmp-double",
         "int f(double a, double b) { if (a < b) return 1; return 0; }\n",
         "-O2",
@@ -2075,7 +2075,7 @@ fn float_compare_in_if_still_materializes_bool() {
 /// 要复用的中间值比整数比较多一个；那条位域 RMW 错值就出在同一层。
 #[test]
 fn bitfield_compare_in_if_still_materializes_bool() {
-    let body = harness::dcc_fn_body_at(
+    let body = harness::dcc_legacy_fn_body_at(
         "p13-cmp-bitfield",
         "struct B { unsigned f : 3; unsigned pad : 29; };\n\
          int f(struct B *p) { if (p->f == 5) return 1; return 0; }\n",
@@ -2196,7 +2196,7 @@ fn int128_truth_condition_matches_gcc_at_all_levels() {
 /// `binop_const_foldable` 就会退到下面那条反向对照的形态，本用例立即变红。
 #[test]
 fn o2_const_expr_rhs_store_skips_push_pop() {
-    let body = harness::dcc_fn_body_at(
+    let body = harness::dcc_legacy_fn_body_at(
         "p13-const-expr-rhs",
         "int *q;\nvoid store(void) { *q = (3 | (0 << 4)); }\n",
         "-O2",
@@ -2228,7 +2228,7 @@ fn o2_const_expr_rhs_store_skips_push_pop() {
 /// 成员偏移仍在名单外（下标要算进 rcx，重算等于重复求值下标）。
 #[test]
 fn o2_late_addr_recompute_skips_push_pop() {
-    let body = harness::dcc_fn_body_at(
+    let body = harness::dcc_legacy_fn_body_at(
         "p13-late-addr",
         "struct S { int n; int m; };\nvoid bump(struct S *p) { p->n = p->n + 1; }\n",
         "-O2",
@@ -2444,7 +2444,7 @@ fn o2_computed_goto_dispatch_fuses_indexed_jump_and_gates_clean() {
              O0: return acc + 1;\n\
              O1: return acc + 2;\n\
              }\n";
-    let on = harness::dcc_fn_body_at("b4-jumptab", src, "-O2", "run");
+    let on = harness::dcc_legacy_fn_body_at("b4-jumptab", src, "-O2", "run");
     // ① 基址只在序言取一次，分派塌成一条
     assert_eq!(
         on.matches("mtab(%rip), %rbp").count(),
@@ -2479,7 +2479,7 @@ fn o2_computed_goto_dispatch_fuses_indexed_jump_and_gates_clean() {
         "b4-jumptab-off",
         src,
         &["-std=gnu23", "-O2"],
-        &[("DCC_DISPTAB_RBP", "0")],
+        &[("DCC_DISPTAB_RBP", "0"), ("DCC_MIR", "0")],
     );
     let off = harness::extract_function_body(&off_asm, "run");
     assert!(!off.is_empty(), "门关那臂的汇编里找不到 run：\n{off_asm}");
@@ -2535,7 +2535,7 @@ fn o2_inlines_call_sites_behind_switch_and_jump_table_labels() {
         "b3-label-walk-on",
         src,
         &["-std=gnu23", "-O2"],
-        &[("DCC_INLINE_WALK", "1")],
+        &[("DCC_INLINE_WALK", "1"), ("DCC_MIR", "0")],
     )
     .0;
     let body = harness::extract_function_body(&on_asm, "pick");
@@ -2561,7 +2561,7 @@ fn o2_inlines_call_sites_behind_switch_and_jump_table_labels() {
         "b3-label-walk-off",
         src,
         &["-std=gnu23", "-O2"],
-        &[("DCC_INLINE_WALK", "0")],
+        &[("DCC_INLINE_WALK", "0"), ("DCC_MIR", "0")],
     )
     .0;
     let off_body = harness::extract_function_body(&off_asm, "pick");
@@ -2577,7 +2577,7 @@ fn o2_inlines_call_sites_behind_switch_and_jump_table_labels() {
     );
     // 默认档：WALK 现在默认开（预算 800 节点），但这个函数很小、不靠默认值定结论 ——
     // 上面两臂已经把「开/关各自的形状」分别钉住了，这里只确认默认与开臂一致。
-    let def_body = harness::dcc_fn_body_at("b3-label-walk-default", src, "-O2", "pick");
+    let def_body = harness::dcc_legacy_fn_body_at("b3-label-walk-default", src, "-O2", "pick");
     let def_calls = def_body
         .lines()
         .filter(|l| l.trim_start().starts_with("call"))
@@ -2595,7 +2595,7 @@ fn o2_inlines_call_sites_behind_switch_and_jump_table_labels() {
         big.push_str(&format!(" case {}: acc = add3(c,b,a); break;", i));
     }
     big.push_str(" default: acc = -1; break; } return acc; }");
-    let big_body = harness::dcc_fn_body_at("b3-label-walk-nobudget", &big, "-O2", "bigpick");
+    let big_body = harness::dcc_legacy_fn_body_at("b3-label-walk-nobudget", &big, "-O2", "bigpick");
     let big_calls = big_body
         .lines()
         .filter(|l| l.trim_start().starts_with("call"))
@@ -2651,7 +2651,7 @@ fn oversized_threaded_callers_walk_arms_only_when_the_shape_channel_is_on() {
         "b3-threaded-on",
         &src,
         &["-std=gnu23", "-O2"],
-        &[("DCC_INLINE_WALK_THREADED", "1")],
+        &[("DCC_INLINE_WALK_THREADED", "1"), ("DCC_MIR", "0")],
     )
     .0;
     let on_body = harness::extract_function_body(&on_asm, "tdisp");
@@ -2669,7 +2669,7 @@ fn oversized_threaded_callers_walk_arms_only_when_the_shape_channel_is_on() {
     );
 
     // 默认档：同一个 caller 必须因为超预算而不展开 ⇒ 锁住「这条通道默认关」。
-    let def_body = harness::dcc_fn_body_at("b3-threaded-default", &src, "-O2", "tdisp");
+    let def_body = harness::dcc_legacy_fn_body_at("b3-threaded-default", &src, "-O2", "tdisp");
     let def_calls = count_calls(&def_body);
     assert!(
         def_calls >= 4,
@@ -2713,11 +2713,13 @@ fn switch_prelude_only_callee_survives_cross_function_dce() {
 
     // ② 汇编自洽：两臂都查；关臂还必须先证明「那次 call 真的留着」，否则这条判据是空跑的。
     for envs in [&[] as &[(&str, &str)], &[("DCC_INLINE_WALK", "0")][..]] {
+        let mut envs_with_mir: Vec<(&str, &str)> = envs.to_vec();
+        envs_with_mir.push(("DCC_MIR", "0"));
         let (asm, _) = harness::compile_asm_text_with_env(
             "prelude-dce-asm",
             src,
             &["-std=gnu23", "-O2"],
-            envs,
+            &envs_with_mir,
         );
         let called = asm
             .lines()
@@ -2778,7 +2780,11 @@ fn switch_prelude_decl_init_site_is_walked_like_a_block_statement() {
             .filter(|l| l.contains("add3"))
             .count()
     };
-    let gate = &[("DCC_INLINE_SHAPE", "1"), ("DCC_INLINE_WALK", "1")][..];
+    let gate = &[
+        ("DCC_INLINE_SHAPE", "1"),
+        ("DCC_INLINE_WALK", "1"),
+        ("DCC_MIR", "0"),
+    ][..];
     let (on_asm, _) = harness::compile_asm_text_with_env(
         "prelude-init-on",
         in_prelude,
@@ -2803,10 +2809,14 @@ fn switch_prelude_decl_init_site_is_walked_like_a_block_statement() {
         "prelude-init-def",
         in_prelude,
         &["-std=gnu23", "-O2"],
-        &[],
+        &[("DCC_MIR", "0")],
     );
-    let (def_blk, _) =
-        harness::compile_asm_text_with_env("block-init-def", in_block, &["-std=gnu23", "-O2"], &[]);
+    let (def_blk, _) = harness::compile_asm_text_with_env(
+        "block-init-def",
+        in_block,
+        &["-std=gnu23", "-O2"],
+        &[("DCC_MIR", "0")],
+    );
     assert_eq!(
         calls_in(&def_pre, "pk"),
         calls_in(&def_blk, "bk"),
@@ -2846,7 +2856,7 @@ fn o2_always_inline_control_flow_expands_but_recursion_stays_a_call() {
         "ai-cf-on",
         src,
         &["-std=gnu23", "-O2"],
-        &[("DCC_INLINE_WALK", "1")],
+        &[("DCC_INLINE_WALK", "1"), ("DCC_MIR", "0")],
     )
     .0;
     let body = harness::extract_function_body(&on_asm, "entry");
@@ -2866,7 +2876,7 @@ fn o2_always_inline_control_flow_expands_but_recursion_stays_a_call() {
                    return x + rec_sum(x - 1);\n\
                }\n\
                int use_rec(int x) { int r; r = rec_sum(x); return r; }\n";
-    let rbody = harness::dcc_fn_body_at("ai-rec", rec, "-O2", "use_rec");
+    let rbody = harness::dcc_legacy_fn_body_at("ai-rec", rec, "-O2", "use_rec");
     let rcalls = rbody
         .lines()
         .filter(|l| l.trim_start().starts_with("call"))
@@ -3234,7 +3244,7 @@ fn ptr_arith_width_comes_from_address_operand_not_size() {
     let src = include_str!("../fixtures/opt/ptr_arith_incomplete_array.c");
     for opt in ["-O0", "-O1", "-O2", "-O3"] {
         for func in ["hp_step", "hp_step_u", "hp_step_rev", "name_via_ptr"] {
-            let body = harness::dcc_fn_body_at("ptr-arith-width", src, opt, func);
+            let body = harness::dcc_legacy_fn_body_at("ptr-arith-width", src, opt, func);
             let adds: Vec<&str> = body
                 .lines()
                 .map(str::trim_start)

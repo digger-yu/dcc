@@ -57,7 +57,7 @@ fn check_mem(mir: &MirFunction, m: &MemOperand) -> Result<(), String> {
             return Err(format!("invalid SIB scale {}", scale));
         }
     }
-    if !(m.width == 1 || m.width == 2 || m.width == 4 || m.width == 8) {
+    if !matches!(m.width, 1 | 2 | 4 | 8 | 16) {
         return Err(format!("invalid memory operand width {}", m.width));
     }
     Ok(())

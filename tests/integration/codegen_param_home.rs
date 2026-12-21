@@ -146,11 +146,19 @@ fn param_home_skips_volatile_params() {
 #[test]
 fn param_home_is_on_by_default() {
     let src = "int f(int n){int s=0;for(int i=0;i<n;i++)s+=n;return s;}\n";
-    let (o0, b0) =
-        run_compile_object_env("cold-param-default", src, "-O2", &[("DCC_HOME_PARAMS", "0")]);
-    let (o1, b1) =
-        run_compile_object_env("cold-param-default", src, "-O2", &[("DCC_HOME_PARAMS", "1")]);
-    let (od, bd) = run_compile_object_env("cold-param-default", src, "-O2", &[]);
+    let (o0, b0) = run_compile_object_env(
+        "cold-param-default",
+        src,
+        "-O2",
+        &[("DCC_HOME_PARAMS", "0"), ("DCC_MIR", "0")],
+    );
+    let (o1, b1) = run_compile_object_env(
+        "cold-param-default",
+        src,
+        "-O2",
+        &[("DCC_HOME_PARAMS", "1"), ("DCC_MIR", "0")],
+    );
+    let (od, bd) = run_compile_object_env("cold-param-default", src, "-O2", &[("DCC_MIR", "0")]);
     assert!(o0.status.success() && o1.status.success() && od.status.success());
     assert_eq!(bd, b1, "默认位不是「开」⇒ 默认路径与显式 =1 不一致");
     assert_ne!(bd, b0, "两档产物相同 ⇒ 这条判据是空跑（旋钮没接上）");

@@ -2597,7 +2597,7 @@ impl Codegen {
                     } else if let Some((anon_name, vaddr)) = self.materialize_compound_literal(lit)
                     {
                         let lit_ty = lit.ty();
-                        self.globals_raw.insert(
+                        std::sync::Arc::make_mut(&mut self.globals_raw).insert(
                             anon_name,
                             GlobalVar {
                                 offset: vaddr - self.entry,
@@ -3261,7 +3261,7 @@ impl Codegen {
         let section = (base, 3u16); // .data
         let vaddr = self.entry + section.0;
         // 记录匿名对象 (嵌套 AddrOf→CompoundLit 时 eval_global_lvalue_offset 可查找)
-        self.globals_raw.insert(
+        std::sync::Arc::make_mut(&mut self.globals_raw).insert(
             anon_name.clone(),
             GlobalVar {
                 offset: section.0,
@@ -3317,7 +3317,7 @@ impl Codegen {
         while !self.data_section.len().is_multiple_of(align) {
             self.data_section.push(0);
         }
-        self.globals_raw.insert(
+        std::sync::Arc::make_mut(&mut self.globals_raw).insert(
             anon_name.clone(),
             GlobalVar {
                 offset: base,

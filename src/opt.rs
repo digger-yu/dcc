@@ -1126,7 +1126,7 @@ fn run_ssa_passes(
         // `#facts_clone`：`ModuleFacts` 整表深拷（1647 函数规模下 `funcs` 是主体）。
         // L2 值不值得做，就看这一格占 TU 的比例。
         let _s = crate::pass_probe::span("ssa_passes#facts_clone");
-        Some(crate::facts::install(std::rc::Rc::new(facts.clone())))
+        Some(crate::facts::install(std::sync::Arc::new(facts.clone())))
     } else {
         None
     };

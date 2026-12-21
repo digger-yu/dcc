@@ -65,7 +65,7 @@ impl Codegen {
         }
         // 记录函数大小
         let func_end = self.pos();
-        self.func_sizes
+        std::sync::Arc::make_mut(&mut self.func_sizes)
             .insert(f.name.name.to_string(), func_end - func_start);
     }
     fn gen_naked_asm_expr(&mut self, e: &Expr) {

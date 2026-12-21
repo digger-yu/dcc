@@ -836,12 +836,12 @@ fn global_load_store_matrix() {
     for (key, sz, ty, load_w) in cases {
         for r in 0..16u8 {
             let mut load = cg();
-            load.globals_raw.insert(key.to_string(), var(sz, &ty));
+            std::sync::Arc::make_mut(&mut load.globals_raw).insert(key.to_string(), var(sz, &ty));
             load.emit_global_load(r, key);
             check(&load, &format!("load {key} -> r{r} sz={sz}"), &[name(r, load_w)]);
 
             let mut store = cg();
-            store.globals_raw.insert(key.to_string(), var(sz, &ty));
+            std::sync::Arc::make_mut(&mut store.globals_raw).insert(key.to_string(), var(sz, &ty));
             store.emit_global_store(r, key);
             // 存回侧的目标就在 ModRM.reg 上，宽度即变量宽度。
             check(&store, &format!("store r{r} -> {key} sz={sz}"), &[name(r, sz * 8)]);
@@ -878,7 +878,7 @@ fn tls_local_exec_matrix() {
     for r in 0..16u8 {
         let mut c = cg();
         c.relocatable = true;
-        c.globals_raw
+        std::sync::Arc::make_mut(&mut c.globals_raw)
             .insert("t".to_string(), tls_var(8, Type::Long));
         c.emit_tls_addr(r, "t");
         let ls = lines_of(&c.code);
@@ -916,7 +916,7 @@ fn tls_local_exec_matrix() {
         for r in 0..16u8 {
             let mut c = cg();
             c.relocatable = true;
-            c.globals_raw
+            std::sync::Arc::make_mut(&mut c.globals_raw)
                 .insert("t".to_string(), tls_var(sz, ty.clone()));
             c.emit_tls_load(r, "t", sz, matches!(ty, Type::Char | Type::Short | Type::Int), 0);
             assert_eq!(c.code[0], 0x64, "sz={sz} r{r}: 直读没发 `%fs` 前缀");
@@ -947,7 +947,7 @@ fn tls_local_exec_matrix() {
         for r in 0..16u8 {
             let mut c = cg();
             c.relocatable = true;
-            c.globals_raw
+            std::sync::Arc::make_mut(&mut c.globals_raw)
                 .insert("t".to_string(), tls_var(sz, ty.clone()));
             c.emit_tls_store(r, "t", sz, 16);
             assert_eq!(c.code[0], 0x64, "sz={sz} r{r}: 直写没发 `%fs` 前缀");
@@ -969,7 +969,7 @@ fn tls_local_exec_matrix() {
     for (ss, is_store) in [(true, false), (true, true), (false, false), (false, true)] {
         let mut c = cg();
         c.relocatable = true;
-        c.globals_raw
+        std::sync::Arc::make_mut(&mut c.globals_raw)
             .insert("td".to_string(), tls_var(if ss { 4 } else { 8 }, Type::Double.clone()));
         c.emit_tls_simd_mov(is_store, ss, 3, "td", 0);
         assert_eq!(c.code[0], 0x64, "simd {ss}/{is_store}: 没发 `%fs` 前缀");
@@ -991,7 +991,7 @@ fn tls_local_exec_matrix() {
     ] {
         let mut c = cg();
         c.relocatable = true;
-        c.globals_raw
+        std::sync::Arc::make_mut(&mut c.globals_raw)
             .insert("tl".to_string(), tls_var(16, Type::LongDouble));
         // 传进来的是 RIP 形那一格的 ModRM：/号一致，r/m 从 101 换成 100+SIB。
         let modrm_rip = 0x05 | ((ext & 7) << 3);
@@ -1010,8 +1010,7 @@ fn tls_local_exec_matrix() {
     // 非 relocatable（自联）那一侧**不许**走这三形：那是 `resolve()` 补模板偏移的另一本账。
     let mut c = cg();
     c.relocatable = false;
-    c.globals_raw
-        .insert("t".to_string(), tls_var(8, Type::Long));
+    std::sync::Arc::make_mut(&mut c.globals_raw).insert("t".to_string(), tls_var(8, Type::Long));
     c.emit_global_addr(0, "t");
     assert_eq!(c.pending_tls_rels.len(), 0, "自联那一侧不该登记 local-exec 重定位");
     assert_eq!(c.pending_data_rels.len(), 1, "自联那一侧仍走 RIP 相对那一本账");

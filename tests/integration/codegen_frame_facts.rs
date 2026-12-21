@@ -193,7 +193,11 @@ int main(void) { return join(1, 3) + join(2, 5) + join(7, 9) >= -3 ? 0 : 1; }
             "a2j",
             SRC,
             &["-O2"],
-            &[("DCC_BLOCKOPT_RULES", rules), ("DCC_KILL_ALL_STAT", "1")],
+            &[
+                ("DCC_BLOCKOPT_RULES", rules),
+                ("DCC_KILL_ALL_STAT", "1"),
+                ("DCC_MIR", "0"),
+            ],
         );
         e.lines()
             .filter(|l| l.contains("site=a2_intersect"))

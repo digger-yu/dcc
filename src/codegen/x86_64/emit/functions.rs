@@ -15,7 +15,7 @@ use std::collections::HashMap;
 /// 当前线程可见的模块事实集（`compile_func` 逐函数读取）。
 ///
 /// `DCC_FACTS_OFF=1` 一律 `None`（即使外层恰好装着事实集也退回旧路径）。
-fn emit_facts() -> Option<std::rc::Rc<crate::facts::ModuleFacts>> {
+fn emit_facts() -> Option<std::sync::Arc<crate::facts::ModuleFacts>> {
     if crate::facts::facts_off() {
         return None;
     }
@@ -32,7 +32,7 @@ fn install_emit_facts(prog: &Program) -> Option<crate::facts::FactsScope> {
         return None;
     }
     let facts = crate::facts::ModuleFacts::build_materialized(prog);
-    Some(crate::facts::install(std::rc::Rc::new(facts)))
+    Some(crate::facts::install(std::sync::Arc::new(facts)))
 }
 
 /// 回退开关（`DCC_FRAME_TEMP_ZERO=0`）：`SpillDepth::NoSite` 仍保留 1 个 temp 槽。
@@ -52,6 +52,11 @@ impl Codegen {
     pub fn emit_functions(&mut self, prog: &Program) {
         // MIR TU-wide facts are computed once before serial/parallel dispatch.
         crate::codegen::x86_64::mir::prepare_tu(self, prog);
+        // Compute the TU-wide address-escape and asm-operand scans once on the
+        // main instance so parallel workers can inherit them instead of
+        // rescanning the whole Program for every function.
+        self.collect_addr_escaped(prog);
+        self.collect_asm_operand_names(prog);
         // 本模块事实集只算一次，逐函数消费者从它取 guard / escaped / jump_edges。
         let _facts_scope = install_emit_facts(prog);
         // Collect names of __attribute__((copy(fn))) functions: they must
@@ -68,7 +73,7 @@ impl Codegen {
                 }
             })
             .collect();
-        let top_funcs: Vec<FuncDecl> = prog
+        let top_funcs: Vec<&FuncDecl> = prog
             .decls
             .iter()
             .filter_map(|d| {
@@ -95,7 +100,7 @@ impl Codegen {
                         return None;
                     }
                     if f.body.is_some() {
-                        Some((**f).clone())
+                        Some(&**f)
                     } else {
                         None
                     }
@@ -140,7 +145,20 @@ impl Codegen {
                 }
             }
         }
-        if self.parallel_codegen && self.relocatable && top_funcs.len() >= 2 {
+        let auto_mir_parallel = self.opt_level >= 2
+            && crate::codegen::x86_64::mir::is_enabled_at(self.opt_level)
+            && self.relocatable
+            && !self.emit_asm_text
+            && std::env::var_os("DCC_NO_PARALLEL").is_none()
+            && !matches!(
+                std::env::var("DCC_PARALLEL").as_deref(),
+                Ok("0") | Ok("false") | Ok("off") | Ok("no")
+            );
+        if (self.parallel_codegen || auto_mir_parallel)
+            && self.relocatable
+            && !self.emit_asm_text
+            && top_funcs.len() >= 2
+        {
             self.emit_functions_parallel(&top_funcs, prog);
             return;
         }
@@ -190,8 +208,9 @@ impl Codegen {
         // 嵌套函数体是递归的，顶层函数的集合已经覆盖它）。旧路径保留给
         // `DCC_FACTS_OFF=1`。
         if let Some(facts) = emit_facts() {
+            let escaped = std::sync::Arc::make_mut(&mut self.addr_escaped);
             for ff in facts.funcs.values() {
-                self.addr_escaped.extend(ff.escaped_names.iter().cloned());
+                escaped.extend(ff.escaped_names.iter().cloned());
             }
             return;
         }
@@ -205,7 +224,7 @@ impl Codegen {
             let Some(b) = &f.body else {
                 continue;
             };
-            self.addr_escaped
+            std::sync::Arc::make_mut(&mut self.addr_escaped)
                 .extend(crate::ast_gvn::addr_escaped_names(b));
         }
     }
@@ -256,7 +275,8 @@ impl Codegen {
             return;
         }
         self.asm_operand_names_done = true;
-        self.asm_operand_names = crate::ast_asm::program_asm_operand_names(prog);
+        self.asm_operand_names =
+            std::sync::Arc::new(crate::ast_asm::program_asm_operand_names(prog));
     }
 
     /// 递归收集块内（含嵌套语句）的全部局部变量声明。
@@ -821,11 +841,12 @@ impl Codegen {
         // `prog`，判据又只需一次 AST 遍历），所以这里也要收；主 Codegen 在
         // `compile_module` 已收过，`done` 位让它成为空操作。
         self.collect_asm_operand_names(prog);
-        for (n, b) in self.global_homes.clone() {
-            if !self.register_binding_allowed(&n) {
+        let global_homes = std::sync::Arc::clone(&self.global_homes);
+        for (n, b) in global_homes.iter() {
+            if !self.register_binding_allowed(n) {
                 continue;
             }
-            self.homes.insert(n, b);
+            self.homes.insert(*n, b.clone());
         }
         // 形参的家（`DCC_HOME_PARAMS=1` 时由 `ssa::regalloc::deliver` 写在 `Param::home`）。
         // 同样必须在 `resync_pins` / `reset_reg_tracker` **之前**注入：那两个函数从
@@ -1929,7 +1950,7 @@ impl Codegen {
                 // mov [r13 + static_chain_offset], r10
                 self.store_stack(10, self.static_chain_offset);
                 // 登记本帧链槽偏移: 后代嵌套函数多层上溯静态链时逐帧使用
-                self.nested_chain_offsets
+                std::sync::Arc::make_mut(&mut self.nested_chain_offsets)
                     .insert(self.current_func_name.clone(), self.static_chain_offset);
             }
             // ftrace: -pg inserts call mcount after prologue
@@ -2222,7 +2243,7 @@ impl Codegen {
                 .cloned()
                 .unwrap_or_else(|| orig_name.to_string());
             let tramp_off = self.gen_trampoline(&unique_name);
-            self.nested_tramp_offsets.insert(unique_name, tramp_off);
+            std::sync::Arc::make_mut(&mut self.nested_tramp_offsets).insert(unique_name, tramp_off);
         }
         if !self.trampoline_slots.is_empty() {
             self.emit_mprotect_for_stack();
@@ -2460,7 +2481,7 @@ impl Codegen {
         }
         // 记录函数大小
         let func_end = self.pos();
-        self.func_sizes
+        std::sync::Arc::make_mut(&mut self.func_sizes)
             .insert(f.name.name.to_string(), func_end - func_start);
         // 影子表读数：`total` 是影子表本可转发而真实表
         // 没转发的总次数（= 总上限），四个 `hit_*` 按「存槽之后发生得最晚的那一种
@@ -2628,7 +2649,7 @@ impl Codegen {
                 // 重命名函数声明并编译
                 nf_decl.name.name = unique_name.clone().into();
                 // 将嵌套函数加入 defined_funcs，这样 ELF 发射器知道它的符号
-                self.defined_funcs.insert(unique_name.clone());
+                std::sync::Arc::make_mut(&mut self.defined_funcs).insert(unique_name.clone());
                 // 非局部 goto 要用父帧长把 %rsp 拉回父帧底（见
                 // `Codegen::nonlocal_parent_frame`）。用循环外取的
                 // `parent_frame_size` 快照：父函数正在发体中段时

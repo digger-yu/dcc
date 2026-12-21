@@ -76,14 +76,14 @@ impl Codegen {
             let unique_name =
                 format!("{}_{}.{}", orig_name, parent_name, self.nested_func_rename_counter);
             self.nested_func_rename_counter += 1;
-            self.nested_func_renames
+            std::sync::Arc::make_mut(&mut self.nested_func_renames)
                 .entry(parent_name.to_string())
                 .or_default()
                 .insert(orig_name.to_string(), unique_name.clone());
             // 唯一名 → 定义父函数名 (静态链上溯与符号发射都靠这两张表反查)
-            self.nested_func_parent
+            std::sync::Arc::make_mut(&mut self.nested_func_parent)
                 .insert(unique_name.clone(), parent_name.to_string());
-            self.nested_funcs
+            std::sync::Arc::make_mut(&mut self.nested_funcs)
                 .insert(unique_name.clone(), nf.upvars.clone());
             if let Some(body) = &nf.body {
                 descended.push((unique_name, body.clone()));

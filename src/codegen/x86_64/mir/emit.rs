@@ -209,12 +209,13 @@ fn emit_load(
     let idx_n = index.and_then(|(r, s)| gp_of(r).map(|n| (n, s)));
     let mut out = Vec::new();
     if let Some(xmm) = xmm_of(dst) {
-        out.push(if width == 4 { 0xF3 } else { 0xF2 });
+        let vector = width == 16;
+        out.push(if vector || width == 4 { 0xF3 } else { 0xF2 });
         let (ix, is) = idx_n.unwrap_or((0, 1));
         let x = if idx_n.is_some() { ix } else { 0 };
         let _ = is;
         push_rex(&mut out, false, xmm, x, base_n, false);
-        out.extend_from_slice(&[0x0F, 0x10]);
+        out.extend_from_slice(&[0x0F, if vector { 0x6F } else { 0x10 }]);
         push_modrm_mem(&mut out, xmm, base_n, idx_n, disp);
         emit(cg, &out);
         return;
@@ -275,10 +276,11 @@ fn emit_store(
     if let Value::Reg(r) = src {
         if let Some(xmm) = xmm_of(*r) {
             let mut out = Vec::new();
-            out.push(if width == 4 { 0xF3 } else { 0xF2 });
+            let vector = width == 16;
+            out.push(if vector || width == 4 { 0xF3 } else { 0xF2 });
             let x = idx_n.map(|(n, _)| n).unwrap_or(0);
             push_rex(&mut out, false, xmm, x, base_n, false);
-            out.extend_from_slice(&[0x0F, 0x11]);
+            out.extend_from_slice(&[0x0F, if vector { 0x7F } else { 0x11 }]);
             push_modrm_mem(&mut out, xmm, base_n, idx_n, disp);
             emit(cg, &out);
             return;
@@ -2601,11 +2603,27 @@ fn mir_dump_env(name: &'static str) -> Option<String> {
     }
 }
 
+/// Whether MIR is enabled for a given optimization level.
+///
+/// `DCC_MIR=0/false/off/no` is the explicit legacy fallback; `DCC_MIR=1/true/on`
+/// forces MIR at every level (useful for O0/O1 testing); unset defaults to MIR
+/// at -O2/-O3 and legacy at -O0/-O1.
+pub(crate) fn is_enabled_at(opt_level: u8) -> bool {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("DCC_MIR").unwrap_or_default().as_str() {
+        "0" | "false" | "off" | "no" => 0,
+        "1" | "true" | "on" => 1,
+        _ => 2,
+    });
+    match mode {
+        0 => false,
+        1 => true,
+        _ => opt_level >= 2,
+    }
+}
+
 pub(crate) fn is_enabled() -> bool {
-    static MIR_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *MIR_ENABLED.get_or_init(|| {
-        matches!(std::env::var("DCC_MIR").unwrap_or_default().as_str(), "1" | "true" | "on")
-    })
+    is_enabled_at(2)
 }
 
 /// Cheap pre-filter for functions that may be handled by MIR.  Functions
@@ -2812,7 +2830,7 @@ pub(crate) fn lower_mir_for_inline(
 /// Compute TU-wide MIR facts once (eligibility + program symbol/param tables)
 /// and stash them on the Codegen snapshot for workers/L1 reuse.
 pub(crate) fn prepare_tu(cg: &mut Codegen, prog: &Program) {
-    if !is_enabled() {
+    if !is_enabled_at(cg.opt_level) {
         return;
     }
     // Per-TU cache clear: a callee lowered for one caller may be reused by
@@ -2822,7 +2840,10 @@ pub(crate) fn prepare_tu(cg: &mut Codegen, prog: &Program) {
         cg.mir_tu_eligible = Some(tu_eligible(cg, prog));
     }
     if cg.mir_tu_eligible == Some(true) && cg.mir_program_sigs.is_none() {
-        cg.mir_program_sigs = Some(std::sync::Arc::new(lower::ProgramSigs::build(prog)));
+        cg.mir_program_sigs = Some(std::sync::Arc::new(lower::ProgramSigs::build_with_static_map(
+            prog,
+            Some(&cg.static_local_map),
+        )));
     }
 }
 
@@ -2836,8 +2857,7 @@ pub(crate) fn try_emit_function(
     func_start: u64,
     pending_start: usize,
 ) -> bool {
-    // MIR is opt-in; DCC_MIR=0/unset keeps the legacy AST emitter.
-    if !is_enabled() {
+    if !is_enabled_at(cg.opt_level) {
         return false;
     }
     if !mir_fn_filter(&f.name.name) {
@@ -3019,7 +3039,7 @@ pub(crate) fn try_emit_function(
     let prologue_end = emit_function_body(cg, &mir, &layout, func_start);
     let emit_us = t.elapsed().as_micros();
     let func_end = cg.pos();
-    cg.func_sizes
+    std::sync::Arc::make_mut(&mut cg.func_sizes)
         .insert(f.name.name.to_string(), func_end.saturating_sub(func_start));
     let cfi = build_cfi(&layout, prologue_end);
     cg.func_cfi.insert(f.name.name.to_string(), cfi);

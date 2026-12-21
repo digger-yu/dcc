@@ -133,8 +133,8 @@ pub(crate) fn assert_cold_same_value(t: &(i32, i32, String, String, Vec<u8>, Vec
 /// `off` 臂显式带 `DCC_HOME_PARAMS=0`：不显式写就等于把判据交给外部环境
 /// （整套用例带 `=1` 跑时两臂会同形，判据空跑）。
 pub(crate) fn param_home_run(name: &str, src: &str) -> (i32, i32, String, String) {
-    let off: &[(&str, &str)] = &[("DCC_HOME_PARAMS", "0")];
-    let on: &[(&str, &str)] = &[("DCC_HOME_PARAMS", "1")];
+    let off: &[(&str, &str)] = &[("DCC_HOME_PARAMS", "0"), ("DCC_MIR", "0")];
+    let on: &[(&str, &str)] = &[("DCC_HOME_PARAMS", "1"), ("DCC_MIR", "0")];
     let (o1, e1) = run_compile_and_run_env(name, src, &["-O2"], off);
     let (o2, e2) = run_compile_and_run_env(name, src, &["-O2"], on);
     assert!(o1.status.success() && o2.status.success(), "编译失败");
@@ -159,8 +159,10 @@ pub(crate) fn param_home_run(name: &str, src: &str) -> (i32, i32, String, String
 
 /// 两档编到对象，返回字节（结构判据用）。off 同样显式写 `=0`。
 pub(crate) fn param_home_objects(name: &str, src: &str) -> (Vec<u8>, Vec<u8>) {
-    let (_o1, b1) = run_compile_object_env(name, src, "-O2", &[("DCC_HOME_PARAMS", "0")]);
-    let (_o2, b2) = run_compile_object_env(name, src, "-O2", &[("DCC_HOME_PARAMS", "1")]);
+    let (_o1, b1) =
+        run_compile_object_env(name, src, "-O2", &[("DCC_HOME_PARAMS", "0"), ("DCC_MIR", "0")]);
+    let (_o2, b2) =
+        run_compile_object_env(name, src, "-O2", &[("DCC_HOME_PARAMS", "1"), ("DCC_MIR", "0")]);
     (b1, b2)
 }
 

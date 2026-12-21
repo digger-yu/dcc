@@ -80,6 +80,24 @@ pub(crate) fn scalar_of(ty: &Type) -> Option<Scalar> {
     })
 }
 
+/// SysV/GCC bit-field sign rule (mirrors the legacy emitter's lvalue path):
+/// enums with all-nonnegative values use an unsigned compatible type unless an
+/// explicit signed underlying type was declared; unsigned scalar types stay
+/// unsigned; `_BitInt` uses its own signedness.
+fn bitfield_is_unsigned(ty: &Type) -> bool {
+    match ty {
+        Type::UInt | Type::ULong | Type::ULongLong | Type::UShort | Type::UChar | Type::Bool => {
+            true
+        },
+        Type::Enum(_, values, underlying) => match underlying {
+            Some(u) => !scalar_of(&u.base).map(|s| s.signed).unwrap_or(false),
+            None => values.iter().all(|(_, v)| *v >= 0),
+        },
+        Type::BitInt { unsigned, .. } => *unsigned,
+        _ => false,
+    }
+}
+
 fn is_int_like(ty: &Type) -> bool {
     matches!(
         ty,
@@ -4385,9 +4403,11 @@ impl<'a> Lowerer<'a> {
         } else {
             (direct, indirect)
         };
+        let mut forwarded_from_builtin = false;
         if let Some(name) = direct.as_deref() {
             if let Some(fwd) = mir_forward_builtin(name) {
                 direct = Some(fwd);
+                forwarded_from_builtin = true;
             } else if mir_mem_builtin(name)
                 && !self.defined_funcs.contains(name)
                 && mir_mem_inline_size(args).is_some()
@@ -4397,71 +4417,82 @@ impl<'a> Lowerer<'a> {
                 return self.lower_builtin_call(dst, name, args, ret_ty, span);
             }
         }
-        let param_tys: Option<Vec<Type>> = direct
-            .as_ref()
-            .and_then(|n| self.func_params.get(n).cloned())
-            .or_else(|| match callee {
-                Operand::Var(v) => match &v.ty {
-                    Type::Ptr(q) => match &q.base {
+        let param_tys: Option<Vec<Type>> = if forwarded_from_builtin {
+            None
+        } else {
+            direct
+                .as_ref()
+                .and_then(|n| self.func_params.get(n).cloned())
+                .or_else(|| match callee {
+                    Operand::Var(v) => match &v.ty {
+                        Type::Ptr(q) => match &q.base {
+                            Type::Func(_, ps) => Some(ps.iter().map(|q| q.base.clone()).collect()),
+                            _ => None,
+                        },
                         Type::Func(_, ps) => Some(ps.iter().map(|q| q.base.clone()).collect()),
                         _ => None,
                     },
-                    Type::Func(_, ps) => Some(ps.iter().map(|q| q.base.clone()).collect()),
                     _ => None,
-                },
-                _ => None,
-            });
+                })
+        };
         let mut lowered = Vec::with_capacity(args.len());
         let mut abi_gp = 0usize;
         let mut abi_xmm = 0usize;
         for (i, a) in args.iter().enumerate() {
             let declared = param_tys.as_ref().and_then(|ps| ps.get(i));
-            let ty = match declared {
-                Some(t) => t.clone(),
-                None => {
-                    // Variadic/unknown argument: default promotions.  Prefer
-                    // the AST argument type recorded by the SSA builder (an
-                    // SCCP-folded `__int128` expression becomes an untyped
-                    // `Operand::Int` and must not silently shrink to 64 bits).
-                    // Otherwise recover the literal type from the builder's
-                    // constant-type table; if a folded literal no longer fits
-                    // i32, promote it to long/ulong so it is neither truncated
-                    // nor stored as a 4-byte stack argument.
-                    let recorded = ssa_arg_tys.and_then(|tys| tys.get(i)).cloned();
-                    let mut t = recorded
-                        .or_else(|| self.operand_type_hint(a))
-                        .unwrap_or(Type::Int);
-                    if let Operand::Int(v) = a {
-                        if *v < i64::MIN as i128 || *v > u64::MAX as i128 {
-                            t = if *v < 0 { Type::Int128 } else { Type::UInt128 };
-                        } else if *v < i32::MIN as i128 || *v > i32::MAX as i128 {
-                            t = if *v >= i64::MIN as i128 && *v <= i64::MAX as i128 {
-                                Type::Long
-                            } else {
-                                Type::ULong
-                            };
+            let ty = if forwarded_from_builtin {
+                ssa_arg_tys
+                    .and_then(|tys| tys.get(i).cloned())
+                    .or_else(|| self.operand_type_hint(a))
+                    .unwrap_or(Type::Double)
+            } else {
+                match declared {
+                    Some(t) => t.clone(),
+                    None => {
+                        // Variadic/unknown argument: default promotions.  Prefer
+                        // the AST argument type recorded by the SSA builder (an
+                        // SCCP-folded `__int128` expression becomes an untyped
+                        // `Operand::Int` and must not silently shrink to 64 bits).
+                        // Otherwise recover the literal type from the builder's
+                        // constant-type table; if a folded literal no longer fits
+                        // i32, promote it to long/ulong so it is neither truncated
+                        // nor stored as a 4-byte stack argument.
+                        let recorded = ssa_arg_tys.and_then(|tys| tys.get(i)).cloned();
+                        let mut t = recorded
+                            .or_else(|| self.operand_type_hint(a))
+                            .unwrap_or(Type::Int);
+                        if let Operand::Int(v) = a {
+                            if *v < i64::MIN as i128 || *v > u64::MAX as i128 {
+                                t = if *v < 0 { Type::Int128 } else { Type::UInt128 };
+                            } else if *v < i32::MIN as i128 || *v > i32::MAX as i128 {
+                                t = if *v >= i64::MIN as i128 && *v <= i64::MAX as i128 {
+                                    Type::Long
+                                } else {
+                                    Type::ULong
+                                };
+                            }
                         }
-                    }
-                    // Array-typed expressions (string literals, array
-                    // temporaries from ?: or compound literals) decay to a
-                    // pointer in variadic argument context.
-                    if let Type::Array(elem, _) = t {
-                        t = Type::Ptr(elem);
-                    }
-                    match t {
-                        Type::Float => Type::Double,
-                        Type::Bool
-                        | Type::Char
-                        | Type::SChar
-                        | Type::UChar
-                        | Type::Char8
-                        | Type::Char16
-                        | Type::Char32
-                        | Type::Short
-                        | Type::UShort => Type::Int,
-                        other => other,
-                    }
-                },
+                        // Array-typed expressions (string literals, array
+                        // temporaries from ?: or compound literals) decay to a
+                        // pointer in variadic argument context.
+                        if let Type::Array(elem, _) = t {
+                            t = Type::Ptr(elem);
+                        }
+                        match t {
+                            Type::Float => Type::Double,
+                            Type::Bool
+                            | Type::Char
+                            | Type::SChar
+                            | Type::UChar
+                            | Type::Char8
+                            | Type::Char16
+                            | Type::Char32
+                            | Type::Short
+                            | Type::UShort => Type::Int,
+                            other => other,
+                        }
+                    },
+                }
             };
             if aggregate_ty(&ty) {
                 let n8 = mir_small_int_aggregate(&ty)?;
@@ -5198,7 +5229,7 @@ impl<'a> Lowerer<'a> {
                             span,
                         );
                     }
-                    let signed_field = scalar_of(&fty).map(|s| s.signed).unwrap_or(false);
+                    let signed_field = !bitfield_is_unsigned(&fty);
                     if signed_field && bw < total_bits {
                         let sh = total_bits - bw;
                         self.emit(
@@ -6179,6 +6210,10 @@ pub struct ProgramSigs {
     /// its private AST clone to the same mangled symbols the object emitter
     /// already registers, so SSA/lowering sees ordinary global storage.
     pub(crate) static_locals: HashMap<String, Vec<(String, String, u32, u32)>>,
+    /// Functions with at least one static local whose initializer requires
+    /// runtime emission (e.g. a function-pointer/volatile initializer).  The
+    /// MIR path leaves those functions to the legacy AST emitter.
+    pub(crate) runtime_init_static_funcs: HashSet<String>,
     /// MIR-mangled static table symbol -> source `&&label` names in its
     /// initializer.  Used to give each computed-goto dispatch its exact target
     /// set instead of the union of all label addresses in the function.
@@ -6188,6 +6223,13 @@ pub struct ProgramSigs {
 
 impl ProgramSigs {
     pub(crate) fn build(prog: &Program) -> Self {
+        Self::build_with_static_map(prog, None)
+    }
+
+    pub(crate) fn build_with_static_map(
+        prog: &Program,
+        actual_static_map: Option<&crate::static_locals::StaticLocalMap>,
+    ) -> Self {
         let mut names = HashSet::new();
         let mut defined = HashSet::new();
         let mut globals = HashSet::new();
@@ -6229,6 +6271,7 @@ impl ProgramSigs {
             }
         }
         let mut static_locals: HashMap<String, Vec<(String, String, u32, u32)>> = HashMap::new();
+        let mut runtime_init_static_funcs: HashSet<String> = HashSet::new();
         let mut static_table_labels: HashMap<String, Vec<String>> = HashMap::new();
         let sl = crate::static_locals::analyze_static_locals(prog);
         for (fsym, list) in &sl.by_function {
@@ -6236,6 +6279,15 @@ impl ProgramSigs {
             let mut entries = Vec::with_capacity(list.len());
             for info in list {
                 globals.insert(info.mangled_name.clone());
+                let needs_rt = info.needs_runtime_init
+                    || actual_static_map.is_some_and(|m| {
+                        m.by_mangled
+                            .get(info.mangled_name.as_str())
+                            .is_some_and(|i| i.needs_runtime_init)
+                    });
+                if needs_rt {
+                    runtime_init_static_funcs.insert(fname.clone());
+                }
                 if let Some(init) = &info.init {
                     let mut labels = Vec::new();
                     collect_label_addrs(init, &mut labels);
@@ -6288,6 +6340,7 @@ impl ProgramSigs {
             global_names: globals,
             func_params: params,
             static_locals,
+            runtime_init_static_funcs,
             static_table_labels,
             struct_defs,
         }
@@ -6653,6 +6706,9 @@ pub(crate) fn rewrite_static_locals(f: &mut FuncDecl, sigs: &ProgramSigs) -> boo
     };
     if entries.is_empty() {
         return true;
+    }
+    if sigs.runtime_init_static_funcs.contains(&fname) {
+        return false;
     }
     fn lookup(scopes: &[HashMap<String, Option<String>>], name: &str) -> Option<String> {
         for scope in scopes.iter().rev() {
@@ -7621,7 +7677,7 @@ pub(crate) fn lower_function(
                     index: None,
                     disp: 48 + (i as i64) * 16,
                     src: Value::Reg(Reg::Phys(PhysReg::xmm(i))),
-                    width: 8,
+                    width: 16,
                 },
                 &va_span,
             );

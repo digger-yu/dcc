@@ -20,6 +20,35 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_worker_heap() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    unsafe {
+        malloc_trim(0);
+    }
+}
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_worker_heap() {}
+
+/// Worker threads each keep a glibc arena that otherwise holds onto freed
+/// temporary Codegen/MIR pages after a function finishes.  Once the process
+/// RSS crosses a modest ceiling, let one worker trim the arenas; the atomic
+/// flag avoids all workers taking the allocator lock at once.
+fn maybe_trim_worker_heap() {
+    static TRIM_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    const RSS_TRIM_MB: u64 = 440;
+    if crate::debug::dbg_rss_kb() / 1024 <= RSS_TRIM_MB {
+        return;
+    }
+    if TRIM_LOCK.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    trim_worker_heap();
+    TRIM_LOCK.store(false, Ordering::Release);
+}
+
 impl Codegen {
     pub(in crate::codegen::x86_64) fn parallel_emit_ctx(&self) -> ParallelEmitCtx {
         ParallelEmitCtx {
@@ -41,29 +70,10 @@ impl Codegen {
             mir_program_sigs: self.mir_program_sigs.clone(),
             mir_tu_eligible: self.mir_tu_eligible,
             line_map: self.line_map.clone(),
-            globals: self
-                .globals_raw
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.clone(),
-                        ParallelGlobalSnap {
-                            offset: v.offset,
-                            size: v.size,
-                            section: v.section,
-                            is_tls: v.is_tls,
-                            // 下表三个字段以前被占位（`Type::Int` / `None` / `false`），
-                            // 于是同一个源文件在并行/串行两条路上选出不同指令（N12）。
-                            ty: v.ty.clone(),
-                            init: v.init.clone(),
-                            in_data_section: v.in_data_section,
-                        },
-                    )
-                })
-                .collect(),
+            globals_raw: std::sync::Arc::clone(&self.globals_raw),
             static_local_map: self.static_local_map.clone(),
             // 段表跟着快照走（见 `ParallelEmitCtx::global_seg` 的存在理由）
-            global_seg: self.global_seg.clone(),
+            global_seg: std::sync::Arc::clone(&self.global_seg),
             variadic_funcs: self.variadic_funcs.clone(),
             old_style_funcs: self.old_style_funcs.clone(),
             nested_funcs: self.nested_funcs.clone(),
@@ -84,6 +94,9 @@ impl Codegen {
             // 下标把它换成互不重叠的分区基址。
             label_base: self.next_label,
             label_span: u32::MAX - self.next_label,
+            module_facts: crate::facts::current(),
+            addr_escaped: self.addr_escaped.clone(),
+            asm_operand_names: self.asm_operand_names.clone(),
         }
     }
 
@@ -138,20 +151,7 @@ impl Codegen {
         cg.mir_program_sigs = ctx.mir_program_sigs;
         cg.mir_tu_eligible = ctx.mir_tu_eligible;
         cg.line_map = ctx.line_map;
-        for (name, snap) in ctx.globals {
-            cg.globals_raw.insert(
-                name,
-                GlobalVar {
-                    offset: snap.offset,
-                    size: snap.size,
-                    ty: snap.ty,
-                    init: snap.init,
-                    section: snap.section,
-                    is_tls: snap.is_tls,
-                    in_data_section: snap.in_data_section,
-                },
-            );
-        }
+        cg.globals_raw = ctx.globals_raw;
         // worker 重建 Codegen 时段表必须同时回位，否则段前缀只在主线程路径上出现
         cg.global_seg = ctx.global_seg;
         cg.static_local_map = ctx.static_local_map;
@@ -177,19 +177,34 @@ impl Codegen {
         // worker 的标号游标从分区基址起号。这是消除「每个 worker 都从 .L0 开始」
         // 那一路径同名覆盖的唯一插入点: `fresh_label` 本身不动, 保持单一真源。
         cg.next_label = ctx.label_base;
+        cg.addr_escaped = ctx.addr_escaped;
+        cg.addr_escaped_done = true;
+        cg.asm_operand_names = ctx.asm_operand_names;
+        cg.asm_operand_names_done = true;
         cg
     }
 
     pub(in crate::codegen::x86_64) fn emit_func_chunk(
-        ctx: ParallelEmitCtx,
-        f: FuncDecl,
+        template: &ParallelEmitCtx,
+        rodata: &mut Vec<u8>,
+        string_pool: &mut HashMap<Vec<u8>, u64>,
+        rodata_base: u64,
+        label_base: u32,
+        label_span: u32,
+        f: &FuncDecl,
         prog: &Program,
     ) -> FuncEmitChunk {
-        let rodata_base = ctx.rodata.len() as u64;
-        let label_base = ctx.label_base;
-        let label_span = ctx.label_span;
-        let mut cg = Self::codegen_from_parallel(ctx);
-        cg.compile_func_l1(&f, prog);
+        let keep_insn_records = template.emit_asm_text;
+        let mut c = template.clone();
+        // The worker owns the persistent baseline rodata/string_pool buffers.
+        // Move them into the fresh per-function Codegen and restore them to the
+        // snapshot state after extracting this function's delta.
+        c.rodata = std::mem::take(rodata);
+        c.string_pool = std::mem::take(string_pool);
+        c.label_base = label_base;
+        c.label_span = label_span;
+        let mut cg = Self::codegen_from_parallel(c);
+        cg.compile_func_l1(f, prog);
         // 本函数实际用掉的标号数。worker 内部就闭合 (不跨函数取号), 因此该值与
         // 调度 / 核数无关。
         let label_used = cg.next_label.saturating_sub(label_base);
@@ -215,38 +230,47 @@ impl Codegen {
             .copied()
             .unwrap_or(cg.code.len() as u64);
         let entry_offset = cg.labels.get(f.name.name.as_str()).copied().unwrap_or(0);
+        // Restore the shared baseline buffers for the next function.
+        cg.rodata.truncate(rodata_base as usize);
+        cg.string_pool.retain(|_, off| *off < rodata_base);
+        *rodata = std::mem::take(&mut cg.rodata);
+        *string_pool = std::mem::take(&mut cg.string_pool);
         FuncEmitChunk {
             name: f.name.name.to_string(),
-            code: cg.code,
+            code: std::mem::take(&mut cg.code),
             entry_offset,
             size,
-            labels: cg.labels,
-            pending: cg.pending,
-            string_refs: cg.string_refs,
-            float_refs: cg.float_refs,
-            x87_float_refs: cg.x87_float_refs,
-            pending_func_rels: cg.pending_func_rels,
-            pending_code_rels: cg.pending_code_rels,
-            pending_func_addr_rels: cg.pending_func_addr_rels,
-            pending_data_rels: cg.pending_data_rels,
-            pending_data_rel_tails: cg.pending_data_rel_tails.into_iter().collect(),
-            pending_sib_data_rels: cg.pending_sib_data_rels,
-            pending_data_rels_with_off: cg.pending_data_rels_with_off,
-            pending_tls_rels: cg.pending_tls_rels,
-            label_addr_refs: cg.label_addr_refs,
-            pending_custom_sec_rels: cg.pending_custom_sec_rels,
-            pushsection_code_ranges: cg.pushsection_code_ranges,
-            pushsection_label_offsets: cg.pushsection_label_offsets,
-            pending_asm_internal_symdisp_rels: cg.pending_asm_internal_symdisp_rels,
-            pending_asm_abs32_rels: cg.pending_asm_abs32_rels,
-            extra_sections: cg.extra_sections,
-            custom_sec_indices: cg.custom_sec_indices,
+            labels: std::mem::take(&mut cg.labels),
+            pending: std::mem::take(&mut cg.pending),
+            string_refs: std::mem::take(&mut cg.string_refs),
+            float_refs: std::mem::take(&mut cg.float_refs),
+            x87_float_refs: std::mem::take(&mut cg.x87_float_refs),
+            pending_func_rels: std::mem::take(&mut cg.pending_func_rels),
+            pending_code_rels: std::mem::take(&mut cg.pending_code_rels),
+            pending_func_addr_rels: std::mem::take(&mut cg.pending_func_addr_rels),
+            pending_data_rels: std::mem::take(&mut cg.pending_data_rels),
+            pending_data_rel_tails: std::mem::take(&mut cg.pending_data_rel_tails)
+                .into_iter()
+                .collect(),
+            pending_sib_data_rels: std::mem::take(&mut cg.pending_sib_data_rels),
+            pending_data_rels_with_off: std::mem::take(&mut cg.pending_data_rels_with_off),
+            pending_tls_rels: std::mem::take(&mut cg.pending_tls_rels),
+            label_addr_refs: std::mem::take(&mut cg.label_addr_refs),
+            pending_custom_sec_rels: std::mem::take(&mut cg.pending_custom_sec_rels),
+            pushsection_code_ranges: std::mem::take(&mut cg.pushsection_code_ranges),
+            pushsection_label_offsets: std::mem::take(&mut cg.pushsection_label_offsets),
+            pending_asm_internal_symdisp_rels: std::mem::take(
+                &mut cg.pending_asm_internal_symdisp_rels,
+            ),
+            pending_asm_abs32_rels: std::mem::take(&mut cg.pending_asm_abs32_rels),
+            extra_sections: std::mem::take(&mut cg.extra_sections),
+            custom_sec_indices: std::mem::take(&mut cg.custom_sec_indices),
             // C++ 零成本异常: CFI 事实与受保护调用点必须随 chunk 带回主 Codegen,
             // 否则并行产物与串行产物不一致 (不可复现), 且 FDE 的 CFA 规则会退回
             // 旧的常量段 —— unwinder 走不出本帧。
             func_cfi: cg.func_cfi.get(f.name.name.as_str()).copied(),
-            eh_funcs: cg.eh_funcs,
-            disasm_calls: cg.disasm_calls,
+            eh_funcs: std::mem::take(&mut cg.eh_funcs),
+            disasm_calls: std::mem::take(&mut cg.disasm_calls),
             // 本 worker 采集的「局部 → 位置」表必须带回主 Codegen，否则
             // 并行 `-g` 构建里 worker 编译的那些函数就一个变量 DIE 都没有。
             debug_var_facts: std::mem::take(&mut cg.debug_var_facts),
@@ -260,7 +284,12 @@ impl Codegen {
             asm_insn_log: std::mem::take(&mut cg.asm_insn_log),
             asm_passthrough: std::mem::take(&mut cg.asm_passthrough),
             asm_passthrough_regions: std::mem::take(&mut cg.asm_passthrough_regions),
-            insn_records: std::mem::take(&mut cg.insn_records),
+            insn_records: if keep_insn_records {
+                std::mem::take(&mut cg.insn_records)
+            } else {
+                cg.insn_records.clear();
+                Vec::new()
+            },
             emit_insn_stats: std::mem::take(&mut cg.emit_insn_stats),
             emit_insn_gas_hits: std::mem::take(&mut cg.emit_insn_gas_hits),
             new_rodata,
@@ -333,7 +362,7 @@ impl Codegen {
                 self.labels.insert(name.clone(), base + *off);
             }
         }
-        self.func_sizes.insert(chunk.name.clone(), chunk.size);
+        std::sync::Arc::make_mut(&mut self.func_sizes).insert(chunk.name.clone(), chunk.size);
         // 程序级符号事实上行（嵌套函数的 `defined_funcs`/`func_sizes` 只在本 worker
         // 里登过）：不回传则主 Codegen 的 ELF 阶段认不出那些符号（N1）。
         self.merge_symbol_facts(&chunk.facts);
@@ -778,7 +807,7 @@ impl Codegen {
     /// 函数级并行 emit：`-O2+` 多函数 TU 在 worker 线程中分块生成后按序合并。
     pub(in crate::codegen::x86_64) fn emit_functions_parallel(
         &mut self,
-        top_funcs: &[FuncDecl],
+        top_funcs: &[&FuncDecl],
         prog: &Program,
     ) {
         let n = top_funcs.len();
@@ -797,18 +826,36 @@ impl Codegen {
         // 每个 slot 一份互不重叠的标号区间。注意用的是 **slot 下标** 而不是
         // worker 编号 / 完成顺序: worker 靠 `next_job.fetch_add` 抢活, 任何建立在
         // 抢活结果上的号段都会让产物随调度抖动。slot 序 == 合并序 == 源码序。
-        let worker_ctx = |slot: usize| {
-            let mut c = ctx.as_ref().clone();
-            c.label_base = Self::parallel_label_base(label_origin, slot, label_span);
-            c.label_span = label_span;
-            c
+        // Each worker keeps one copy of the baseline rodata/string_pool and a
+        // cheap template whose heavy maps are Arc-shared with the parent ctx.
+        // Only the per-function delta buffers are owned per worker; Codegen is
+        // still constructed fresh per function so no scratch state leaks.
+        let worker_template = || {
+            let mut t = ctx.as_ref().clone();
+            let rodata = std::mem::take(&mut t.rodata);
+            let string_pool = std::mem::take(&mut t.string_pool);
+            (t, rodata, string_pool)
         };
 
         let chunks: Vec<FuncEmitChunk> = if degree <= 1 {
+            let (template, mut rodata, mut string_pool) = worker_template();
+            let rodata_base = rodata.len() as u64;
             top_funcs
                 .iter()
                 .enumerate()
-                .map(|(i, f)| Self::emit_func_chunk(worker_ctx(i), f.clone(), prog))
+                .map(|(i, f)| {
+                    let label_base = Self::parallel_label_base(label_origin, i, label_span);
+                    Self::emit_func_chunk(
+                        &template,
+                        &mut rodata,
+                        &mut string_pool,
+                        rodata_base,
+                        label_base,
+                        label_span,
+                        f,
+                        prog,
+                    )
+                })
                 .collect()
         } else {
             let next_job = AtomicUsize::new(0);
@@ -821,14 +868,37 @@ impl Codegen {
                     // 线程不受 shell ulimit -s 影响)。
                     std::thread::Builder::new()
                         .stack_size(64 * 1024 * 1024)
-                        .spawn_scoped(scope, || loop {
-                            let i = next_job.fetch_add(1, Ordering::Relaxed);
-                            if i >= n {
-                                break;
+                        .spawn_scoped(scope, || {
+                            let _facts_scope = ctx
+                                .module_facts
+                                .as_ref()
+                                .map(|a| crate::facts::install(a.clone()));
+                            let (template, mut rodata, mut string_pool) = worker_template();
+                            let rodata_base = rodata.len() as u64;
+                            let mut done_here = 0usize;
+                            loop {
+                                let i = next_job.fetch_add(1, Ordering::Relaxed);
+                                if i >= n {
+                                    break;
+                                }
+                                let label_base =
+                                    Self::parallel_label_base(label_origin, i, label_span);
+                                let chunk = Self::emit_func_chunk(
+                                    &template,
+                                    &mut rodata,
+                                    &mut string_pool,
+                                    rodata_base,
+                                    label_base,
+                                    label_span,
+                                    top_funcs[i],
+                                    prog,
+                                );
+                                slots.lock().unwrap()[i] = Some(chunk);
+                                done_here += 1;
+                                if done_here.is_multiple_of(4) {
+                                    maybe_trim_worker_heap();
+                                }
                             }
-                            let chunk =
-                                Self::emit_func_chunk(worker_ctx(i), top_funcs[i].clone(), prog);
-                            slots.lock().unwrap()[i] = Some(chunk);
                         })
                         .expect("failed to spawn codegen worker thread");
                 }
@@ -854,10 +924,10 @@ impl Codegen {
             .unwrap_or(label_origin);
         self.next_label = self.next_label.max(high_water);
 
-        for (f, chunk) in top_funcs.iter().zip(chunks.iter()) {
+        for (f, chunk) in top_funcs.iter().zip(chunks) {
             debug_assert_eq!(f.name.name, chunk.name);
             let func_align = f.alignment.unwrap_or(1).max(1);
-            self.merge_func_chunk(chunk.clone(), func_align);
+            self.merge_func_chunk(chunk, func_align);
         }
     }
 

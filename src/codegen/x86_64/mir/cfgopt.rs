@@ -593,7 +593,35 @@ struct PhiCopyCandidate {
 /// SSA dataflow because each definition site is checked to occur where the
 /// final destination is dead, and the unique consumer is removed.  Copy chains
 /// are processed from the end backwards over several rounds.
-fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &[Vec<BTreeSet<Reg>>]) -> bool {
+/// Per-instruction live-after sets for virtual registers, stored as dense
+/// bitsets.  All cfgopt consumers only query `Reg::Virt` membership, so
+/// tracking physical registers and cloning a BTreeSet per instruction was
+/// pure overhead on large functions.
+struct LiveAfter {
+    words: usize,
+    blocks: Vec<Vec<u64>>,
+}
+
+impl LiveAfter {
+    fn contains(&self, block: usize, idx: usize, r: Reg) -> bool {
+        let Reg::Virt(v) = r else {
+            return false;
+        };
+        let v = v as usize;
+        let w = v >> 6;
+        if w >= self.words {
+            return false;
+        }
+        let Some(flat) = self.blocks.get(block) else {
+            return false;
+        };
+        let base = idx * self.words;
+        flat.get(base + w)
+            .is_some_and(|bits| bits & (1u64 << (v & 63)) != 0)
+    }
+}
+
+fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &LiveAfter) -> bool {
     let nv = mir.vregs.len();
     if nv == 0 {
         return false;
@@ -712,11 +740,7 @@ fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &[Vec<BTreeSet<Reg>>]
                     break;
                 },
             }
-            if live_after
-                .get(db)
-                .and_then(|v| v.get(di_idx))
-                .is_some_and(|set| set.contains(&Reg::Virt(d as u32)))
-            {
+            if live_after.contains(db, di_idx, Reg::Virt(d as u32)) {
                 ok = false;
                 break;
             }
@@ -766,11 +790,7 @@ fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &[Vec<BTreeSet<Reg>>]
         let Some(f) = final_dst[i] else { continue };
         let freg = Reg::Virt(f);
         for &(db, di) in &c.defs {
-            if live_after
-                .get(db)
-                .and_then(|v| v.get(di))
-                .is_some_and(|set| set.contains(&freg))
-            {
+            if live_after.contains(db, di, freg) {
                 safe[i] = false;
                 break;
             }
@@ -866,12 +886,7 @@ fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &[Vec<BTreeSet<Reg>>]
                 let (db, di) = def_pos[slot as usize];
                 if let MirInstKind::Mov { src, .. } = &mir.blocks[db].insts[di].kind {
                     let src_is_s = matches!(src, Value::Reg(r) if *r == sreg);
-                    if !src_is_s
-                        && live_after
-                            .get(db)
-                            .and_then(|v| v.get(di))
-                            .is_some_and(|set| set.contains(&sreg))
-                    {
+                    if !src_is_s && live_after.contains(db, di, sreg) {
                         safe = false;
                         break;
                     }
@@ -884,11 +899,7 @@ fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &[Vec<BTreeSet<Reg>>]
             let mut sslot = def_head[s as usize];
             while sslot != u32::MAX {
                 let (db, di) = def_pos[sslot as usize];
-                if live_after
-                    .get(db)
-                    .and_then(|v| v.get(di))
-                    .is_some_and(|set| set.contains(&treg))
-                {
+                if live_after.contains(db, di, treg) {
                     safe = false;
                     break;
                 }
@@ -912,8 +923,12 @@ fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &[Vec<BTreeSet<Reg>>]
         .collect();
     for bb in &mut mir.blocks {
         for inst in &mut bb.insts {
-            for (&old, &new) in &rename {
-                replace_reg_in_kind(&mut inst.kind, old, new);
+            if !rename.is_empty() {
+                map_regs_in_kind(&mut inst.kind, &mut |r| {
+                    if let Some(&new) = rename.get(r) {
+                        *r = new;
+                    }
+                });
             }
             if let MirInstKind::Mov {
                 dst,
@@ -926,65 +941,96 @@ fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &[Vec<BTreeSet<Reg>>]
                 }
             }
         }
-        for (&old, &new) in &rename {
-            replace_reg_in_term(&mut bb.term, old, new);
+        if !rename.is_empty() {
+            map_term_regs(&mut bb.term, &mut |r| {
+                if let Some(&new) = rename.get(r) {
+                    *r = new;
+                }
+            });
         }
     }
     true
 }
 
-fn compute_live_after(mir: &MirFunction) -> Vec<Vec<BTreeSet<Reg>>> {
+fn compute_live_after(mir: &MirFunction) -> LiveAfter {
     let nblocks = mir.blocks.len();
-    let mut block_use: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
-    let mut block_def: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
+    let nv = mir.vregs.len();
+    let words = nv.div_ceil(64);
+    if words == 0 {
+        return LiveAfter {
+            words: 0,
+            blocks: vec![Vec::new(); nblocks],
+        };
+    }
+    let mut block_use: Vec<Vec<u64>> = vec![vec![0u64; words]; nblocks];
+    let mut block_def: Vec<Vec<u64>> = vec![vec![0u64; words]; nblocks];
     let mut inst_uses: Vec<Vec<(Vec<Reg>, Vec<Reg>)>> = vec![Vec::new(); nblocks];
+    let set_bit = |bits: &mut [u64], v: u32| {
+        bits[(v as usize) >> 6] |= 1u64 << ((v as usize) & 63);
+    };
+    let has_bit =
+        |bits: &[u64], v: u32| bits[(v as usize) >> 6] & (1u64 << ((v as usize) & 63)) != 0;
     for (bid, bb) in mir.blocks.iter().enumerate() {
-        let mut defined: BTreeSet<Reg> = BTreeSet::new();
-        let mut uses_set: BTreeSet<Reg> = BTreeSet::new();
+        let mut defined = vec![0u64; words];
+        let mut uses_set = vec![0u64; words];
         let mut iu = Vec::with_capacity(bb.insts.len());
         for inst in &bb.insts {
-            let (uses, defs) = inst_uses_defs(mir, inst);
+            let (mut uses, mut defs) = inst_uses_defs(mir, inst);
+            uses.retain(|r| r.virt().is_some());
+            defs.retain(|r| r.virt().is_some());
             for u in &uses {
-                if !defined.contains(u) {
-                    uses_set.insert(*u);
+                if let Reg::Virt(v) = *u {
+                    if !has_bit(&defined, v) {
+                        set_bit(&mut uses_set, v);
+                    }
                 }
             }
             for d in &defs {
-                defined.insert(*d);
+                if let Reg::Virt(v) = *d {
+                    set_bit(&mut defined, v);
+                }
             }
             iu.push((uses, defs));
         }
         let mut tu = Vec::new();
         term_uses(&bb.term, &mut tu);
         for u in tu {
-            if !defined.contains(&u) {
-                uses_set.insert(u);
+            if let Reg::Virt(v) = u {
+                if !has_bit(&defined, v) {
+                    set_bit(&mut uses_set, v);
+                }
             }
         }
         block_use[bid] = uses_set;
         block_def[bid] = defined;
         inst_uses[bid] = iu;
     }
-    let mut live_in: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
-    let mut live_out: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
+    let mut live_in: Vec<Vec<u64>> = vec![vec![0u64; words]; nblocks];
+    let mut live_out: Vec<Vec<u64>> = vec![vec![0u64; words]; nblocks];
+    let mut tmp_out = vec![0u64; words];
+    let mut tmp_in = vec![0u64; words];
     loop {
         let mut changed = false;
         for bid in (0..nblocks).rev() {
-            let mut out: BTreeSet<Reg> = BTreeSet::new();
+            for w in tmp_out.iter_mut() {
+                *w = 0;
+            }
             for s in mir.succs(bid as u32) {
                 if let Some(si) = live_in.get(s as usize) {
-                    out.extend(si.iter().copied());
+                    for (dst, src) in tmp_out.iter_mut().zip(si.iter()) {
+                        *dst |= *src;
+                    }
                 }
             }
-            let mut in_set = block_use[bid].clone();
-            for r in &out {
-                if !block_def[bid].contains(r) {
-                    in_set.insert(*r);
-                }
+            for w in 0..words {
+                tmp_in[w] = block_use[bid][w] | (tmp_out[w] & !block_def[bid][w]);
             }
-            if out != live_out[bid] || in_set != live_in[bid] {
-                live_out[bid] = out;
-                live_in[bid] = in_set;
+            if tmp_out != live_out[bid] {
+                live_out[bid].copy_from_slice(&tmp_out);
+                changed = true;
+            }
+            if tmp_in != live_in[bid] {
+                live_in[bid].copy_from_slice(&tmp_in);
                 changed = true;
             }
         }
@@ -992,46 +1038,57 @@ fn compute_live_after(mir: &MirFunction) -> Vec<Vec<BTreeSet<Reg>>> {
             break;
         }
     }
-    let mut live_after: Vec<Vec<BTreeSet<Reg>>> = (0..nblocks)
-        .map(|b| vec![BTreeSet::new(); mir.blocks[b].insts.len()])
-        .collect();
+    let mut blocks: Vec<Vec<u64>> = Vec::with_capacity(nblocks);
+    let mut live = vec![0u64; words];
     for bid in 0..nblocks {
         let bb = &mir.blocks[bid];
-        let mut live = live_out[bid].clone();
+        live.copy_from_slice(&live_out[bid]);
         let mut tu = Vec::new();
         term_uses(&bb.term, &mut tu);
         for u in tu {
-            live.insert(u);
+            if let Reg::Virt(v) = u {
+                set_bit(&mut live, v);
+            }
         }
+        let mut flat = vec![0u64; bb.insts.len() * words];
         for idx in (0..bb.insts.len()).rev() {
-            live_after[bid][idx] = live.clone();
+            let base = idx * words;
+            flat[base..base + words].copy_from_slice(&live);
             let (uses, defs) = &inst_uses[bid][idx];
             for d in defs {
-                live.remove(d);
+                if let Reg::Virt(v) = *d {
+                    live[(v as usize) >> 6] &= !(1u64 << ((v as usize) & 63));
+                }
             }
             for u in uses {
-                live.insert(*u);
+                if let Reg::Virt(v) = *u {
+                    live[(v as usize) >> 6] |= 1u64 << ((v as usize) & 63);
+                }
             }
         }
+        blocks.push(flat);
     }
-    live_after
+    LiveAfter { words, blocks }
 }
 
-fn replace_reg_in_term(term: &mut MirTerm, old: Reg, new: Reg) {
-    let r = |x: &mut Reg| {
-        if *x == old {
-            *x = new;
-        }
-    };
+fn map_term_regs(term: &mut MirTerm, map: &mut dyn FnMut(&mut Reg)) {
     match term {
-        MirTerm::Branch { cond, .. } => r(cond),
-        MirTerm::IndirectJump { target, .. } => r(target),
+        MirTerm::Branch { cond, .. } => map(cond),
+        MirTerm::IndirectJump { target, .. } => map(target),
         MirTerm::Ret {
             val: Some(Value::Reg(reg)),
             ..
-        } => r(reg),
+        } => map(reg),
         _ => {},
     }
+}
+
+fn replace_reg_in_term(term: &mut MirTerm, old: Reg, new: Reg) {
+    map_term_regs(term, &mut |x| {
+        if *x == old {
+            *x = new;
+        }
+    });
 }
 
 fn apply_rename(mir: &mut MirFunction, map: &HashMap<Reg, Reg>) {
@@ -1046,24 +1103,22 @@ fn apply_rename(mir: &mut MirFunction, map: &HashMap<Reg, Reg>) {
         }
         r
     };
+    // Pre-resolve the rename table once so every operand rewrite is a single
+    // HashMap lookup instead of walking use/def lists with repeated matches.
+    let resolved: HashMap<Reg, Reg> = map.keys().map(|&r| (r, resolve(r))).collect();
     for bb in &mut mir.blocks {
         for inst in &mut bb.insts {
-            let (uses, defs) = super::regalloc::inst_uses_defs_raw(inst);
-            for r in uses.into_iter().chain(defs) {
-                let nr = resolve(r);
-                if nr != r {
-                    replace_reg_in_kind(&mut inst.kind, r, nr);
+            map_regs_in_kind(&mut inst.kind, &mut |r| {
+                if let Some(&nr) = resolved.get(r) {
+                    *r = nr;
                 }
-            }
+            });
         }
-        let mut uses = Vec::new();
-        term_uses(&bb.term, &mut uses);
-        for r in uses {
-            let nr = resolve(r);
-            if nr != r {
-                replace_reg_in_term(&mut bb.term, r, nr);
+        map_term_regs(&mut bb.term, &mut |r| {
+            if let Some(&nr) = resolved.get(r) {
+                *r = nr;
             }
-        }
+        });
     }
 }
 
@@ -1118,7 +1173,7 @@ fn is_copy_to(inst: &MirInst, dst: Reg, src: Reg) -> bool {
 /// and no reachable block redefines `t` except through those copies.
 fn fold_two_address(
     mir: &mut MirFunction,
-    live_after: &[Vec<BTreeSet<Reg>>],
+    live_after: &LiveAfter,
     defs: &HashMap<Reg, usize>,
 ) -> bool {
     let (use_sites, def_sites) = use_def_sites(mir);
@@ -1182,7 +1237,7 @@ fn fold_two_address(
             }
             // `t` must be dead after the ALU: its old value has no further
             // uses, so writing it is safe.
-            if live_after[bid as usize][i + 1].contains(&Reg::Virt(t)) {
+            if live_after.contains(bid as usize, i + 1, Reg::Virt(t)) {
                 continue;
             }
             // Every reachable definition of `t` must be either before the move
@@ -1262,7 +1317,7 @@ fn fold_two_address(
 /// uses of `d` can read `s` directly.
 fn copy_propagate(
     mir: &mut MirFunction,
-    live_after: &[Vec<BTreeSet<Reg>>],
+    live_after: &LiveAfter,
     defs: &HashMap<Reg, usize>,
 ) -> bool {
     let mut map: HashMap<Reg, Reg> = HashMap::new();
@@ -1295,7 +1350,7 @@ fn copy_propagate(
                 continue;
             }
             let _ = width;
-            if live_after[bid][idx].contains(&Reg::Virt(*s)) {
+            if live_after.contains(bid, idx, Reg::Virt(*s)) {
                 continue;
             }
             map.insert(Reg::Virt(*d), Reg::Virt(*s));

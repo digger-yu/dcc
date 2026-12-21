@@ -4040,7 +4040,7 @@ impl Codegen {
                 return;
             }
         }
-        self.globals_raw.insert(
+        std::sync::Arc::make_mut(&mut self.globals_raw).insert(
             name.to_string(),
             crate::codegen::x86_64::GlobalVar {
                 offset: 0,

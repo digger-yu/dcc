@@ -647,7 +647,7 @@ fn collect_local_decls_expr(
 /// 值编号一碰就错。
 /// Full CFG-based SSA reconstruction for the MIR path.
 pub(crate) fn repair_ssa_phis(func: &mut Function) {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeSet, HashMap};
     let order = ordered_block_names(func);
     if !func.blocks.contains_key(&func.entry) {
         return;
@@ -657,142 +657,264 @@ pub(crate) fn repair_ssa_phis(func: &mut Function) {
     }
     crate::ssa::cfg::refresh_cfg(func);
     let doms = crate::ssa::dominators(func);
-    let reachable: Vec<String> = order
+    let nblocks = order.len();
+    let name_to_idx: HashMap<String, usize> = order
         .iter()
-        .filter(|b| doms.is_reachable(b))
-        .cloned()
+        .enumerate()
+        .map(|(i, n)| (n.clone(), i))
+        .collect();
+    let reachable: Vec<usize> = (0..nblocks)
+        .filter(|&i| doms.is_reachable(&order[i]))
         .collect();
     if reachable.is_empty() {
         return;
     }
-    let mut children: HashMap<String, Vec<String>> = HashMap::new();
-    let mut max_version: HashMap<String, u32> = HashMap::new();
-    let mut base_ty: HashMap<String, Type> = HashMap::new();
-    let mut param_vars: HashMap<String, SsaVar> = HashMap::new();
-    for p in &func.params {
-        param_vars.insert(p.base.clone(), p.clone());
-        let e = max_version.entry(p.base.clone()).or_insert(0);
-        *e = (*e).max(p.version);
-        base_ty
-            .entry(p.base.clone())
-            .or_insert_with(|| p.ty.clone());
+    let mut reach_mask = vec![false; nblocks];
+    for &b in &reachable {
+        reach_mask[b] = true;
     }
-    let mut base_defs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for b in &reachable {
-        if let Some(pid) = doms.idom_of(b) {
-            if pid != b.as_str() {
-                children.entry(pid.to_string()).or_default().push(b.clone());
+
+    // Successor index lists for the current CFG (derived from terminators, the
+    // same source as refresh_cfg, so stale succs caches cannot leak in).
+    fn collect_succs(
+        term: &Terminator,
+        name_to_idx: &HashMap<String, usize>,
+        out: &mut Vec<usize>,
+    ) {
+        let mut push = |name: &str| {
+            if let Some(&i) = name_to_idx.get(name) {
+                out.push(i);
             }
-        }
-        if let Some(bb) = func.blocks.get(b) {
-            for inst in &bb.insts {
-                if let Some(d) = &inst.dest {
-                    base_defs
-                        .entry(d.base.clone())
-                        .or_default()
-                        .insert(b.clone());
-                    max_version
-                        .entry(d.base.clone())
-                        .and_modify(|e| *e = (*e).max(d.version))
-                        .or_insert(d.version);
-                    base_ty
-                        .entry(d.base.clone())
-                        .or_insert_with(|| d.ty.clone());
+        };
+        match term {
+            Terminator::Jump(t) => push(t),
+            Terminator::Branch { t, f, .. } => {
+                push(t);
+                push(f);
+            },
+            Terminator::SwitchTable {
+                targets, default, ..
+            } => {
+                for t in targets {
+                    push(t.as_str());
                 }
-            }
+                if !targets.iter().any(|t| t == default) {
+                    push(default.as_str());
+                }
+            },
+            Terminator::Dispatch { targets, .. } => {
+                for t in targets {
+                    push(t.as_str());
+                }
+            },
+            Terminator::Ret { .. } | Terminator::Unreachable => {},
         }
     }
-    for base in param_vars.keys() {
-        base_defs
-            .entry(base.clone())
-            .or_default()
-            .insert(func.entry.clone());
-        if let Some(v) = param_vars.get(base) {
-            max_version
-                .entry(base.clone())
-                .and_modify(|e| *e = (*e).max(v.version))
-                .or_insert(v.version);
+    let mut succs_idx: Vec<Vec<usize>> = vec![Vec::new(); nblocks];
+    for (bi, name) in order.iter().enumerate() {
+        if let Some(bb) = func.blocks.get(name) {
+            collect_succs(&bb.term, &name_to_idx, &mut succs_idx[bi]);
         }
     }
-    for v in children.values_mut() {
-        v.sort();
+    let mut preds_idx: Vec<Vec<usize>> = vec![Vec::new(); nblocks];
+    for bi in 0..nblocks {
+        for &s in &succs_idx[bi] {
+            preds_idx[s].push(bi);
+        }
     }
-    let reach_set: HashSet<String> = reachable.iter().cloned().collect();
-    // Pruned SSA liveness: only insert a phi for a base that is live-in at the
-    // merge block.  Without this, every compiler temporary defined inside a
-    // loop gets a dead phi at the loop header; lowering emits edge copies for
-    // those dead phi destinations, which can clobber live registers when the
-    // register allocator sees an unused definition.
-    let mut use_b: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut def_b: HashMap<String, HashSet<String>> = HashMap::new();
-    for b in &reachable {
-        let Some(bb) = func.blocks.get(b) else {
+
+    fn visit_operand(o: &Operand, f: &mut dyn FnMut(&str)) {
+        match o {
+            Operand::Var(v) => f(v.base.as_str()),
+            Operand::Phi(pairs) => {
+                for (v, _) in pairs {
+                    f(v.base.as_str());
+                }
+            },
+            _ => {},
+        }
+    }
+    fn visit_kind_uses(kind: &InstKind, f: &mut dyn FnMut(&str)) {
+        if let InstKind::EhLandingPad { selector } = kind {
+            f(selector.base.as_str());
+            return;
+        }
+        crate::ssa::ir::for_each_inst_operand(kind, |o| visit_operand(o, f));
+    }
+    fn visit_term_uses(term: &Terminator, f: &mut dyn FnMut(&str)) {
+        match term {
+            Terminator::Ret { val: Some(o) } => visit_operand(o, f),
+            Terminator::Branch { cond, .. } => visit_operand(cond, f),
+            Terminator::SwitchTable { idx, .. } => visit_operand(idx, f),
+            Terminator::Dispatch { target, .. } => visit_operand(target, f),
+            _ => {},
+        }
+    }
+
+    fn intern(
+        name: &str,
+        base_ids: &mut HashMap<String, u32>,
+        base_names: &mut Vec<String>,
+        base_ty: &mut Vec<Option<Type>>,
+        max_version: &mut Vec<u32>,
+        base_defs: &mut Vec<BTreeSet<usize>>,
+    ) -> u32 {
+        if let Some(&id) = base_ids.get(name) {
+            return id;
+        }
+        let id = base_names.len() as u32;
+        base_ids.insert(name.to_string(), id);
+        base_names.push(name.to_string());
+        base_ty.push(None);
+        max_version.push(0);
+        base_defs.push(BTreeSet::new());
+        id
+    }
+
+    let mut base_ids: HashMap<String, u32> = HashMap::new();
+    let mut base_names: Vec<String> = Vec::new();
+    let mut base_ty: Vec<Option<Type>> = Vec::new();
+    let mut max_version: Vec<u32> = Vec::new();
+    let mut base_defs: Vec<BTreeSet<usize>> = Vec::new();
+    let mut param_bases: Vec<u32> = Vec::new();
+    for p in &func.params {
+        let id = intern(
+            &p.base,
+            &mut base_ids,
+            &mut base_names,
+            &mut base_ty,
+            &mut max_version,
+            &mut base_defs,
+        );
+        if base_ty[id as usize].is_none() {
+            base_ty[id as usize] = Some(p.ty.clone());
+        }
+        max_version[id as usize] = max_version[id as usize].max(p.version);
+        if !param_bases.contains(&id) {
+            param_bases.push(id);
+        }
+    }
+    // Intern every base appearing in a use or definition so liveness can use
+    // dense integer bitsets instead of string-keyed hash sets.
+    for &bi in &reachable {
+        let Some(bb) = func.blocks.get(&order[bi]) else {
             continue;
         };
-        let mut uses: HashSet<String> = HashSet::new();
-        let mut defs: HashSet<String> = HashSet::new();
         for inst in &bb.insts {
-            let mut local_uses: Vec<String> = Vec::new();
-            crate::ssa::ir::map_kind_vars_mut(&mut { inst.kind.clone() }, &mut |v| {
-                local_uses.push(v.base.clone());
+            visit_kind_uses(&inst.kind, &mut |base| {
+                intern(
+                    base,
+                    &mut base_ids,
+                    &mut base_names,
+                    &mut base_ty,
+                    &mut max_version,
+                    &mut base_defs,
+                );
             });
-            for u in local_uses {
-                if !defs.contains(&u) {
-                    uses.insert(u);
+            if let Some(d) = &inst.dest {
+                let id = intern(
+                    &d.base,
+                    &mut base_ids,
+                    &mut base_names,
+                    &mut base_ty,
+                    &mut max_version,
+                    &mut base_defs,
+                );
+                base_defs[id as usize].insert(bi);
+                max_version[id as usize] = max_version[id as usize].max(d.version);
+                if base_ty[id as usize].is_none() {
+                    base_ty[id as usize] = Some(d.ty.clone());
                 }
             }
-            if let Some(d) = &inst.dest {
-                defs.insert(d.base.clone());
+        }
+        visit_term_uses(&bb.term, &mut |base| {
+            intern(
+                base,
+                &mut base_ids,
+                &mut base_names,
+                &mut base_ty,
+                &mut max_version,
+                &mut base_defs,
+            );
+        });
+    }
+    for &id in &param_bases {
+        let entry_idx = name_to_idx[&func.entry];
+        base_defs[id as usize].insert(entry_idx);
+    }
+    let nb = base_names.len();
+    let words = nb.div_ceil(64).max(1);
+
+    // Dominator-tree children, sorted by block name for deterministic rename
+    // traversal (matching the previous HashMap<String, Vec<String>> ordering).
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); nblocks];
+    for &bi in &reachable {
+        if let Some(pid) = doms.idom_index_of(bi) {
+            if pid != bi {
+                children[pid].push(bi);
             }
         }
-        let mut term_uses: Vec<String> = Vec::new();
-        {
-            let mut t = bb.term.clone();
-            crate::ssa::ir::map_term_vars_mut(&mut t, &mut |v| {
-                term_uses.push(v.base.clone());
+    }
+    for v in children.iter_mut() {
+        v.sort_by(|&a, &b| order[a].cmp(&order[b]));
+    }
+
+    // Pruned SSA liveness in bitset form: only insert a phi for a base live-in
+    // at the merge block.  This preserves the exact liveness criterion while
+    // avoiding per-block/per-variable String clones.
+    let mut use_b: Vec<Vec<u64>> = vec![vec![0; words]; nblocks];
+    let mut def_b: Vec<Vec<u64>> = vec![vec![0; words]; nblocks];
+    for &bi in &reachable {
+        let Some(bb) = func.blocks.get(&order[bi]) else {
+            continue;
+        };
+        let mut defs = vec![0u64; words];
+        let mut uses = vec![0u64; words];
+        for inst in &bb.insts {
+            visit_kind_uses(&inst.kind, &mut |base| {
+                let id = base_ids[base] as usize;
+                if defs[id >> 6] & (1u64 << (id & 63)) == 0 {
+                    uses[id >> 6] |= 1u64 << (id & 63);
+                }
             });
-        }
-        for u in term_uses {
-            if !defs.contains(&u) {
-                uses.insert(u);
+            if let Some(d) = &inst.dest {
+                let id = base_ids[d.base.as_str()] as usize;
+                defs[id >> 6] |= 1u64 << (id & 63);
             }
         }
-        use_b.insert(b.clone(), uses);
-        def_b.insert(b.clone(), defs);
+        visit_term_uses(&bb.term, &mut |base| {
+            let id = base_ids[base] as usize;
+            if defs[id >> 6] & (1u64 << (id & 63)) == 0 {
+                uses[id >> 6] |= 1u64 << (id & 63);
+            }
+        });
+        use_b[bi] = uses;
+        def_b[bi] = defs;
     }
-    let mut live_in: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut live_out: HashMap<String, HashSet<String>> = HashMap::new();
-    for b in &reachable {
-        live_in.insert(b.clone(), use_b.get(b).cloned().unwrap_or_default());
-        live_out.insert(b.clone(), HashSet::new());
-    }
+    let mut live_in: Vec<Vec<u64>> = use_b.clone();
+    let mut live_out: Vec<Vec<u64>> = vec![vec![0; words]; nblocks];
+    let mut tmp_out = vec![0u64; words];
+    let mut tmp_in = vec![0u64; words];
     loop {
         let mut changed = false;
-        for b in reachable.iter().rev() {
-            let Some(bb) = func.blocks.get(b) else {
-                continue;
-            };
-            let succs = crate::ssa::term_succs_pub(&bb.term);
-            let mut out: HashSet<String> = HashSet::new();
-            for s in succs {
-                if let Some(li) = live_in.get(&s) {
-                    out.extend(li.iter().cloned());
+        for &bi in reachable.iter().rev() {
+            for w in tmp_out.iter_mut() {
+                *w = 0;
+            }
+            for &s in &succs_idx[bi] {
+                for (dst, src) in tmp_out.iter_mut().zip(live_in[s].iter()) {
+                    *dst |= *src;
                 }
             }
-            let defs = def_b.get(b).cloned().unwrap_or_default();
-            let uses = use_b.get(b).cloned().unwrap_or_default();
-            let mut new_in = uses;
-            for v in out.iter() {
-                if !defs.contains(v) {
-                    new_in.insert(v.clone());
-                }
+            for w in 0..words {
+                tmp_in[w] = use_b[bi][w] | (tmp_out[w] & !def_b[bi][w]);
             }
-            if live_out.get(b) != Some(&out) {
-                live_out.insert(b.clone(), out);
+            if tmp_out != live_out[bi] {
+                live_out[bi].copy_from_slice(&tmp_out);
                 changed = true;
             }
-            if live_in.get(b) != Some(&new_in) {
-                live_in.insert(b.clone(), new_in);
+            if tmp_in != live_in[bi] {
+                live_in[bi].copy_from_slice(&tmp_in);
                 changed = true;
             }
         }
@@ -800,69 +922,73 @@ pub(crate) fn repair_ssa_phis(func: &mut Function) {
             break;
         }
     }
-    let mut df: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for b in &reachable {
-        let preds: Vec<String> = func
-            .blocks
-            .get(b)
-            .map(|bb| {
-                bb.preds
-                    .iter()
-                    .filter(|p| reach_set.contains(*p))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+
+    // Dominance frontiers as dense block indices.
+    let mut df: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nblocks];
+    for &bi in &reachable {
+        let preds: Vec<usize> = preds_idx[bi]
+            .iter()
+            .copied()
+            .filter(|&p| reach_mask[p])
+            .collect();
         if preds.len() < 2 {
             continue;
         }
-        let bidom = doms.idom_of(b).map(|s| s.to_string());
+        let bidom = doms.idom_index_of(bi);
         for p in preds {
-            let mut runner = p.clone();
-            while Some(runner.clone()) != bidom {
-                df.entry(runner.clone()).or_default().insert(b.clone());
-                match doms.idom_of(&runner) {
-                    Some(next) if next != runner => runner = next.to_string(),
+            let mut runner = p;
+            while Some(runner) != bidom {
+                df[runner].insert(bi);
+                match doms.idom_index_of(runner) {
+                    Some(next) if next != runner => runner = next,
                     _ => break,
                 }
             }
         }
     }
-    let mut phi_info: Vec<(String, String)> = Vec::new();
-    for (base, def_blocks) in &base_defs {
-        let mut work: Vec<String> = def_blocks.iter().cloned().collect();
-        work.sort();
-        let mut has_phi: BTreeSet<String> = BTreeSet::new();
+    let mut phi_info: Vec<(usize, usize)> = Vec::new();
+    for id in 0..nb {
+        if base_defs[id].is_empty() {
+            continue;
+        }
+        let mut work: Vec<usize> = base_defs[id].iter().copied().collect();
+        work.sort_by(|&a, &b| order[a].cmp(&order[b]));
+        let mut has_phi: BTreeSet<usize> = BTreeSet::new();
+        let bit = 1u64 << (id & 63);
+        let word = id >> 6;
         while let Some(b) = work.pop() {
-            let Some(frontier) = df.get(&b) else {
-                continue;
-            };
-            for f in frontier {
-                if !reach_set.contains(f) {
+            for &f in &df[b] {
+                if !reach_mask[f] {
                     continue;
                 }
-                if !live_in.get(f).is_some_and(|s| s.contains(base)) {
+                if live_in[f][word] & bit == 0 {
                     continue;
                 }
-                if has_phi.insert(f.clone()) {
-                    work.push(f.clone());
-                    phi_info.push((f.clone(), base.clone()));
+                if has_phi.insert(f) {
+                    work.push(f);
+                    phi_info.push((f, id));
                 }
             }
         }
     }
-    phi_info.sort();
-    for (block_name, base) in phi_info {
-        let ver = max_version.entry(base.clone()).or_insert(0);
+    phi_info.sort_by(|&(ba, va), &(bb, vb)| {
+        order[ba]
+            .cmp(&order[bb])
+            .then_with(|| base_names[va].cmp(&base_names[vb]))
+    });
+    for (block_idx, base_id) in phi_info {
+        let base = base_names[base_id].clone();
+        let ver = &mut max_version[base_id];
         *ver += 1;
-        let ty = base_ty.get(&base).cloned().unwrap_or(Type::Int);
+        let ty = base_ty[base_id].clone().unwrap_or(Type::Int);
+        let block_name = order[block_idx].clone();
         let span = func
             .blocks
             .get(&block_name)
             .and_then(|b| b.insts.first().map(|i| i.span.clone()))
             .unwrap_or_else(|| func.span.clone());
         let dest = SsaVar {
-            base: base.clone(),
+            base,
             version: *ver,
             ty,
             span,
@@ -874,87 +1000,102 @@ pub(crate) fn repair_ssa_phis(func: &mut Function) {
             });
         }
     }
-    fn param_vars_for(func: &Function, base: &str) -> Option<SsaVar> {
-        func.params.iter().find(|p| p.base == base).cloned()
-    }
+
     fn rename_block(
         func: &mut Function,
-        b: &str,
-        children: &HashMap<String, Vec<String>>,
-        current: &mut HashMap<String, SsaVar>,
-        undo: &mut Vec<(String, Option<SsaVar>)>,
+        bi: usize,
+        order: &[String],
+        children: &[Vec<usize>],
+        name_to_idx: &HashMap<String, usize>,
+        base_ids: &HashMap<String, u32>,
+        current: &mut Vec<Option<SsaVar>>,
+        undo: &mut Vec<(usize, Option<SsaVar>)>,
     ) {
         let mark = undo.len();
-        let (phis, succs) = {
-            let bb = match func.blocks.get(b) {
+        let (phis, succs, block_name) = {
+            let name = &order[bi];
+            let bb = match func.blocks.get(name) {
                 Some(bb) => bb,
                 None => return,
             };
-            let succs = crate::ssa::term_succs_pub(&bb.term);
-            (bb.phis.len(), succs)
+            let mut succs = Vec::new();
+            collect_succs(&bb.term, name_to_idx, &mut succs);
+            (bb.phis.len(), succs, name.clone())
         };
-        if let Some(bb) = func.blocks.get(b) {
+        if let Some(bb) = func.blocks.get(&block_name) {
             for idx in 0..phis {
                 let dest = bb.phis[idx].dest.clone();
-                let old = current.insert(dest.base.clone(), dest);
-                undo.push((bb.phis[idx].dest.base.clone(), old));
+                let bid = base_ids[dest.base.as_str()] as usize;
+                let old = current[bid].replace(dest);
+                undo.push((bid, old));
             }
         }
         {
-            let bb = func.blocks.get_mut(b).unwrap();
+            let bb = func.blocks.get_mut(&block_name).unwrap();
             for inst in &mut bb.insts {
-                let cur = &*current;
-                crate::ssa::ir::map_kind_vars_mut(&mut inst.kind, &mut |v| {
-                    if let Some(nv) = cur.get(&v.base) {
-                        *v = nv.clone();
-                    }
-                });
+                {
+                    let cur = &*current;
+                    crate::ssa::ir::map_kind_vars_mut(&mut inst.kind, &mut |v| {
+                        if let Some(&bid) = base_ids.get(v.base.as_str()) {
+                            if let Some(nv) = cur[bid as usize].as_ref() {
+                                *v = nv.clone();
+                            }
+                        }
+                    });
+                }
                 if let Some(d) = inst.dest.clone() {
-                    let old = current.insert(d.base.clone(), d.clone());
-                    undo.push((d.base.clone(), old));
+                    let bid = base_ids[d.base.as_str()] as usize;
+                    let old = current[bid].replace(d);
+                    undo.push((bid, old));
                 }
             }
             let cur = &*current;
             crate::ssa::ir::map_term_vars_mut(&mut bb.term, &mut |v| {
-                if let Some(nv) = cur.get(&v.base) {
-                    *v = nv.clone();
+                if let Some(&bid) = base_ids.get(v.base.as_str()) {
+                    if let Some(nv) = cur[bid as usize].as_ref() {
+                        *v = nv.clone();
+                    }
                 }
             });
         }
-        for s in &succs {
-            if let Some(sbb) = func.blocks.get_mut(s) {
+        for &si in &succs {
+            let sname = &order[si];
+            if let Some(sbb) = func.blocks.get_mut(sname) {
                 for phi in &mut sbb.phis {
-                    if let Some(v) = current.get(&phi.dest.base) {
-                        phi.incoming.push((v.clone(), b.to_string()));
+                    if let Some(&bid) = base_ids.get(phi.dest.base.as_str()) {
+                        if let Some(v) = current[bid as usize].as_ref() {
+                            phi.incoming.push((v.clone(), block_name.clone()));
+                        }
                     }
                 }
             }
         }
-        if let Some(kids) = children.get(b) {
-            for c in kids {
-                rename_block(func, c, children, current, undo);
-            }
+        for &c in &children[bi] {
+            rename_block(func, c, order, children, name_to_idx, base_ids, current, undo);
         }
         while undo.len() > mark {
-            if let Some((base, old)) = undo.pop() {
-                match old {
-                    Some(v) => {
-                        current.insert(base, v);
-                    },
-                    None => {
-                        current.remove(&base);
-                    },
-                }
+            if let Some((bid, old)) = undo.pop() {
+                current[bid] = old;
             }
         }
     }
-    let mut current: HashMap<String, SsaVar> = HashMap::new();
+    let mut current: Vec<Option<SsaVar>> = vec![None; nb];
     for p in &func.params {
-        current.insert(p.base.clone(), p.clone());
+        let bid = base_ids[p.base.as_str()] as usize;
+        current[bid] = Some(p.clone());
     }
-    let mut undo: Vec<(String, Option<SsaVar>)> = Vec::new();
-    let entry = func.entry.clone();
-    rename_block(func, &entry, &children, &mut current, &mut undo);
+    let mut undo: Vec<(usize, Option<SsaVar>)> = Vec::new();
+    let entry_idx = name_to_idx[&func.entry];
+    rename_block(
+        func,
+        entry_idx,
+        &order,
+        &children,
+        &name_to_idx,
+        &base_ids,
+        &mut current,
+        &mut undo,
+    );
     crate::ssa::cfg::refresh_cfg(func);
 }
 

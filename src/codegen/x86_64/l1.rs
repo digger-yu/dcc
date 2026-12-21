@@ -48,7 +48,7 @@ impl crate::codegen::x86_64::Codegen {
         // the function twice under L1; on failure we roll back the header
         // bytes and run the normal legacy L1 dry/replay path (preserving
         // byte-identical legacy fallback output).
-        if crate::codegen::x86_64::mir::is_enabled()
+        if crate::codegen::x86_64::mir::is_enabled_at(self.opt_level)
             && !self.mir_suppress
             && crate::codegen::x86_64::mir::function_candidate(self, f)
         {
@@ -84,7 +84,7 @@ impl crate::codegen::x86_64::Codegen {
         // (failed probe or cheap pre-filter); suppress the duplicate MIR
         // attempts during legacy dry/replay and nested function emission.
         let mir_was_suppressed = self.mir_suppress;
-        if crate::codegen::x86_64::mir::is_enabled() {
+        if crate::codegen::x86_64::mir::is_enabled_at(self.opt_level) {
             self.mir_suppress = true;
         }
         if !l1_enabled(self) {

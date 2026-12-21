@@ -14,7 +14,7 @@ impl Codegen {
         for info in &infos {
             let needs_rt = self.register_static_global(info);
             if needs_rt {
-                self.static_local_map
+                std::sync::Arc::make_mut(&mut self.static_local_map)
                     .mark_runtime_init(&info.owner_func, &info.source_name);
             }
         }
@@ -113,7 +113,7 @@ impl Codegen {
                 },
             }
         }
-        self.globals_raw.insert(
+        std::sync::Arc::make_mut(&mut self.globals_raw).insert(
             info.mangled_name.clone(),
             GlobalVar {
                 offset,
@@ -334,7 +334,7 @@ impl Codegen {
             self.bss_size = self.bss_size.div_ceil(align as u64) * align as u64;
             let bss_off = self.bss_size;
             self.bss_size += sz as u64;
-            self.globals_raw.insert(
+            std::sync::Arc::make_mut(&mut self.globals_raw).insert(
                 info.mangled_name.clone(),
                 GlobalVar {
                     offset: bss_off,
@@ -347,7 +347,7 @@ impl Codegen {
                 },
             );
         } else {
-            self.globals_raw.insert(
+            std::sync::Arc::make_mut(&mut self.globals_raw).insert(
                 info.mangled_name.clone(),
                 GlobalVar {
                     offset,

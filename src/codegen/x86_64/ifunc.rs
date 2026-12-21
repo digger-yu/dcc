@@ -530,7 +530,7 @@ impl Codegen {
         // 显式零填充：`.data` 是 PROGBITS，不 `resize` 到足够长度就会让后面的
         // 已初始化全局变量盖到本对象的字节上（静态初值就是 0，与 `.bss` 同语义）。
         self.data_section.resize(off + cpu_isa::MODEL_BYTES, 0);
-        self.globals_raw.insert(
+        std::sync::Arc::make_mut(&mut self.globals_raw).insert(
             CPU_MODEL_NAME.to_string(),
             GlobalVar {
                 offset: off as u64,
@@ -670,7 +670,7 @@ impl Codegen {
         )); // pop rbx
         self.ret();
         let size = self.pos() - start;
-        self.func_sizes.insert(CPU_INIT_NAME.to_string(), size);
+        std::sync::Arc::make_mut(&mut self.func_sizes).insert(CPU_INIT_NAME.to_string(), size);
         self.ifunc_synth.push(SynthFunc {
             name: CPU_INIT_NAME.to_string(),
             bind: STB_LOCAL,
@@ -1027,7 +1027,7 @@ impl Codegen {
         self.label(&l_ret);
         self.ret();
         let size = self.pos() - start;
-        self.func_sizes.insert(name.clone(), size);
+        std::sync::Arc::make_mut(&mut self.func_sizes).insert(name.clone(), size);
         let bind = if cb.is_static { STB_LOCAL } else { STB_WEAK };
         self.ifunc_synth.push(SynthFunc {
             name: name.clone(),

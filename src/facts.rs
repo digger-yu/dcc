@@ -14,7 +14,7 @@ use crate::ast::{Block, BlockItem, Decl, Expr, FuncDecl, Program, Stmt};
 use crate::frame_guard::{FrameGuard, JumpEdges};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 /// 只保留**精确可判**的函数体形状位。不精确的（例如「有没有常量选择子」）不进这里。
@@ -372,12 +372,12 @@ pub fn post_pass(
 // 给「一次 AST 遍历」的消费者用：当前线程安装的 ModuleFacts
 
 thread_local! {
-    static CURRENT: RefCell<Option<Rc<ModuleFacts>>> = const { RefCell::new(None) };
+    static CURRENT: RefCell<Option<Arc<ModuleFacts>>> = const { RefCell::new(None) };
 }
 
 /// 安装当前线程可见的 facts；drop 时恢复上一层（嵌套调用安全）。
 pub struct FactsScope {
-    prev: Option<Rc<ModuleFacts>>,
+    prev: Option<Arc<ModuleFacts>>,
 }
 
 impl Drop for FactsScope {
@@ -387,12 +387,12 @@ impl Drop for FactsScope {
     }
 }
 
-pub fn install(facts: Rc<ModuleFacts>) -> FactsScope {
+pub fn install(facts: Arc<ModuleFacts>) -> FactsScope {
     let prev = CURRENT.with(|c| c.borrow_mut().replace(facts));
     FactsScope { prev }
 }
 
-pub fn current() -> Option<Rc<ModuleFacts>> {
+pub fn current() -> Option<Arc<ModuleFacts>> {
     CURRENT.with(|c| c.borrow().clone())
 }
 

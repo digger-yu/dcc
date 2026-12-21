@@ -485,8 +485,8 @@ impl Codegen {
         }
         if let Some(&start) = self.labels.get(&name) {
             self.finish_empty_asm_function(&name, start);
-            self.func_sizes
-                .insert(name.clone(), self.pos().saturating_sub(start));
+            let sz = self.pos().saturating_sub(start);
+            std::sync::Arc::make_mut(&mut self.func_sizes).insert(name.clone(), sz);
         }
     }
     pub(crate) fn record_asm_text_label(&mut self, label: &str) {

@@ -349,7 +349,7 @@ impl Ord for SpillKey {
 }
 
 struct Graph {
-    nodes: BTreeSet<Reg>,
+    nodes: HashSet<Reg>,
     adj: HashMap<Reg, HashSet<Reg>>,
     moves: Vec<(Reg, Reg)>,
     alias: HashMap<Reg, Reg>,
@@ -358,7 +358,7 @@ struct Graph {
 impl Graph {
     fn new() -> Self {
         Self {
-            nodes: BTreeSet::new(),
+            nodes: HashSet::new(),
             adj: HashMap::new(),
             moves: Vec::new(),
             alias: HashMap::new(),
@@ -375,10 +375,18 @@ impl Graph {
         if a == b {
             return;
         }
-        self.add_node(a);
-        self.add_node(b);
-        self.adj.entry(a).or_default().insert(b);
-        self.adj.entry(b).or_default().insert(a);
+        if self.nodes.insert(a) {
+            self.adj.entry(a).or_default();
+        }
+        if self.nodes.insert(b) {
+            self.adj.entry(b).or_default();
+        }
+        if let Some(s) = self.adj.get_mut(&a) {
+            s.insert(b);
+        }
+        if let Some(s) = self.adj.get_mut(&b) {
+            s.insert(a);
+        }
     }
 
     fn resolve(&self, mut r: Reg) -> Reg {
@@ -779,43 +787,8 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
     // definition.  Coalescing `Mov d, x` with `x` is then allowed when the
     // interference graph proves x is dead afterwards; the two-address op writes
     // x's register in place instead of leaving an extra mov.
-    let mut logical_def_count: HashMap<Reg, usize> = HashMap::new();
     let mut used_phys: HashSet<PhysReg> = HashSet::new();
     let mut call_windows: Vec<CallWindow> = Vec::new();
-
-    for bb in &mir.blocks {
-        let mut updated_in_block: HashSet<Reg> = HashSet::new();
-        for inst in &bb.insts {
-            let (_, defs) = inst_uses_defs(mir, inst);
-            let two_addr = match &inst.kind {
-                MirInstKind::Alu { dst, .. }
-                | MirInstKind::AluMem { dst, .. }
-                | MirInstKind::Imul { dst, .. }
-                | MirInstKind::Shift { dst, .. }
-                | MirInstKind::Unary { dst, .. }
-                | MirInstKind::FloatAlu { dst, .. }
-                | MirInstKind::FloatNeg { dst, .. }
-                | MirInstKind::Bswap { dst, .. }
-                | MirInstKind::FloatAbs { dst, .. }
-                | MirInstKind::FloatRound { dst, .. }
-                | MirInstKind::BitScan { dst, .. } => defs.first() == Some(dst),
-                MirInstKind::Lea {
-                    dst, base, index, ..
-                } => {
-                    defs.first() == Some(dst)
-                        && (*base == *dst || index.is_some_and(|(r, _)| r == *dst))
-                },
-                _ => false,
-            };
-            for &d in &defs {
-                let continuation = two_addr && updated_in_block.contains(&d);
-                if !continuation {
-                    *logical_def_count.entry(d).or_insert(0) += 1;
-                }
-                updated_in_block.insert(d);
-            }
-        }
-    }
     for bid in (0..nblocks).rev() {
         let bb = &mir.blocks[bid];
         let mut live = live_out[bid].clone();
@@ -942,9 +915,7 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
     // Multi-definition virtual registers (phi copies) are allowed to take
     // part in coalescing: the interference graph already adds an edge between
     // every definition point and the values live across it, so a merged node
-    // only loses a move when no live range can collide.  `logical_def_count`
-    // remains useful diagnostic metadata but is no longer a hard filter.
-    let _ = &logical_def_count;
+    // only loses a move when no live range can collide.
 
     let remat_all = collect_remat_candidates(mir);
     // Remat candidates are effectively free to spill: give them a low cost so
@@ -992,6 +963,8 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
 
     // 5. Chaitin-Briggs simplify with optimistic coloring.
     let mut remaining: BTreeSet<Reg> = reps.clone();
+    let mut remaining_set: HashSet<Reg> = reps.iter().copied().collect();
+    let mut remaining_virt = reps.iter().filter(|r| matches!(r, Reg::Virt(_))).count();
     let mut stack: Vec<Reg> = Vec::new();
     let mut is_spilled: HashSet<Reg> = HashSet::new();
     let mut degrees: HashMap<Reg, usize> = remaining
@@ -1002,7 +975,7 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
                 graph
                     .adj
                     .get(&r)
-                    .map(|s| s.iter().filter(|n| remaining.contains(n)).count())
+                    .map(|s| s.iter().filter(|n| remaining_set.contains(n)).count())
                     .unwrap_or(0),
             )
         })
@@ -1034,7 +1007,7 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
             r,
         });
     }
-    while remaining.iter().any(|r| matches!(r, Reg::Virt(_))) {
+    while remaining_virt > 0 {
         let pick = if let Some(&r) = low_virt.first() {
             r
         } else {
@@ -1084,6 +1057,10 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         };
         stack.push(pick);
         remaining.remove(&pick);
+        remaining_set.remove(&pick);
+        if matches!(pick, Reg::Virt(_)) {
+            remaining_virt -= 1;
+        }
         low_virt.remove(&pick);
         // Degrees are maintained incrementally: removing `pick` lowers every
         // still-remaining neighbour by exactly one edge.  Re-scanning the whole
@@ -1091,7 +1068,7 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         // loop quadratic on functions with many parameters (100k-param perf
         // fixture: a star graph around the first parameter).
         for &n in graph.adj.get(&pick).into_iter().flatten() {
-            if remaining.contains(&n) {
+            if remaining_set.contains(&n) {
                 if let Some(d) = degrees.get_mut(&n) {
                     let old = *d;
                     *d = old.saturating_sub(1);

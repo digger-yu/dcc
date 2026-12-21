@@ -163,6 +163,7 @@ int n10_probe_b(int i) { return i + 2; }
             .arg(&out)
             .arg(&src_path)
             .env("DCC_DBG_MEM", "1")
+            .env("DCC_MIR", "0")
             .env_remove("DCC_NO_PARALLEL");
         if parallel {
             cmd.env("DCC_PARALLEL", "1");

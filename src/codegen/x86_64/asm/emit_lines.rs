@@ -4835,8 +4835,8 @@ impl Codegen {
             return;
         }
         self.emit_return_tail();
-        self.func_sizes
-            .insert(name.to_string(), self.pos().saturating_sub(start));
+        let sz = self.pos().saturating_sub(start);
+        std::sync::Arc::make_mut(&mut self.func_sizes).insert(name.to_string(), sz);
     }
     fn finish_pending_empty_asm_function(&mut self) {
         let Some((name, start)) = self.asm_last_text_label.clone() else {

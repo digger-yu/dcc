@@ -51,7 +51,7 @@ pub struct Codegen {
     pub current_asm_text: String,
     pub diagnostics: Vec<Diagnostic>,
     /// 预处理输出行号 → 源文件位置的映射 (诊断定位用)
-    pub line_map: Vec<LineSpan>,
+    pub line_map: std::sync::Arc<[LineSpan]>,
     pub pending: Vec<PendingJump>,
     pub next_label: u32,
     pub var_map: HashMap<crate::symbol::Sym, (i64, Type)>,
@@ -86,7 +86,7 @@ pub struct Codegen {
     /// ET_REL: 生成 R_X86_64_64 重定位 (.rodata 节符号)。
     pub ubsan_ptr_refs: Vec<(u64, u64, u64)>,
     // 全局变量 (通过 lookup_global_info / lookup_global_by_key 受控访问)
-    pub globals_raw: HashMap<String, GlobalVar>,
+    pub globals_raw: std::sync::Arc<HashMap<String, GlobalVar>>,
     /// 符号 → 段地址空间（`__seg_fs` / `__seg_gs` 加在**对象本体**上）。
     ///
     /// 存在理由：对象本体的段不属于任何一个表达式的类型（它是**符号**的属性），
@@ -96,7 +96,7 @@ pub struct Codegen {
     ///
     /// 与 pointee 一侧的段限定（`int __seg_gs *p`）是两条独立的轴：那条走类型系统
     /// `QualType::addr_space`（见 `abi::tyclass::ptr_seg_prefix`），这张表只管符号本体。
-    pub global_seg: HashMap<String, AddrSpace>,
+    pub global_seg: std::sync::Arc<HashMap<String, AddrSpace>>,
     /// 局部**槽** → 该槽里的指针值所指向对象所在的段（`%gs`=0x65 / `%fs`=0x64）。
     ///
     /// 为什么必须有它（`-O2` 才出现的形，判据
@@ -512,9 +512,9 @@ pub struct Codegen {
     pub pending_func_rels: Vec<(u64, String)>, // (code_offset, func_name) - 延迟到符号表构建后解析
     pub pending_code_rels: Vec<PendingCodeRel>, // asm 数据伪指令/外部跳转：通用 code relocation
     pub pending_func_addr_rels: Vec<(u64, String, bool)>, // (code_offset, func_name, is_lea: true=PC32, false=GOTPCREL)
-    pub defined_funcs: HashSet<String>,                   // 本 TU 中有函数体的函数名
-    pub error_attr_fns: HashSet<String>, // __attribute__((error)) 函数名 (调用时发射 ud2)
-    pub pending_data_rels: Vec<(u64, String)>, // (disp32_pos, var_name) - 全局变量重定位
+    pub defined_funcs: std::sync::Arc<HashSet<String>>,   // 本 TU 中有函数体的函数名
+    pub error_attr_fns: std::sync::Arc<HashSet<String>>, // __attribute__((error)) 函数名 (调用时发射 ud2)
+    pub pending_data_rels: Vec<(u64, String)>,           // (disp32_pos, var_name) - 全局变量重定位
     /// `pending_data_rels` 里 disp32 **不是指令最后一个字段**的那些条目的尾字节数
     /// （`addl $imm, sym(%rip)` 的 imm8/imm32 = 1/4）。PC32 的 addend 是
     /// `off - 4 - tail`：CPU 取 RIP 的位置在指令尾，不是 disp32 尾。
@@ -534,7 +534,7 @@ pub struct Codegen {
     pub bss_align: u64,
     pub extra_sections: Vec<ElfSection>, // 自定义节 (section 属性)
     pub custom_sec_indices: HashMap<String, usize>, // section name → index in extra_sections
-    pub func_sizes: HashMap<String, u64>, // 函数名 → 代码大小 (用于符号 size)
+    pub func_sizes: std::sync::Arc<HashMap<String, u64>>, // 函数名 → 代码大小 (用于符号 size)
     /// `.skip <表达式>` 的「测距遍」标志：为真的那一份 Codegen 只为量标签距离，
     /// 自己不再递归开测（见 `asm/emit_lines.rs::emit_resolved_asm_lines`）。
     pub asm_measuring: bool,
@@ -562,9 +562,9 @@ pub struct Codegen {
     pub eh_lsda_relocs: Vec<(u64, String)>,
     /// `.gcc_except_table` 在 `extra_sections` 里的下标 (None = 本模块无 EH)。
     pub eh_except_sec_idx: Option<usize>,
-    pub variadic_funcs: HashMap<String, bool>, // 函数名 → 是否可变参数
-    pub old_style_funcs: std::collections::HashSet<String>, // K&R 风格定义函数名
-    pub variadic_named_params: i32,            // 当前可变参数函数的命名参数数量
+    pub variadic_funcs: std::sync::Arc<HashMap<String, bool>>, // 函数名 → 是否可变参数
+    pub old_style_funcs: std::sync::Arc<std::collections::HashSet<String>>, // K&R 风格定义函数名
+    pub variadic_named_params: i32,                            // 当前可变参数函数的命名参数数量
     pub variadic_named_gp: i32,
     pub variadic_named_fp: i32,
     pub variadic_overflow_offset: i64,
@@ -592,15 +592,15 @@ pub struct Codegen {
     /// 末尾（嵌套 asm 已收尾）写入，由发射侧在写回完成后取出还原。
     pub asm_pending_sret_mark: Option<i64>,
     // 嵌套函数静态链
-    pub nested_funcs: HashMap<String, Vec<(String, i64)>>, // 嵌套函数名 → upvars (name, parent_offset)
+    pub nested_funcs: std::sync::Arc<HashMap<String, Vec<(String, i64)>>>, // 嵌套函数名 → upvars (name, parent_offset)
     // 嵌套函数重命名：(父函数名，原名) → 唯一名 (避免同名嵌套函数符号冲突)
-    pub nested_func_renames: HashMap<String, HashMap<String, String>>,
+    pub nested_func_renames: std::sync::Arc<HashMap<String, HashMap<String, String>>>,
     // 唯一名 → 定义父函数名 (静态链上溯解析兄弟/祖先嵌套函数引用)
-    pub nested_func_parent: HashMap<String, String>,
+    pub nested_func_parent: std::sync::Arc<HashMap<String, String>>,
     // 唯一名 → 该帧静态链槽偏移 (多层静态链上溯需要逐帧偏移)
-    pub nested_tramp_offsets: HashMap<String, i64>,
+    pub nested_tramp_offsets: std::sync::Arc<HashMap<String, i64>>,
     // 唯一名 → 定义父帧中 trampoline 槽偏移 (后代引用经静态链定位)
-    pub nested_chain_offsets: HashMap<String, i64>,
+    pub nested_chain_offsets: std::sync::Arc<HashMap<String, i64>>,
     pub nested_func_rename_counter: u32,
     pub current_func_name: String, // 当前正在编译的函数名
     /// 预注册 static local 期间该变量的**属主函数名**：`&&label` 初始化式的标签
@@ -621,7 +621,7 @@ pub struct Codegen {
     pub current_func_ret_ty: Type,   // 当前函数的返回类型
     pub current_no_instrument: bool, // 当前函数标了 __attribute__((no_instrument_function))
     /// 静态局部变量分析 pass 的结果 (由 compile() 预计算，后端消费)
-    pub static_local_map: StaticLocalMap,
+    pub static_local_map: std::sync::Arc<StaticLocalMap>,
     /// 当前**可见**的 static local 绑定: 函数名 → (源码名 → mangled 名)。
     ///
     /// 为什么不能只靠 `static_local_map.resolve()`: 那张表是全函数预扫描的,
@@ -638,7 +638,7 @@ pub struct Codegen {
     pub static_scope_undo: Vec<Vec<(String, String, Option<String>)>>,
     pub real_global_names: std::collections::HashSet<String>, // 真实全局变量名 (不含 static local), 用于避免 static local 覆盖真实全局
     /// 函数形参类型表（SysV 实参按形参类型分类）
-    pub func_param_types: HashMap<String, Vec<Type>>,
+    pub func_param_types: std::sync::Arc<HashMap<String, Vec<Type>>>,
     pub current_func_is_nested: bool, // 当前编译的函数是否是嵌套函数
     pub local_labels: std::collections::HashSet<String>, // 当前函数体内定义的标签名集合
     /// 嵌套函数里做**非局部 goto** 时，目标标签所在父函数的帧长。
@@ -669,7 +669,8 @@ pub struct Codegen {
     /// 口径，否则同一个变量在两条通路下会给出不同的值（实测）。
     pub homes: HashMap<crate::symbol::Sym, (crate::location::Location, Type)>,
     // file-scope 绑定的家：每个函数入口恢复
-    pub global_homes: HashMap<crate::symbol::Sym, (crate::location::Location, Type)>,
+    pub global_homes:
+        std::sync::Arc<HashMap<crate::symbol::Sym, (crate::location::Location, Type)>>,
     /// 本函数「后端自己挑的」家：名字 → 号。
     ///
     /// 只给**没走 SSA**的函数用（`VarDecl::home` 全空）。这类函数拿不到分配器的
@@ -680,12 +681,12 @@ pub struct Codegen {
     pub auto_homes: HashMap<crate::symbol::Sym, crate::location::Location>,
     /// 全程序里「地址被取走」的对象根名；只有 `addr_escaped_done` 为真时才参与判定
     /// （区分「扫过且为空」与「还没扫」）。判据本身在 `ast_gvn::addr_escaped_names`。
-    pub addr_escaped: std::collections::HashSet<String>,
+    pub addr_escaped: std::sync::Arc<std::collections::HashSet<String>>,
     pub addr_escaped_done: bool,
     /// 全程序里被**内联汇编操作数**引用过的名字。消费方是 `resolve_asm_reg`：
     /// `register asm("rN")` 的绑定只在 asm 操作数处是可观察约定（GCC 的 supported use），
     /// 未被引用、又有初值的声明按普通变量处理。判据在 `ast_asm::program_asm_operand_names`。
-    pub asm_operand_names: std::collections::HashSet<String>,
+    pub asm_operand_names: std::sync::Arc<std::collections::HashSet<String>>,
     pub asm_operand_names_done: bool,
     // data 节 64 位符号引用重定位：(data_section_offset, symbol_name)
     /// (data_off, symbol, slot_sec, rel_type, addend) — addend 用于 &arr[i] 等
@@ -877,7 +878,7 @@ pub struct Codegen {
     // 嵌套函数 trampoline
     pub trampoline_slots: HashMap<String, i64>,
     pub trampoline_total_size: i32,
-    pub complete_struct_types: HashMap<String, Type>,
+    pub complete_struct_types: std::sync::Arc<HashMap<String, Type>>,
     // IFUNC / CPUID 合成（见 `ifunc.rs`）
     /// 本 TU 合成出来的函数清单（`__dcc_cpu_indicator_init` + 每个 `<f>.resolver`）。
     /// 它们不在 `prog.decls` 里，所 `elf/rel_symbols.rs` 需要这份显式清单才能给它们
@@ -1093,31 +1094,32 @@ pub struct ParallelEmitCtx {
     pub source_name: String,
     pub mir_program_sigs: Option<std::sync::Arc<crate::codegen::x86_64::mir::lower::ProgramSigs>>,
     pub mir_tu_eligible: Option<bool>,
-    pub line_map: Vec<LineSpan>,
-    pub globals: HashMap<String, ParallelGlobalSnap>,
+    pub line_map: std::sync::Arc<[LineSpan]>,
+    pub globals_raw: std::sync::Arc<HashMap<String, GlobalVar>>,
     /// 静态局部变量的程序级地图（名字 mangle / 需运行时初始化集合）。
     /// 不下行时 worker 里 `is_static` 的局部走不了「实体在 data/bss」那条路，同一个
     /// 函数的字节比串行一大截（实测 `static_local_arrays.c` 串行 1458B /
     /// 并行 1610B）。主 cg 在 `pre_register_static_locals()` 回填之后才取本快照，
     /// 所以 worker 拿到的就是发射点实际读到的那一份。
-    pub static_local_map: crate::static_locals::StaticLocalMap,
+    pub static_local_map: std::sync::Arc<crate::static_locals::StaticLocalMap>,
     /// 符号 → 段地址空间。并行发射下**必须**跟着快照走：否则 worker 里的
     /// `emit_global_load/store/addr` 查不到段，同一个源文件在“并行/不并行”两条路上
     /// 产出不同的字节 —— 那是比不发前缀更难查的错。
-    pub global_seg: HashMap<String, AddrSpace>,
-    pub variadic_funcs: HashMap<String, bool>,
-    pub old_style_funcs: std::collections::HashSet<String>,
-    pub nested_funcs: HashMap<String, Vec<(String, i64)>>,
-    pub nested_func_renames: HashMap<String, HashMap<String, String>>,
-    pub nested_func_parent: HashMap<String, String>,
-    pub nested_tramp_offsets: HashMap<String, i64>,
-    pub nested_chain_offsets: HashMap<String, i64>,
+    pub global_seg: std::sync::Arc<HashMap<String, AddrSpace>>,
+    pub variadic_funcs: std::sync::Arc<HashMap<String, bool>>,
+    pub old_style_funcs: std::sync::Arc<std::collections::HashSet<String>>,
+    pub nested_funcs: std::sync::Arc<HashMap<String, Vec<(String, i64)>>>,
+    pub nested_func_renames: std::sync::Arc<HashMap<String, HashMap<String, String>>>,
+    pub nested_func_parent: std::sync::Arc<HashMap<String, String>>,
+    pub nested_tramp_offsets: std::sync::Arc<HashMap<String, i64>>,
+    pub nested_chain_offsets: std::sync::Arc<HashMap<String, i64>>,
     pub nested_func_rename_counter: u32,
-    pub func_param_types: HashMap<String, Vec<Type>>,
+    pub func_param_types: std::sync::Arc<HashMap<String, Vec<Type>>>,
     /// 程序级符号事实的下行快照（与 `FuncEmitChunk::facts` 同一张字段表）。
     pub facts: SymbolFacts,
-    pub error_attr_fns: HashSet<String>,
-    pub global_homes: HashMap<crate::symbol::Sym, (crate::location::Location, Type)>,
+    pub error_attr_fns: std::sync::Arc<HashSet<String>>,
+    pub global_homes:
+        std::sync::Arc<HashMap<crate::symbol::Sym, (crate::location::Location, Type)>>,
     pub rodata: Vec<u8>,
     pub string_pool: HashMap<Vec<u8>, u64>,
     pub text_align: u64,
@@ -1125,7 +1127,7 @@ pub struct ParallelEmitCtx {
     /// `Codegen::new` 重建时不带这张表，遇到「先前向声明、后定义」产生的不透明
     /// 命名 struct（字段为空）就无法补全成员偏移，`->field` 会静默退化为偏移 0。
     /// 故与 global_seg / static_local_map 一样必须跟着快照下行。
-    pub complete_struct_types: HashMap<String, Type>,
+    pub complete_struct_types: std::sync::Arc<HashMap<String, Type>>,
     /// 本 worker 的 `.L` 内部标号命名空间基址。
     ///
     /// `Codegen::next_label` 是 `.L<n>` 唯一的号源 (见 `instructions::fresh_label`),
@@ -1134,6 +1136,11 @@ pub struct ParallelEmitCtx {
     pub label_base: u32,
     /// 本 worker 可消耗的标号数; 高水位 = `label_base + label_span`。
     pub label_span: u32,
+    /// TU-wide 程序事实集（Arc 共享，worker 安装进线程局部后不再逐函数重算）。
+    pub module_facts: Option<std::sync::Arc<crate::facts::ModuleFacts>>,
+    /// 主实例已算好的程序级地址逸出集合，worker 直接继承。
+    pub addr_escaped: std::sync::Arc<std::collections::HashSet<String>>,
+    pub asm_operand_names: std::sync::Arc<std::collections::HashSet<String>>,
 }
 
 /// 一个住在 caller-saved 号里的自动绑定变量，它在帧内的**保存槽**。
@@ -1336,9 +1343,9 @@ pub struct FuncEmitChunk {
 #[derive(Clone, Default)]
 pub struct SymbolFacts {
     /// 本 TU 中有函数体的函数名（含嵌套函数的唯一名）
-    pub defined_funcs: HashSet<String>,
+    pub defined_funcs: std::sync::Arc<HashSet<String>>,
     /// 函数名 → 代码大小（嵌套函数的 size 只有编译它的那个 worker 知道）
-    pub func_sizes: HashMap<String, u64>,
+    pub func_sizes: std::sync::Arc<HashMap<String, u64>>,
 }
 
 impl Codegen {
@@ -1355,11 +1362,13 @@ impl Codegen {
     /// 这个语义成立的前提是「所有 worker 都从同一份快照出发，且每个函数只会被
     /// 一个 worker 编译」⇒ 两侧同名键的值必然相同，谁先落表都一样。
     pub(in crate::codegen::x86_64) fn merge_symbol_facts(&mut self, facts: &SymbolFacts) {
-        for name in &facts.defined_funcs {
-            self.defined_funcs.insert(name.clone());
+        for name in facts.defined_funcs.iter() {
+            std::sync::Arc::make_mut(&mut self.defined_funcs).insert(name.clone());
         }
-        for (name, size) in &facts.func_sizes {
-            self.func_sizes.entry(name.clone()).or_insert(*size);
+        for (name, size) in facts.func_sizes.iter() {
+            std::sync::Arc::make_mut(&mut self.func_sizes)
+                .entry(name.clone())
+                .or_insert(*size);
         }
     }
 }
@@ -1387,8 +1396,8 @@ impl Codegen {
             x87_float_refs: vec![],
             ubsan_lea_refs: vec![],
             ubsan_ptr_refs: vec![],
-            globals_raw: HashMap::new(),
-            global_seg: HashMap::new(),
+            globals_raw: std::sync::Arc::new(HashMap::new()),
+            global_seg: std::sync::Arc::new(HashMap::new()),
             local_addr_seg: HashMap::new(),
             compound_lit_cache: HashMap::new(),
             frame_layout: crate::codegen::x86_64::abi::layout::LayoutMap::unresolved(),
@@ -1471,8 +1480,8 @@ impl Codegen {
             pending_func_rels: vec![],
             pending_code_rels: vec![],
             pending_func_addr_rels: vec![],
-            defined_funcs: HashSet::new(),
-            error_attr_fns: HashSet::new(),
+            defined_funcs: std::sync::Arc::new(HashSet::new()),
+            error_attr_fns: std::sync::Arc::new(HashSet::new()),
             pending_data_rels: vec![],
             pending_data_rel_tails: HashMap::new(),
             pending_data_rels_with_off: vec![],
@@ -1490,7 +1499,7 @@ impl Codegen {
             bss_align: 8,
             extra_sections: vec![],
             custom_sec_indices: HashMap::new(),
-            func_sizes: HashMap::new(),
+            func_sizes: std::sync::Arc::new(HashMap::new()),
             asm_measuring: false,
             asm_skip_measure: HashMap::new(),
             eh_sites: Vec::new(),
@@ -1500,8 +1509,8 @@ impl Codegen {
             eh_lsda_offsets: HashMap::new(),
             eh_lsda_relocs: Vec::new(),
             eh_except_sec_idx: None,
-            variadic_funcs: HashMap::new(),
-            old_style_funcs: std::collections::HashSet::new(),
+            variadic_funcs: std::sync::Arc::new(HashMap::new()),
+            old_style_funcs: std::sync::Arc::new(std::collections::HashSet::new()),
             variadic_named_params: 0,
             variadic_named_gp: 0,
             variadic_named_fp: 0,
@@ -1512,21 +1521,21 @@ impl Codegen {
             sret_site_log: Vec::new(),
             sret_region_base: 0,
             asm_pending_sret_mark: None,
-            nested_funcs: HashMap::new(),
-            nested_func_renames: HashMap::new(),
-            nested_func_parent: HashMap::new(),
-            nested_tramp_offsets: HashMap::new(),
-            nested_chain_offsets: HashMap::new(),
+            nested_funcs: std::sync::Arc::new(HashMap::new()),
+            nested_func_renames: std::sync::Arc::new(HashMap::new()),
+            nested_func_parent: std::sync::Arc::new(HashMap::new()),
+            nested_tramp_offsets: std::sync::Arc::new(HashMap::new()),
+            nested_chain_offsets: std::sync::Arc::new(HashMap::new()),
             nested_func_rename_counter: 0,
             current_func_name: String::new(),
             static_local_label_owner: None,
             static_local_init_self: None,
             current_func_ret_ty: Type::Int,
-            static_local_map: crate::static_locals::StaticLocalMap::default(),
+            static_local_map: std::sync::Arc::new(crate::static_locals::StaticLocalMap::default()),
             static_visible: HashMap::new(),
             static_scope_undo: Vec::new(),
             real_global_names: std::collections::HashSet::new(),
-            func_param_types: HashMap::new(),
+            func_param_types: std::sync::Arc::new(HashMap::new()),
             current_func_is_nested: false,
             local_labels: std::collections::HashSet::new(),
             nonlocal_parent_frame: None,
@@ -1539,11 +1548,11 @@ impl Codegen {
             upvar_intermediate_offsets: HashMap::new(),
             label_addr_refs: vec![],
             homes: HashMap::new(),
-            addr_escaped: std::collections::HashSet::new(),
+            addr_escaped: std::sync::Arc::new(std::collections::HashSet::new()),
             addr_escaped_done: false,
-            asm_operand_names: std::collections::HashSet::new(),
+            asm_operand_names: std::sync::Arc::new(std::collections::HashSet::new()),
             asm_operand_names_done: false,
-            global_homes: HashMap::new(),
+            global_homes: std::sync::Arc::new(HashMap::new()),
             pending_data64_rels: vec![],
             pending_data_textlabel_rels: vec![],
             pending_rodata_rels: vec![],
@@ -1601,7 +1610,7 @@ impl Codegen {
             current_asm_src_line: 0,
             current_asm_text: String::new(),
             diagnostics: Vec::new(),
-            line_map: Vec::new(),
+            line_map: std::sync::Arc::from(Vec::<LineSpan>::new()),
             source_name: String::new(),
             mir_program_sigs: None,
             mir_tu_eligible: None,
@@ -1624,7 +1633,7 @@ impl Codegen {
             // Function Alignment lookup for __alignof__(func)
             func_alignments: HashMap::new(),
             // 完整 struct/union 定义映射 (前向引用解析)
-            complete_struct_types: HashMap::new(),
+            complete_struct_types: std::sync::Arc::new(HashMap::new()),
             // IFUNC / CPUID 合成：展开产物在 `compile_rel` 尾部消费
             ifunc_synth: Vec::new(),
             ifunc_defs: Vec::new(),
@@ -1639,13 +1648,13 @@ impl Codegen {
         self.fp_contract = prog.fp_contract;
         self.cx_limited_range = prog.cx_limited_range;
         // 构建完整 struct/union 定义映射 (用于解析前向引用导致的不完整类型)
-        self.complete_struct_types.clear();
+        std::sync::Arc::make_mut(&mut self.complete_struct_types).clear();
         for decl in &prog.decls {
             match decl {
                 Decl::StructDef(sd) if !sd.fields.is_empty() => {
                     let fields: Arc<Vec<Field>> = Arc::new(sd.fields.clone());
                     let align = Type::aggregate_align_from_offsets(&sd.fields);
-                    self.complete_struct_types.insert(
+                    std::sync::Arc::make_mut(&mut self.complete_struct_types).insert(
                         sd.name.name.to_string(),
                         Type::Struct(
                             crate::symbol::Sym::intern(&sd.name.name),
@@ -1659,7 +1668,7 @@ impl Codegen {
                 Decl::UnionDef(sd) if !sd.fields.is_empty() => {
                     let fields: Arc<Vec<Field>> = Arc::new(sd.fields.clone());
                     let align = Type::aggregate_align_from_offsets(&sd.fields);
-                    self.complete_struct_types.insert(
+                    std::sync::Arc::make_mut(&mut self.complete_struct_types).insert(
                         sd.name.name.to_string(),
                         Type::Union(
                             crate::symbol::Sym::intern(&sd.name.name),
@@ -1674,7 +1683,7 @@ impl Codegen {
                     // typedef struct S { ... } S; 形式: 提取内层 struct/union
                     if let Type::Struct(name, fields, align, reverse_sso, may_alias) = ty {
                         if !fields.is_empty() {
-                            self.complete_struct_types.insert(
+                            std::sync::Arc::make_mut(&mut self.complete_struct_types).insert(
                                 name.to_string(),
                                 Type::Struct(
                                     *name,
@@ -1687,7 +1696,7 @@ impl Codegen {
                         }
                     } else if let Type::Union(name, fields, align, reverse_sso, may_alias) = ty {
                         if !fields.is_empty() {
-                            self.complete_struct_types.insert(
+                            std::sync::Arc::make_mut(&mut self.complete_struct_types).insert(
                                 name.to_string(),
                                 Type::Union(
                                     *name,
@@ -1734,7 +1743,8 @@ impl Codegen {
                 }
                 // 记录 __attribute__((error)) 函数名，调用时发射 ud2
                 if f.error_msg.is_some() {
-                    self.error_attr_fns.insert(f.name.name.to_string());
+                    std::sync::Arc::make_mut(&mut self.error_attr_fns)
+                        .insert(f.name.name.to_string());
                 }
             }
         }
@@ -1760,22 +1770,29 @@ impl Codegen {
         //     旧代码里这种被调方可以读 %al）⇒ **不记**，退回照旧发那条 mov。
         for decl in &prog.decls {
             if let Decl::Func(f) = decl {
-                Self::register_func_sig(f, &mut self.func_param_types);
+                Self::register_func_sig(f, std::sync::Arc::make_mut(&mut self.func_param_types));
                 if f.is_variadic {
-                    self.variadic_funcs.insert(f.name.name.to_string(), true);
+                    std::sync::Arc::make_mut(&mut self.variadic_funcs)
+                        .insert(f.name.name.to_string(), true);
                 } else if !f.is_old_style && (f.body.is_some() || !f.params.is_empty()) {
-                    self.variadic_funcs.insert(f.name.name.to_string(), false);
+                    std::sync::Arc::make_mut(&mut self.variadic_funcs)
+                        .insert(f.name.name.to_string(), false);
                 }
                 if f.is_old_style {
-                    self.old_style_funcs.insert(f.name.name.to_string());
+                    std::sync::Arc::make_mut(&mut self.old_style_funcs)
+                        .insert(f.name.name.to_string());
                 }
                 if let Some(body) = &f.body {
                     let mut nested = Vec::new();
                     Self::collect_nested_funcs(&body.items, &mut nested);
                     for nf in nested {
-                        Self::register_func_sig(&nf, &mut self.func_param_types);
+                        Self::register_func_sig(
+                            &nf,
+                            std::sync::Arc::make_mut(&mut self.func_param_types),
+                        );
                         if nf.is_old_style {
-                            self.old_style_funcs.insert(nf.name.name.to_string());
+                            std::sync::Arc::make_mut(&mut self.old_style_funcs)
+                                .insert(nf.name.name.to_string());
                         }
                     }
                     // 嵌套函数的唯一符号名在此一次性预分配（以**唯一名**进
@@ -1810,7 +1827,7 @@ impl Codegen {
                     // 属性，不挂在任何表达式的类型上，所以只能在此处进表。与 TLS 是两条
                     // 独立的轴（上面 `is_thread_local` 那支不干涉本支）。
                     if v.addr_space.is_segment() {
-                        self.global_seg
+                        std::sync::Arc::make_mut(&mut self.global_seg)
                             .insert(v.name.name.to_string(), v.addr_space);
                     }
                 },
@@ -1850,7 +1867,7 @@ impl Codegen {
                             .map(|i| i.mangled_name.clone())
                             .collect();
                         for m in names {
-                            self.global_seg.insert(m, addr);
+                            std::sync::Arc::make_mut(&mut self.global_seg).insert(m, addr);
                         }
                     }
                 }
@@ -1960,7 +1977,7 @@ impl Codegen {
                 let Some(g) = self.globals_raw.get(target).cloned() else {
                     return true;
                 };
-                self.globals_raw.insert(alias.clone(), g);
+                std::sync::Arc::make_mut(&mut self.globals_raw).insert(alias.clone(), g);
                 progress = true;
                 false
             });
@@ -1985,7 +2002,7 @@ impl Codegen {
         }
         self.entry = 0x400000 + 64 + 56;
         // 收集本 TU 中有函数体的函数名
-        self.defined_funcs.clear();
+        std::sync::Arc::make_mut(&mut self.defined_funcs).clear();
         // 逐 TU 采集的调试信息表也逐 TU 清空：不准则上一次的局部会被当成这一次的名字
         // （同一进程里跑两次编译、或串行/串行对比时都会露）。
         self.debug_var_facts.clear();
@@ -1993,7 +2010,8 @@ impl Codegen {
         for decl in &prog.decls {
             if let Decl::Func(f) = decl {
                 if f.body.is_some() {
-                    self.defined_funcs.insert(f.name.name.to_string());
+                    std::sync::Arc::make_mut(&mut self.defined_funcs)
+                        .insert(f.name.name.to_string());
                 }
             }
         }
@@ -2047,7 +2065,7 @@ impl Codegen {
                     if v.init.is_none() {
                         self.tbss_size = self.tbss_size.max(offset + sz as u64);
                     }
-                    self.globals_raw.insert(
+                    std::sync::Arc::make_mut(&mut self.globals_raw).insert(
                         v.name.name.to_string(),
                         GlobalVar {
                             offset,
@@ -2097,7 +2115,7 @@ impl Codegen {
                         // 4. 记录待修补变量
                         self.rodata_string_init_globals
                             .push(v.name.name.to_string());
-                        self.globals_raw.insert(
+                        std::sync::Arc::make_mut(&mut self.globals_raw).insert(
                             v.name.name.to_string(),
                             GlobalVar {
                                 offset,
@@ -2123,7 +2141,7 @@ impl Codegen {
                         self.rodata.push(0);
                     }
                 }
-                self.globals_raw.insert(
+                std::sync::Arc::make_mut(&mut self.globals_raw).insert(
                     v.name.name.to_string(),
                     GlobalVar {
                         offset,
@@ -2385,8 +2403,12 @@ impl Codegen {
         self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::Syscall));
         self.emit_insn(&Insn::short_jump_rel8(0xEB, -2)); // jmp self
                                                           // 静态局部变量分析 pass + 预注册到 data/bss
-        self.static_local_map = crate::static_locals::analyze_static_locals(prog);
-        crate::static_locals::refresh_static_inits(&mut self.static_local_map, prog);
+        self.static_local_map =
+            std::sync::Arc::new(crate::static_locals::analyze_static_locals(prog));
+        crate::static_locals::refresh_static_inits(
+            std::sync::Arc::make_mut(&mut self.static_local_map),
+            prog,
+        );
         self.pre_register_static_locals();
         self.collect_static_local_segments(prog);
         self.emit_functions(prog);
@@ -2421,7 +2443,7 @@ impl Codegen {
 
     fn compile_rel(&mut self, prog: &Program) {
         // 收集本 TU 中有函数体的函数名 (用于 emit_func_addr 区分内部/外部)
-        self.defined_funcs.clear();
+        std::sync::Arc::make_mut(&mut self.defined_funcs).clear();
         // 逐 TU 采集的调试信息表也逐 TU 清空：不准则上一次的局部会被当成这一次的名字
         // （同一进程里跑两次编译、或串行/串行对比时都会露）。
         self.debug_var_facts.clear();
@@ -2429,7 +2451,8 @@ impl Codegen {
         for decl in &prog.decls {
             if let Decl::Func(f) = decl {
                 if f.body.is_some() {
-                    self.defined_funcs.insert(f.name.name.to_string());
+                    std::sync::Arc::make_mut(&mut self.defined_funcs)
+                        .insert(f.name.name.to_string());
                 }
             }
         }
@@ -2467,7 +2490,8 @@ impl Codegen {
                     // 文件作用域是唯一需要这句话的地方：与局部绑定不同，全局对象看起来
                     // 「应该住在某处」，而绑到一个会被调用毁掉的号上时这个期望正是错的。
                     self.diag_call_clobbered_global_binding(v, &loc);
-                    self.global_homes.insert(v.name.name, (loc, v.ty.clone()));
+                    std::sync::Arc::make_mut(&mut self.global_homes)
+                        .insert(v.name.name, (loc, v.ty.clone()));
                     continue;
                 }
                 let sz_raw = v.ty.size().max(1);
@@ -2542,7 +2566,7 @@ impl Codegen {
                         },
                         None => {},
                     }
-                    self.globals_raw.insert(
+                    std::sync::Arc::make_mut(&mut self.globals_raw).insert(
                         v.name.name.to_string(),
                         GlobalVar {
                             offset,
@@ -2759,7 +2783,7 @@ impl Codegen {
                             self.extra_sections[sec_idx].data.push(0);
                         }
                     }
-                    self.globals_raw.insert(
+                    std::sync::Arc::make_mut(&mut self.globals_raw).insert(
                         v.name.name.to_string(),
                         GlobalVar {
                             offset,
@@ -2981,7 +3005,7 @@ impl Codegen {
                             self.extra_sections[sec_idx].data.push(0);
                         }
                     }
-                    self.globals_raw.insert(
+                    std::sync::Arc::make_mut(&mut self.globals_raw).insert(
                         v.name.name.to_string(),
                         GlobalVar {
                             offset,
@@ -3220,7 +3244,7 @@ impl Codegen {
                         self.bss_size += sz as u64;
                     }
                 }
-                self.globals_raw.insert(
+                std::sync::Arc::make_mut(&mut self.globals_raw).insert(
                     v.name.name.to_string(),
                     GlobalVar {
                         offset,
@@ -3265,8 +3289,12 @@ impl Codegen {
 
         // 静态局部变量分析 pass + 预注册到 data/bss
         let mut lap = std::time::Instant::now();
-        self.static_local_map = crate::static_locals::analyze_static_locals(prog);
-        crate::static_locals::refresh_static_inits(&mut self.static_local_map, prog);
+        self.static_local_map =
+            std::sync::Arc::new(crate::static_locals::analyze_static_locals(prog));
+        crate::static_locals::refresh_static_inits(
+            std::sync::Arc::make_mut(&mut self.static_local_map),
+            prog,
+        );
         self.pre_register_static_locals();
         self.collect_static_local_segments(prog);
         crate::debug::dbg_rss("cg-static-locals");

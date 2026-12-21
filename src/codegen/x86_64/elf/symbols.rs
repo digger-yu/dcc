@@ -162,7 +162,7 @@ impl Codegen {
                 emitted_var_syms.insert(self.resolve_asm_label(&v.name.name).to_string());
             }
         }
-        for (name, g) in &self.globals_raw {
+        for (name, g) in self.globals_raw.iter() {
             if emitted_var_syms.contains(name.as_str()) {
                 continue;
             }

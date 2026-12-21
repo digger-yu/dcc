@@ -130,7 +130,7 @@ fn apply_emit_options(cg: &mut Codegen, input: &CompileInput<'_>) {
     cg.emit_asm_text = opts.emit_asm;
     cg.parallel_codegen = opts.parallel_codegen && !opts.emit_asm;
     cg.source_name = opts.source_name.clone();
-    cg.line_map = opts.line_map.to_vec();
+    cg.line_map = std::sync::Arc::from(opts.line_map);
     cg.debug_level = opts.debug_level;
     // 优化档同样下行：区内家与标签汇合的护栏读的是 `Codegen::opt_level`，而 -O0 与 -O2
     // 对同一个形状给出不同的保守决定就是「四档结果必须一致」这条口径的违反。
