@@ -14,8 +14,8 @@ use crate::diagnostics::Span;
 use crate::ssa::build::Builder;
 use crate::ssa::cfg::{collect_all_preds, ordered_block_names, term_succs};
 use crate::ssa::ir::{
-    collect_uses_kind, rename_uses_in, rename_var_ssa, Function, Inst, InstKind, Operand,
-    OrderedNameSet, Phi, SsaVar, Terminator,
+    rename_uses_in, rename_var_ssa, Function, Inst, InstKind, Operand, OrderedNameSet, Phi, SsaVar,
+    Terminator,
 };
 #[derive(Default)]
 struct IdentityHasher(u64);
@@ -1052,6 +1052,130 @@ fn has_cycle(func: &Function) -> bool {
     done < n
 }
 
+/// 全函数「块 → 读到的 SSA 名」索引，供 `insert_loop_phis` 的出口 phi 判据查询。
+///
+/// 旧实现每个自然循环都重扫全函数所有块/指令收集 `outside_uses`，大函数上
+/// 是 O(循环数 × 全函数指令数)（`shell.c:do_meta_command` 71 个循环实测占
+/// `insert_loop_phis` 近一半）。这里只在进入循环处理前建一次索引；循环内对
+/// 指令/phi 的改名或新增 phi 都会精确标脏相关块，下一轮查询前按块重建。
+struct BlockUseIndex {
+    idx_by_name: HashMap<String, usize>,
+    block_keys: Vec<HashSet<String>>,
+    key_blocks: HashMap<String, HashSet<usize>>,
+    dirty: Vec<bool>,
+    dirty_list: Vec<usize>,
+}
+
+impl BlockUseIndex {
+    fn collect_keys(bb: &crate::ssa::ir::BasicBlock, out: &mut HashSet<String>) {
+        for inst in &bb.insts {
+            crate::ssa::ir::for_each_inst_operand(&inst.kind, |o| match o {
+                Operand::Var(v) => {
+                    out.insert(v.name());
+                },
+                Operand::Phi(pairs) => {
+                    for (v, _) in pairs {
+                        out.insert(v.name());
+                    }
+                },
+                _ => {},
+            });
+        }
+        for v in crate::ssa::ir::term_operand_ssa_vars(&bb.term) {
+            out.insert(v.name());
+        }
+        for phi in &bb.phis {
+            for (v, _) in &phi.incoming {
+                out.insert(v.name());
+            }
+        }
+    }
+
+    fn new(func: &Function, order: &[String]) -> Self {
+        let mut idx_by_name = HashMap::with_capacity(order.len());
+        let mut block_keys = vec![HashSet::new(); order.len()];
+        let mut key_blocks: HashMap<String, HashSet<usize>> = HashMap::new();
+        for (idx, name) in order.iter().enumerate() {
+            idx_by_name.insert(name.clone(), idx);
+            let Some(bb) = func.blocks.get(name) else {
+                continue;
+            };
+            let mut keys = HashSet::new();
+            Self::collect_keys(bb, &mut keys);
+            for key in &keys {
+                key_blocks.entry(key.clone()).or_default().insert(idx);
+            }
+            block_keys[idx] = keys;
+        }
+        let n = order.len();
+        Self {
+            idx_by_name,
+            block_keys,
+            key_blocks,
+            dirty: vec![false; n],
+            dirty_list: Vec::new(),
+        }
+    }
+
+    fn mark_dirty_idx(&mut self, idx: usize) {
+        if self.dirty[idx] {
+            return;
+        }
+        for key in &self.block_keys[idx] {
+            if let Some(blocks) = self.key_blocks.get_mut(key) {
+                blocks.remove(&idx);
+            }
+        }
+        self.block_keys[idx].clear();
+        self.dirty[idx] = true;
+        self.dirty_list.push(idx);
+    }
+
+    fn mark_dirty_block(&mut self, name: &str) {
+        if let Some(&idx) = self.idx_by_name.get(name) {
+            self.mark_dirty_idx(idx);
+        }
+    }
+
+    fn mark_dirty_keys<'a>(&mut self, keys: impl Iterator<Item = &'a String>) {
+        let mut ids = Vec::new();
+        for key in keys {
+            if let Some(blocks) = self.key_blocks.get(key) {
+                ids.extend(blocks.iter().copied());
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        for idx in ids {
+            self.mark_dirty_idx(idx);
+        }
+    }
+
+    fn refresh(&mut self, func: &Function, order: &[String]) {
+        while let Some(idx) = self.dirty_list.pop() {
+            if !self.dirty[idx] {
+                continue;
+            }
+            self.dirty[idx] = false;
+            let Some(bb) = func.blocks.get(&order[idx]) else {
+                continue;
+            };
+            let mut keys = HashSet::new();
+            Self::collect_keys(bb, &mut keys);
+            for key in &keys {
+                self.key_blocks.entry(key.clone()).or_default().insert(idx);
+            }
+            self.block_keys[idx] = keys;
+        }
+    }
+
+    fn used_outside(&self, name: &str, in_body: &HashSet<String>, order: &[String]) -> bool {
+        self.key_blocks
+            .get(name)
+            .is_some_and(|blocks| blocks.iter().any(|&idx| !in_body.contains(&order[idx])))
+    }
+}
+
 pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_rename: bool) {
     if !has_cycle(func) {
         return;
@@ -1123,6 +1247,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
     // 旧实现每条回边都重扫全函数所有块/指令来重建这两张表，解释器主循环上
     // `insert_loop_phis` 实测 5 s+；这些表在循环间只增不减（新 phi 追加时同步）。
     let order = ordered_block_names(func);
+    let mut use_index = BlockUseIndex::new(func, &order);
     let mut block_last_defs: HashMap<String, HashMap<String, SsaVar>> = HashMap::new();
     let mut max_version: HashMap<String, u32> = HashMap::new();
     for p in &func.params {
@@ -1274,28 +1399,8 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
         if header_back_edges == 1 && !loop_bbs.is_empty() && exit_targets.len() == 1 {
             exit_block = exit_targets.first().cloned();
         }
-        // 体外对体内版本的读: 有读才需要出口 phi; 没有读的变量不扩 IR。
-        let mut outside_uses: HashSet<String> = HashSet::new();
         if exit_block.is_some() {
-            for bname in &order {
-                if in_body.contains(bname) {
-                    continue;
-                }
-                let Some(bb) = func.blocks.get(bname) else {
-                    continue;
-                };
-                for inst in &bb.insts {
-                    outside_uses.extend(collect_uses_kind(&inst.kind));
-                }
-                for v in crate::ssa::ir::term_operand_ssa_vars(&bb.term) {
-                    outside_uses.insert(v.name());
-                }
-                for phi in &bb.phis {
-                    for (v, _) in &phi.incoming {
-                        outside_uses.insert(v.name());
-                    }
-                }
-            }
+            use_index.refresh(func, &order);
         }
         let exit_preds: Vec<String> = exit_block
             .as_ref()
@@ -1443,9 +1548,10 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
             renames.insert(entry_var.name(), phi_dest.clone());
             loop_phi_info.push((base.clone(), body_var.clone(), phi_dest.clone()));
             // 出口 phi: 体内版本在体外被读 ⇒ 出口处必须有合并定义。
-            if emit_exit_phis
+            let outside_used = emit_exit_phis
                 && exit_block.is_some()
-                && outside_uses.contains(&body_var.name())
+                && use_index.used_outside(&body_var.name(), &in_body, &order);
+            if outside_used
                 && !exit_existing.contains(base.as_str())
                 && !exit_renames.contains_key(&body_var.name())
             {
@@ -1491,6 +1597,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
         }
         if let Some(e) = exit_block.as_deref() {
             if !exit_phis.is_empty() {
+                use_index.mark_dirty_block(e);
                 if let Some(defs) = block_last_defs.get_mut(e) {
                     for phi in &exit_phis {
                         defs.insert(phi.dest.base.clone(), phi.dest.clone());
@@ -1501,6 +1608,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
                 }
             }
             if !exit_renames.is_empty() {
+                use_index.mark_dirty_keys(exit_renames.keys());
                 // 出口 phi 覆盖的是「循环之后」的读: 只改循环体外的块。
                 let outside: HashSet<String> = order
                     .iter()
@@ -1511,6 +1619,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
             }
         }
         if !new_phis.is_empty() {
+            use_index.mark_dirty_block(&header);
             if let Some(defs) = block_last_defs.get_mut(&header) {
                 for phi in &new_phis {
                     defs.insert(phi.dest.base.clone(), phi.dest.clone());
@@ -1521,6 +1630,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
             bb.phis.extend(new_phis);
         }
         if !renames.is_empty() {
+            use_index.mark_dirty_keys(renames.keys());
             // 改名作用域不能只用「自然循环体」（能回到 latch 的块）：循环体里的
             // **侧出口**（`if (i==1) return …`、`break`）不回到 latch，因此不在
             // `in_body` 里，但它们的读同样应该看到循环头 phi 的合并值。旧作用域
@@ -1611,6 +1721,9 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
                     }
                 }
                 if !per_block.is_empty() {
+                    for map in per_block.values() {
+                        use_index.mark_dirty_keys(map.keys());
+                    }
                     for bb in func.blocks.values_mut() {
                         if let Some(map) = per_block.get(&bb.name) {
                             for inst in &mut bb.insts {
@@ -2033,7 +2146,6 @@ fn insert_label_phis_strict(
                 }
             }
         }
-        all_bases.sort_unstable_by_key(|&id| base_pos[id]);
         let mut needs_phi: Vec<(usize, Vec<Option<(usize, DefLoc)>>)> = Vec::new();
         for &base_id in &all_bases {
             if existing_phis.contains(&base_id) {
@@ -2067,6 +2179,9 @@ fn insert_label_phis_strict(
         if needs_phi.is_empty() {
             continue;
         }
+        // 只对真正要建 phi 的基名排序：旧实现对每个 label 的全部候选基名排序，
+        // 在标签多/变量多的大函数上是不必要的 O(B log B)。
+        needs_phi.sort_unstable_by_key(|(base_id, _)| base_pos[*base_id]);
         let mut new_phis: Vec<(SsaVar, Vec<(SsaVar, String)>)> = Vec::new();
         for (base_id, resolved) in needs_phi {
             let base = &base_names[base_id];
@@ -2167,12 +2282,20 @@ fn insert_label_phis_strict(
             continue;
         };
         // 作用域 = 该 label BB 支配的所有块（含它自己）：phi 的效力覆盖整个支配域。
-        let scope: HashSet<String> = func
-            .blocks
-            .keys()
-            .filter(|b| doms.dominates(bb_name, b))
-            .cloned()
-            .collect();
+        // 用已解析的块下标区间判包含，避免每块做两次字符串哈希查找。
+        let Some(bb_idx) = doms.index_of(bb_name) else {
+            continue;
+        };
+        let mut scope: HashSet<String> = HashSet::new();
+        for idx in 0..nblocks {
+            if doms.dominates_index(bb_idx, idx) {
+                if let Some(name) = doms.name_at(idx) {
+                    if func.blocks.contains_key(name) {
+                        scope.insert(name.to_string());
+                    }
+                }
+            }
+        }
         rename_uses_in(func, &scope, map);
     }
     static LABEL_PHI_STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
