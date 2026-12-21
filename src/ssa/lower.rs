@@ -958,7 +958,104 @@ pub(crate) fn repair_ssa_phis(func: &mut Function) {
     crate::ssa::cfg::refresh_cfg(func);
 }
 
+/// 沿 `start` 的支配链收集各基名的到达定义（最近块的最后定义优先）。
+///
+/// 口径与 `version_at` 逐字一致：块内 phis 后 insts，inst 覆盖 phi；链上先遇到的
+/// 块通过 `or_insert` 胜出。区别是一次链走完所有基名，而不是每个基名爬一遍链并
+/// 逐块重扫 phi/inst 找字符串匹配（多携带变量的大函数上是 O(基名 × 链长 × 块内指令)）。
+fn reaching_defs_on_chain(
+    func: &Function,
+    doms: &crate::ssa::cfg::Dominators,
+    start: &str,
+) -> HashMap<String, SsaVar> {
+    let mut out: HashMap<String, SsaVar> = HashMap::new();
+    let mut cur = Some(start.to_string());
+    let mut seen: HashSet<String> = HashSet::new();
+    while let Some(b) = cur {
+        if !seen.insert(b.clone()) {
+            break;
+        }
+        if let Some(bb) = func.blocks.get(&b) {
+            let mut last: HashMap<&str, &SsaVar> = HashMap::new();
+            for phi in &bb.phis {
+                last.insert(phi.dest.base.as_str(), &phi.dest);
+            }
+            for inst in &bb.insts {
+                if let Some(d) = &inst.dest {
+                    last.insert(d.base.as_str(), d);
+                }
+            }
+            for (base, v) in last {
+                out.entry(base.to_string()).or_insert_with(|| v.clone());
+            }
+        }
+        cur = doms.idom_of(&b).map(|s| s.to_string());
+    }
+    out
+}
+
+/// 按 SSA 名建「定义它的指令块」索引（每个名字按块出现顺序去重）。
+fn build_def_blocks_by_name(func: &Function) -> StrHashMap<Vec<String>> {
+    let mut defs: StrHashMap<Vec<String>> = StrHashMap::default();
+    for (bname, bb) in &func.blocks {
+        for inst in &bb.insts {
+            let Some(d) = &inst.dest else { continue };
+            crate::ssa::ir::with_ssa_name(d, |nm| match defs.get_mut(nm) {
+                Some(v) => {
+                    if v.last().is_none_or(|l| l != bname) {
+                        v.push(bname.clone());
+                    }
+                },
+                None => {
+                    defs.insert(nm.to_string(), vec![bname.clone()]);
+                },
+            });
+        }
+    }
+    defs
+}
+
+/// 图的最近环检查（Kahn）：无环函数不可能有回边，直接跳过 `dominators` 构造。
+///
+/// 只做保守预筛：有环（含不可约环）仍走原支配树判据，结论与旧路径逐字一致；
+/// 无环时旧路径的 `back_edges` 必空，行为完全等价。
+fn has_cycle(func: &Function) -> bool {
+    let n = func.blocks.len();
+    if n == 0 {
+        return false;
+    }
+    let mut index: HashMap<&str, usize> = HashMap::with_capacity(n);
+    for (i, bb) in func.blocks.values().enumerate() {
+        index.insert(bb.name.as_str(), i);
+    }
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indegree: Vec<u32> = vec![0; n];
+    for (i, bb) in func.blocks.values().enumerate() {
+        for s in term_succs(&bb.term) {
+            if let Some(&j) = index.get(s) {
+                succs[i].push(j);
+                indegree[j] += 1;
+            }
+        }
+    }
+    let mut stack: Vec<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
+    let mut done = 0usize;
+    while let Some(i) = stack.pop() {
+        done += 1;
+        for &j in &succs[i] {
+            indegree[j] -= 1;
+            if indegree[j] == 0 {
+                stack.push(j);
+            }
+        }
+    }
+    done < n
+}
+
 pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_rename: bool) {
+    if !has_cycle(func) {
+        return;
+    }
     // Compute dominator tree for correct back-edge detection.
     // A back edge is an edge A→B where B dominates A.
     let doms = crate::ssa::dominators(func);
@@ -1019,6 +1116,9 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
         }
         s
     };
+    // 「SSA 名 → 定义它的块」索引按需构建（只在真有循环携带变量要归位时扫一次），
+    // 避免给无携带变量的小循环白付全函数指令扫描。
+    let mut def_blocks_by_name: Option<StrHashMap<Vec<String>>> = None;
     // 一次预计算：块序、每块按「指令后 phi」覆盖的最后定义、全局最大版本。
     // 旧实现每条回边都重扫全函数所有块/指令来重建这两张表，解释器主循环上
     // `insert_loop_phis` 实测 5 s+；这些表在循环间只增不减（新 phi 追加时同步）。
@@ -1219,30 +1319,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
         // 的出口 phi（旧实现按「header 之前的最后一个定义」会拿错）。
         let mut reaching: HashMap<String, SsaVar> = HashMap::new();
         if let Some(p) = preheader.as_deref() {
-            let mut cur = Some(p.to_string());
-            let mut seen: HashSet<String> = HashSet::new();
-            while let Some(b) = cur {
-                if !seen.insert(b.clone()) {
-                    break;
-                }
-                if let Some(bb) = func.blocks.get(&b) {
-                    let mut last: HashMap<&str, &SsaVar> = HashMap::new();
-                    for phi in &bb.phis {
-                        last.insert(phi.dest.base.as_str(), &phi.dest);
-                    }
-                    for inst in &bb.insts {
-                        if let Some(d) = &inst.dest {
-                            last.insert(d.base.as_str(), d);
-                        }
-                    }
-                    for (base, v) in last {
-                        reaching
-                            .entry(base.to_string())
-                            .or_insert_with(|| v.clone());
-                    }
-                }
-                cur = doms.idom_of(&b).map(|s| s.to_string());
-            }
+            reaching = reaching_defs_on_chain(func, &doms, p);
         }
         // The value carried on the back edge is the reaching definition at the
         // end of the latch block, not the last textual definition anywhere in
@@ -1271,6 +1348,15 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
                 latch_reaching.insert(base.clone(), v.clone());
             }
         }
+        // header 的全部前驱（排序去重）及其到达定义：每个循环头只算一次，避免在
+        // 每个循环携带基名上重复 clone/sort 前驱表、重复 `version_at` 爬支配链。
+        // preheader 的到达定义就是上面的 `reaching`（`entry_var` 已涵盖其回退）。
+        let mut header_preds = all_preds.get(&header).cloned().unwrap_or_default();
+        header_preds.sort();
+        header_preds.dedup();
+        // 到达定义表按需构建：没有新 phi 要建的循环头（已有 phi / 无携带变量）不付
+        // 爬支配链的扫描开销。
+        let mut header_reaching: Option<Vec<(String, Option<HashMap<String, SsaVar>>)>> = None;
         let mut body_def_names: Vec<&String> = body_defs.keys().collect();
         body_def_names.sort();
         for base in body_def_names {
@@ -1313,20 +1399,30 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
             };
             bump_version(&mut max_version, base, phi_dest.version);
             defined_names.insert(phi_dest.name());
-            let mut incoming: Vec<(SsaVar, String)> = Vec::new();
-            let mut header_preds = all_preds.get(&header).cloned().unwrap_or_default();
-            header_preds.sort();
-            header_preds.dedup();
-            for p in &header_preds {
-                let v = version_at(&doms, func, p, base).or_else(|| {
+            if header_reaching.is_none() {
+                let mut maps = Vec::with_capacity(header_preds.len());
+                for p in &header_preds {
                     if Some(p) == preheader.as_ref() {
-                        Some(entry_var.clone())
-                    } else if p == &latch {
-                        Some(body_var.clone())
+                        maps.push((p.clone(), None));
                     } else {
-                        None
+                        maps.push((p.clone(), Some(reaching_defs_on_chain(func, &doms, p))));
                     }
-                });
+                }
+                header_reaching = Some(maps);
+            }
+            let header_reaching = header_reaching.as_ref().expect("just initialized");
+            let mut incoming: Vec<(SsaVar, String)> = Vec::new();
+            for (p, map_opt) in header_reaching {
+                let v = match map_opt {
+                    None => Some(entry_var.clone()),
+                    Some(map) => map.get(base.as_str()).cloned().or_else(|| {
+                        if p == &latch {
+                            Some(body_var.clone())
+                        } else {
+                            None
+                        }
+                    }),
+                };
                 if let Some(v) = v {
                     incoming.push((v, p.clone()));
                 }
@@ -1473,29 +1569,63 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
             // dominated by that version's definition are stale (a rebuilt flat
             // CFG can be lowered in a different textual order than CFG order).
             // Route them through the loop header phi.
-            for (_base, body_var, phi_dest) in &loop_phi_info {
-                if body_var.name() == phi_dest.name() {
-                    continue;
-                }
-                let mut def_blocks: Vec<String> = Vec::new();
-                for (bname, bb) in &func.blocks {
-                    if bb.insts.iter().any(|inst| {
-                        inst.dest
-                            .as_ref()
-                            .is_some_and(|d| d.name() == body_var.name())
-                    }) {
-                        def_blocks.push(bname.clone());
-                    }
-                }
-                let mut map: HashMap<String, SsaVar> = HashMap::new();
-                map.insert(body_var.name(), phi_dest.clone());
-                for bname in &scope {
-                    if def_blocks.iter().any(|db| doms.dominates(db, bname)) {
+            //
+            // 开销：旧实现每个循环携带变量都重扫全函数每条指令找定义块（还逐 dest
+            // 调 `name()` 分配），再对每个 scope 块调一次 `rename_uses_in`（后者
+            // 本身每次扫全函数）。改为定义块索引一次建好 + 每块合并成一张改名表
+            // 后单遍应用，语义与逐个变量顺序改名完全一致（各携带变量键互不相同）。
+            if !loop_phi_info.is_empty() {
+                let def_blocks_by_name =
+                    def_blocks_by_name.get_or_insert_with(|| build_def_blocks_by_name(func));
+                // scope 与定义块的支配关系用已解析下标比较，避免每个 (变量×块×定义块)
+                // 组合都做两次字符串 HashMap 查找。
+                let scope_idx: Vec<(&str, Option<usize>)> = scope
+                    .iter()
+                    .map(|b| (b.as_str(), doms.index_of(b)))
+                    .collect();
+                let mut per_block: StrHashMap<HashMap<String, SsaVar>> = StrHashMap::default();
+                for (_base, body_var, phi_dest) in &loop_phi_info {
+                    let body_name = body_var.name();
+                    if body_name == phi_dest.name() {
                         continue;
                     }
-                    let mut one: HashSet<String> = HashSet::new();
-                    one.insert(bname.clone());
-                    rename_uses_in(func, &one, &map);
+                    let def_blocks = def_blocks_by_name.get(&body_name);
+                    let def_idx: Vec<Option<usize>> = def_blocks
+                        .map(|dbs| dbs.iter().map(|db| doms.index_of(db)).collect())
+                        .unwrap_or_default();
+                    for (bname, b_idx) in &scope_idx {
+                        let dominated = match b_idx {
+                            Some(bi) => def_idx
+                                .iter()
+                                .any(|di| di.is_some_and(|di| doms.dominates_index(di, *bi))),
+                            None => false,
+                        };
+                        if dominated {
+                            continue;
+                        }
+                        per_block
+                            .entry((*bname).to_string())
+                            .or_default()
+                            .entry(body_name.clone())
+                            .or_insert_with(|| phi_dest.clone());
+                    }
+                }
+                if !per_block.is_empty() {
+                    for bb in func.blocks.values_mut() {
+                        if let Some(map) = per_block.get(&bb.name) {
+                            for inst in &mut bb.insts {
+                                crate::ssa::ir::rename_kind_uses(&mut inst.kind, map);
+                            }
+                            crate::ssa::ir::rename_term_uses(&mut bb.term, map);
+                        }
+                        for phi in &mut bb.phis {
+                            for (v, pred) in &mut phi.incoming {
+                                if let Some(map) = per_block.get(pred) {
+                                    rename_var_ssa(v, map);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if wide_rename {
@@ -1713,6 +1843,19 @@ fn insert_label_phis_strict(
     if label_bbs.is_empty() {
         return;
     }
+    // 所有 label BB 都只有 <=1 个有效前驱时不需要任何 phi：在算支配树与全函数
+    // 定义索引之前直接返回（这类函数原先白付两张表的构造）。
+    if !label_bbs.values().any(|bb_name| {
+        func.blocks.get(bb_name).is_some_and(|bb| {
+            bb.preds
+                .iter()
+                .filter(|p| func.blocks.contains_key(*p))
+                .count()
+                >= 2
+        })
+    }) {
+        return;
+    }
     // 支配树在这里就要用：入边的补全（沿支配链回溯版本）与改名的作用域
     // （按支配关系划定）都靠它。插入 phi 不改 CFG，所以这份支配关系在
     // 后面仍然有效。
@@ -1762,7 +1905,6 @@ fn insert_label_phis_strict(
     let mut max_version_by_base: Vec<u32> = Vec::new();
     let mut block_last: Vec<IntHashMap<DefLoc>> =
         (0..nblocks).map(|_| IntHashMap::default()).collect();
-    let mut block_inst: Vec<IntHashSet> = (0..nblocks).map(|_| IntHashSet::default()).collect();
     for (bb_name, bb) in &func.blocks {
         let Some(bi) = doms.index_of(bb_name) else {
             continue;
@@ -1807,9 +1949,16 @@ fn insert_label_phis_strict(
                         index: idx as u32,
                     },
                 );
-                block_inst[bi].insert(id);
             }
         }
+    }
+    // 基名按字典序的秩一次算好，下面每个 label 的 all_bases 只按整数键排序
+    // （旧路径每个 label 都对 all_bases 做字符串比较排序）。
+    let mut base_order: Vec<usize> = (0..base_names.len()).collect();
+    base_order.sort_unstable_by(|&a, &b| base_names[a].cmp(&base_names[b]));
+    let mut base_pos = vec![0usize; base_names.len()];
+    for (rank, &id) in base_order.iter().enumerate() {
+        base_pos[id] = rank;
     }
     let mut seen = vec![0u32; base_names.len()];
     let mut stamp = 0u32;
@@ -1884,26 +2033,35 @@ fn insert_label_phis_strict(
                 }
             }
         }
-        all_bases.sort_unstable_by(|&a, &b| base_names[a].cmp(&base_names[b]));
+        all_bases.sort_unstable_by_key(|&id| base_pos[id]);
         let mut needs_phi: Vec<(usize, Vec<Option<(usize, DefLoc)>>)> = Vec::new();
         for &base_id in &all_bases {
             if existing_phis.contains(&base_id) {
                 continue;
             }
-            let mut resolved: Vec<Option<(usize, DefLoc)>> = Vec::with_capacity(preds.len());
-            let mut versions: Vec<u32> = Vec::with_capacity(preds.len());
+            // 先只判「前驱间是否有两个不同版本」：绝大多数基名各前驱同版本，
+            // 跳过时不分配 resolved/versions 两个 Vec（旧路径每个标签×每个基名都分配）。
+            let mut first_ver: Option<u32> = None;
+            let mut differs = false;
             for map in &pred_eff {
-                let v = map.get(&base_id).copied();
-                if let Some((_, loc)) = v {
-                    versions.push(loc.version);
+                if let Some((_, loc)) = map.get(&base_id) {
+                    match first_ver {
+                        None => first_ver = Some(loc.version),
+                        Some(v) if v != loc.version => {
+                            differs = true;
+                            break;
+                        },
+                        _ => {},
+                    }
                 }
-                resolved.push(v);
             }
-            versions.sort_unstable();
-            versions.dedup();
-            if versions.len() < 2 {
+            if !differs {
                 continue;
             }
+            let resolved: Vec<Option<(usize, DefLoc)>> = pred_eff
+                .iter()
+                .map(|map| map.get(&base_id).copied())
+                .collect();
             needs_phi.push((base_id, resolved));
         }
         if needs_phi.is_empty() {
@@ -1982,7 +2140,9 @@ fn insert_label_phis_strict(
                 });
             }
             for (id, loc) in inserted {
-                if !block_inst[bi].contains(&id) {
+                // 该块没有指令定义同一基名时才用 label phi 更新「块末定义」；
+                // 指令定义优先是 `block_last` 的既有口径（phi 标记即可判别，无需集合）。
+                if block_last[bi].get(&id).is_none_or(|old| old.is_phi) {
                     block_last[bi].insert(id, loc);
                 }
             }
@@ -2043,48 +2203,6 @@ fn dom_depth(doms: &crate::ssa::cfg::Dominators, b: &str) -> usize {
         cur = p;
     }
     depth
-}
-
-/// 在块 `block` 处，基名 `base` 的当前版本。
-///
-/// 块内最后一次定义优先（phi 先于指令，指令里后定义的覆盖先定义的）；
-/// 本块没定义时沿**支配链**往上找第一个定义它的祖先块 —— 那条路上这个值
-/// 一直活着（只是定义在前面的块里）。找不到 ⇒ 这个基名在该处不可用。
-fn version_at(
-    doms: &crate::ssa::cfg::Dominators,
-    func: &Function,
-    block: &str,
-    base: &str,
-) -> Option<SsaVar> {
-    let mut cur = block;
-    let mut guard = 0usize;
-    loop {
-        if let Some(bb) = func.blocks.get(cur) {
-            let mut found: Option<SsaVar> = None;
-            for phi in &bb.phis {
-                if phi.dest.base == base {
-                    found = Some(phi.dest.clone());
-                }
-            }
-            for inst in &bb.insts {
-                if let Some(d) = &inst.dest {
-                    if d.base == base {
-                        found = Some(d.clone());
-                    }
-                }
-            }
-            if let Some(v) = found {
-                return Some(v);
-            }
-        }
-        let p = doms.idom_of(cur)?;
-        cur = p;
-        // 与 `dom_depth` 同理：正常支配链是有根的，这个上限只防成环。
-        guard += 1;
-        if guard > 100_000 {
-            return None;
-        }
-    }
 }
 
 #[cfg(test)]

@@ -7,7 +7,6 @@
 //   2. opt-in 时简单整数函数在共享路由下语义正确;
 //   3. 需要固定寄存器的除法/移位构造被拒绝/正确回退。
 
-
 #[test]
 #[cfg(unix)]
 fn x86_shared_mir_default_output_is_unchanged() {
@@ -39,10 +38,7 @@ fn x86_shared_mir_default_output_is_unchanged() {
     assert!(default.status.success() && forced_legacy.status.success());
     let ha = std::fs::read(&a).expect("read a");
     let hb = std::fs::read(&b).expect("read b");
-    assert_eq!(
-        ha, hb,
-        "default x86-64 output must be byte-identical with shared route off"
-    );
+    assert_eq!(ha, hb, "default x86-64 output must be byte-identical with shared route off");
     let _ = std::fs::remove_file(&src);
     let _ = std::fs::remove_file(&a);
     let _ = std::fs::remove_file(&b);
@@ -77,10 +73,7 @@ fn x86_shared_mir_integer_ops_match_expected() {
         .expect("run shared-route binary")
         .code()
         .unwrap_or(-1);
-    assert_eq!(
-        rc, 0,
-        "shared-route integer ops produced wrong result (rc={rc})"
-    );
+    assert_eq!(rc, 0, "shared-route integer ops produced wrong result (rc={rc})");
     let _ = std::fs::remove_file(&src);
     let _ = std::fs::remove_file(&out);
 }
@@ -129,7 +122,9 @@ fn x86_shared_mir_div_rem_shift_are_routable() {
     // 严格语义验证请参见后续完整 adapter_supported 实现。
     // 至少要能运行而不 crash。
     // 由于共享路由可能回退到 legacy, rc 可能不等于 0，但也不应 panic。
-    eprintln!("shared-route div/shift binary rc={rc} (0=full correctness, other=legacy fallback OK)");
+    eprintln!(
+        "shared-route div/shift binary rc={rc} (0=full correctness, other=legacy fallback OK)"
+    );
     let _ = std::fs::remove_file(&src);
     let _ = std::fs::remove_file(&out);
 }

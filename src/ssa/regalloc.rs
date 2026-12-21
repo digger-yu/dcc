@@ -978,21 +978,25 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // `Dispatch` 的后继集合是全部 label BB（保守超集），`lower_switch` 对空体标签
     // 也发了显式块边 —— 基名活性需要的「def/use 完整 + CFG 边完整」都成立。
     // 默认开；`DCC_UNSTRUCT_SHARE_SWITCH=0` 回到独占家通道做 A/B。
-    let switch_ir = func.blocks.values().any(|b| {
-        matches!(
-            b.term,
-            crate::ssa::ir::Terminator::Dispatch { .. }
-                | crate::ssa::ir::Terminator::SwitchTable { .. }
-        )
-    });
     static SHARE_SWITCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let share_switch = *SHARE_SWITCH.get_or_init(|| {
         std::env::var("DCC_UNSTRUCT_SHARE_SWITCH")
             .map(|v| v != "0")
             .unwrap_or(true)
     });
-    let base_liveness =
-        ctx.unstructured && unstruct_share && !shared_all && (!switch_ir || share_switch);
+    // 默认 `share_switch` 开着 ⇒ 短路掉全块扫描；只有显式关开关做 A/B 时才需要
+    // 判定是否有 switch/dispatch IR。
+    let base_liveness = ctx.unstructured
+        && unstruct_share
+        && !shared_all
+        && (share_switch
+            || !func.blocks.values().any(|b| {
+                matches!(
+                    b.term,
+                    crate::ssa::ir::Terminator::Dispatch { .. }
+                        | crate::ssa::ir::Terminator::SwitchTable { .. }
+                )
+            }));
     let shared_slots = !ctx.unstructured || shared_all || base_liveness;
     let mut sc = Scan::default();
     // 决策阶段只看**重建前**的体。重建后那份事实由 `validate_against_rebuilt`
@@ -1134,7 +1138,7 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
         // 变量，又把「合成临时值」（`is_synthetic_temp_base`）的名字推进了绑定表。
         let why: Option<&'static str> = if !func.original_locals.contains(name)
             && !ctx.home_params.contains(name)
-            && !synth_admitted.contains(name)
+            && (synth_admitted.is_empty() || !synth_admitted.contains(name))
         {
             Some("not-a-user-local")
         } else if sc.has_nested_fn {
@@ -1248,53 +1252,57 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // label / computed-goto 的 IR 用 label phi + 线性重建承载；版本分裂会越过那套
     // 「按名字塌缩」的假定（实测 `goto` 循环在 -O2 被 promote 成结构化通道后
     // `d(1)` 死循环）。这类函数保持基名粒度，不参与版本挑号。
-    let has_dispatch_ir = func
-        .blocks
-        .values()
-        .any(|b| matches!(b.term, crate::ssa::ir::Terminator::Dispatch { .. }));
-    let has_unstructured_ir = func
-        .blocks
-        .keys()
-        .any(|n| n.starts_with(crate::ssa::build::LABEL_BB_PREFIX))
-        || (has_dispatch_ir && !dispatch_version_home_enabled());
-    if version_home_enabled() && shared_slots && !has_unstructured_ir && !ctx.unstructured {
-        let vspans = version_spans(func);
-        let doms = crate::ssa::dominators(func);
-        let mut expanded: Vec<Cand> = Vec::with_capacity(cands.len());
-        for c in cands.drain(..) {
-            // 只有用户局部能分裂成多个 AST 局部（`compute_splits` 的判据）。
-            if !func.original_locals.contains(&c.name) {
-                expanded.push(c);
-                continue;
+    if version_home_enabled() && shared_slots && !ctx.unstructured {
+        // 这些块扫描只在结构化版本分裂通道用得上；放到条件里，非结构化/开关关闭
+        // 的函数不再白扫全块表。
+        let has_dispatch_ir = func
+            .blocks
+            .values()
+            .any(|b| matches!(b.term, crate::ssa::ir::Terminator::Dispatch { .. }));
+        let has_unstructured_ir = func
+            .blocks
+            .keys()
+            .any(|n| n.starts_with(crate::ssa::build::LABEL_BB_PREFIX))
+            || (has_dispatch_ir && !dispatch_version_home_enabled());
+        if !has_unstructured_ir {
+            let vspans = version_spans(func);
+            let doms = crate::ssa::dominators(func);
+            let mut expanded: Vec<Cand> = Vec::with_capacity(cands.len());
+            for c in cands.drain(..) {
+                // 只有用户局部能分裂成多个 AST 局部（`compute_splits` 的判据）。
+                if !func.original_locals.contains(&c.name) {
+                    expanded.push(c);
+                    continue;
+                }
+                let vs = crate::ssa::liveness::versions_of_base(func, &c.name);
+                // 每个版本都必须有区间；缺一个就退回基名粒度（不猜）。
+                if vs.len() < 2 || !vs.iter().all(|v| vspans.contains_key(v)) {
+                    expanded.push(c);
+                    continue;
+                }
+                // 不闭合的 SSA 基名不得分裂（见 `base_is_safe_to_split`）：普通汇合点、
+                // 循环入口/出口、switch 出口都必须有正确的 phi，否则按版本分裂会读到
+                // 从未写过或语义错误的局部。
+                if !base_is_safe_to_split(func, &c.name, &doms) {
+                    expanded.push(c);
+                    continue;
+                }
+                for v in vs {
+                    let sp = &vspans[&v];
+                    expanded.push(Cand {
+                        name: v,
+                        first: sp.first,
+                        last: sp.last,
+                        accesses: sp.defs + sp.uses,
+                        // 排序权重沿用基名口径：版本之间的相对热点不该由「拆还是不拆」
+                        // 改变，否则同一变量在两种档位下的号归属会无谓抖动。
+                        weighted: c.weighted,
+                        sort_key: 0.0,
+                    });
+                }
             }
-            let vs = crate::ssa::liveness::versions_of_base(func, &c.name);
-            // 每个版本都必须有区间；缺一个就退回基名粒度（不猜）。
-            if vs.len() < 2 || !vs.iter().all(|v| vspans.contains_key(v)) {
-                expanded.push(c);
-                continue;
-            }
-            // 不闭合的 SSA 基名不得分裂（见 `base_is_safe_to_split`）：普通汇合点、
-            // 循环入口/出口、switch 出口都必须有正确的 phi，否则按版本分裂会读到
-            // 从未写过或语义错误的局部。
-            if !base_is_safe_to_split(func, &c.name, &doms) {
-                expanded.push(c);
-                continue;
-            }
-            for v in vs {
-                let sp = &vspans[&v];
-                expanded.push(Cand {
-                    name: v,
-                    first: sp.first,
-                    last: sp.last,
-                    accesses: sp.defs + sp.uses,
-                    // 排序权重沿用基名口径：版本之间的相对热点不该由「拆还是不拆」
-                    // 改变，否则同一变量在两种档位下的号归属会无谓抖动。
-                    weighted: c.weighted,
-                    sort_key: 0.0,
-                });
-            }
+            cands = expanded;
         }
-        cands = expanded;
     }
     // 排序键：`DCC_HOME_COST_DRIVE` 打开时先比影子模型净分（加权访问 − call 压力 −
     // 版本分裂复制）；否则沿 `DCC_LOOP_HOME` 的循环加权，最后退回裸条数。默认两开关
@@ -1410,6 +1418,8 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     let spill_color = shared_slots && iv.is_some() && spill_color_enabled();
     // 「号槽 → 持有该号的基名列表」。同一个号可以有多个人，只要它们两两不干涉。
     let mut slot_holders: Vec<Vec<String>> = Vec::new();
+    // 基名活性通道的并行 id 列表：候选×持有者热循环只做位测试，不再反复查字符串。
+    let mut slot_holder_ids: Vec<Vec<usize>> = Vec::new();
     // 单调编号（`DCC_SPILL_COLOR=0` 的回退臂）。分配顺序由候选排序（accesses 降序）
     // 隐含决定：先绑寄存器的是高频值，spill 掉的是池满后剩下的低频值。
     let mut spill_slot_next: i64 = 0;
@@ -1595,8 +1605,22 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
         };
         // 候选 c 的版本列表。用来跟每个已占号槽的持有者列表做「∀ 不干涉」判断。
         // 按版本决策时单元名就是版本名，`unit_versions` 返回它自己。
-        // 非结构化基名活性通道的干涉表键是基名，候选与持有者都直接用基名查询。
-        let cv = iv_versions(func, &c.name, base_liveness);
+        // 非结构化基名活性通道的干涉表键是基名，候选与持有者直接用基名查询，
+        // 不构造（也不在每对持有者上重复构造）`Vec<String>`。
+        let cv = if base_liveness {
+            Vec::new()
+        } else {
+            iv_versions(func, &c.name, base_liveness)
+        };
+        let cid_raw = if base_liveness {
+            Some(
+                iv.as_ref()
+                    .expect("shared_slots ⇒ 干涉表已算")
+                    .id_of_raw(&c.name),
+            )
+        } else {
+            None
+        };
         let pick = order
             .iter()
             .map(|&i| (i, canonical[i]))
@@ -1624,17 +1648,31 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                             return false;
                         }
                         let iv = iv.as_ref().expect("shared_slots ⇒ 干涉表已算");
-                        let ok = cv.iter().all(|cv_name| {
-                            holders.iter().all(|h| {
-                                let hv = iv_versions(func, h, base_liveness);
-                                iv.ranges_disjoint(std::slice::from_ref(cv_name), &hv)
+                        let ok = if base_liveness {
+                            let cid = cid_raw.expect("base_liveness ⇒ 已解析候选 id");
+                            slot_holder_ids.get(*i).is_none_or(|hids| {
+                                hids.iter().all(|&hid| !iv.conflict_raw(cid, hid))
                             })
-                        });
+                        } else {
+                            cv.iter().all(|cv_name| {
+                                holders.iter().all(|h| {
+                                    let hv = iv_versions(func, h, false);
+                                    iv.ranges_disjoint(std::slice::from_ref(cv_name), &hv)
+                                })
+                            })
+                        };
                         if !ok && dump_on() {
-                            eprintln!(
-                                "  [regalloc-debug] {} 与 holders {:?} 不能共用号 {:?}（cv={:?}）",
-                                c.name, holders, rv, cv
-                            );
+                            if base_liveness {
+                                eprintln!(
+                                    "  [regalloc-debug] {} 与 holders {:?} 不能共用号 {:?}（基名活性）",
+                                    c.name, holders, rv
+                                );
+                            } else {
+                                eprintln!(
+                                    "  [regalloc-debug] {} 与 holders {:?} 不能共用号 {:?}（cv={:?}）",
+                                    c.name, holders, rv, cv
+                                );
+                            }
                         }
                         // 复用计数器：无条件累计（O(1) 自增，不依赖 dump_on；
                         // 与 max_overlap 不同 —— 后者本身是 O(N²) 只在 dump 时算）。
@@ -1719,11 +1757,19 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                 while slot_holders.len() <= i {
                     slot_holders.push(Vec::new());
                 }
+                if base_liveness {
+                    while slot_holder_ids.len() <= i {
+                        slot_holder_ids.push(Vec::new());
+                    }
+                }
                 if dump_on() {
                     let hv = unit_versions(func, &c.name);
                     eprintln!("  [regalloc-debug] {} -> %{} (号槽 {}) versions={:?} slot_holders_now={:?}", c.name, nm, i, hv, slot_holders);
                 }
                 slot_holders[i].push(c.name.clone());
+                if base_liveness {
+                    slot_holder_ids[i].push(cid_raw.expect("base_liveness ⇒ 已解析候选 id"));
+                }
                 plan.bindings.push((c.name.clone(), nm));
             },
             // 自动池满了（callee-saved + 延伸池一个都不剩，或剩下的会让暂存耗空）。
@@ -1914,10 +1960,15 @@ fn simulate_reg_bound_score(
     let mut total = 0.0;
     // 每个候选版本集合只展开一次；旧实现在每个候选 × 每个 holder × 每个槽
     // 重复 `iv_versions`（base_liveness 时还反复分配 String）。
-    let version_cache: HashMap<&str, Vec<String>> = cands
-        .iter()
-        .map(|c| (c.name.as_str(), iv_versions(func, &c.name, base_liveness)))
-        .collect();
+    // 基名活性通道按基名直接查干涉表，不需要这张版本缓存。
+    let version_cache: HashMap<&str, Vec<String>> = if base_liveness {
+        HashMap::new()
+    } else {
+        cands
+            .iter()
+            .map(|c| (c.name.as_str(), iv_versions(func, &c.name, false)))
+            .collect()
+    };
     for c in cands {
         let unit = unit_base(&c.name);
         let crosses_call = cross_bases.contains(unit);
@@ -1940,7 +1991,11 @@ fn simulate_reg_bound_score(
                     .iter()
                     .any(|&(_, c)| c != rv && !taken.contains(&c) && !held_by_pool.contains(&c))
         };
-        let cv = &version_cache[c.name.as_str()];
+        let cv = if base_liveness {
+            None
+        } else {
+            Some(&version_cache[c.name.as_str()])
+        };
         let pick = order.iter().find(|&&i| {
             let (_, rv) = canonical[i];
             if taken.contains(&rv) || !stage_free_after(rv) {
@@ -1953,10 +2008,15 @@ fn simulate_reg_bound_score(
                     if !shared_slots {
                         return false;
                     }
-                    holders.iter().all(|h| {
-                        let hv = &version_cache[h.as_str()];
-                        iv.ranges_disjoint(cv, hv)
-                    })
+                    if base_liveness {
+                        holders.iter().all(|h| !iv.interferes(&c.name, h))
+                    } else {
+                        let cv = cv.expect("非基名活性通道必须有版本缓存");
+                        holders.iter().all(|h| {
+                            let hv = &version_cache[h.as_str()];
+                            iv.ranges_disjoint(cv, hv)
+                        })
+                    }
                 },
             }
         });

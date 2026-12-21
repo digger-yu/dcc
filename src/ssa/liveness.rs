@@ -16,6 +16,39 @@
 use crate::ssa::cfg::{ordered_block_names, term_succs_pub};
 use crate::ssa::ir::{collect_uses_kind, Function, InstKind, Operand, Terminator};
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// 短标识符（基名/版本名）热查表用的 FNV-1a + splitmix 收尾哈希。
+///
+/// 干涉表 `ids` 的读写（`id_of`/`conflict`）在 `ranges_disjoint` 里按候选×持有者对
+/// 反复调用，std 的 SipHash 在 `-O2` 非结构化函数（`compute_bases_filtered`）上是
+/// 可测的固定开销；这里只换哈希函数，不改任何集合语义或输出顺序。
+struct FastHasher(u64);
+
+impl Default for FastHasher {
+    fn default() -> Self {
+        FastHasher(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.0 ^ 0x9E37_79B9_7F4A_7C15;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        self.0 = h;
+    }
+}
+type FastStrMap<V> = HashMap<String, V, BuildHasherDefault<FastHasher>>;
 
 /// 块内的一个程序点：一条指令（或 phi 段、terminator）。
 ///
@@ -38,7 +71,7 @@ struct Point {
 #[derive(Debug, Clone, Default)]
 pub struct Interference {
     /// 名字 → 密集 id。
-    ids: HashMap<String, usize>,
+    ids: FastStrMap<usize>,
     /// id → 名字（诊断与测试用）。
     names: Vec<String>,
     /// 每 id 一行的邻接位集，行宽 = `ceil(names.len()/64)`。
@@ -63,7 +96,10 @@ impl Interference {
         if i == UNKNOWN_ID || j == UNKNOWN_ID {
             return false;
         }
-        self.conflicts[i][j / 64] & (1u64 << (j % 64)) != 0
+        // `compute_bases_filtered` 只记单向边（定义者 → 同时活着的其它名）以省掉
+        // 逐点反向散位；查询时两侧都看，对外仍是严格对称的冲突关系。
+        (self.conflicts[i][j / 64] & (1u64 << (j % 64)) != 0)
+            || (self.conflicts[j][i / 64] & (1u64 << (i % 64)) != 0)
     }
 
     /// 某个名字冲突集里的全部名字（按名字序，诊断/测试用）。
@@ -72,24 +108,26 @@ impl Interference {
         if i == UNKNOWN_ID {
             return Vec::new();
         }
-        self.conflicts[i]
-            .iter()
-            .enumerate()
-            .flat_map(|(w, bits)| {
-                (0..64).filter_map(move |b| {
-                    if bits & (1u64 << b) == 0 {
-                        return None;
-                    }
-                    let j = w * 64 + b;
-                    self.names.get(j).map(|s| s.as_str())
-                })
-            })
+        (0..self.names.len())
+            .filter(|&j| j != i && self.conflict(i, j))
+            .map(|j| self.names[j].as_str())
             .collect()
     }
 
     /// 两个 SSA 名是否同时活着。`a == b` 返回 true（自己与自己当然共用不了两个号）。
     pub fn interferes(&self, a: &str, b: &str) -> bool {
         self.conflict(self.id_of(a), self.id_of(b))
+    }
+
+    /// 名字查表的原始 id（`UNKNOWN_ID` 表示未出现）与下标形态冲突查询：
+    /// 供 regalloc 在候选×持有者热循环里只做一次名字查表，其余全走位测试。
+    pub(crate) fn id_of_raw(&self, s: &str) -> usize {
+        self.id_of(s)
+    }
+
+    #[inline]
+    pub(crate) fn conflict_raw(&self, i: usize, j: usize) -> bool {
+        self.conflict(i, j)
     }
 
     /// 两个基名之间是否存在**一对不冲突的版本**。这是个**弱**判据：它只回答「两者能否
@@ -418,7 +456,7 @@ pub fn compute(func: &Function) -> Interference {
         }
     }
     let names: Vec<String> = all_names.iter().map(|s| (*s).to_string()).collect();
-    let ids: HashMap<String, usize> = names
+    let ids: FastStrMap<usize> = names
         .iter()
         .enumerate()
         .map(|(i, s)| (s.clone(), i))
@@ -481,25 +519,12 @@ pub fn compute_bases_filtered(
 ) -> Interference {
     use crate::ssa::ir::{for_each_inst_operand, SsaVar};
 
-    let mut names: Vec<String> = Vec::new();
-    let mut intern_map: HashMap<String, u32> = HashMap::new();
-    let mut intern = |s: &str| -> Option<u32> {
-        if let Some(pred) = allowed {
-            if !pred(s) {
-                return None;
-            }
-        }
-        if let Some(&id) = intern_map.get(s) {
-            return Some(id);
-        }
-        let id = names.len() as u32;
-        names.push(s.to_string());
-        intern_map.insert(s.to_string(), id);
-        Some(id)
-    };
-
-    let operand_ids =
-        |o: &Operand, out: &mut Vec<u32>, intern: &mut dyn FnMut(&str) -> Option<u32>| match o {
+    fn push_operand_ids<F: FnMut(&str) -> Option<u32>>(
+        o: &Operand,
+        out: &mut Vec<u32>,
+        intern: &mut F,
+    ) {
+        match o {
             Operand::Var(v) => {
                 if let Some(id) = intern(&v.base) {
                     out.push(id);
@@ -513,7 +538,27 @@ pub fn compute_bases_filtered(
                 }
             },
             _ => {},
-        };
+        }
+    }
+
+    let mut names: Vec<String> = Vec::new();
+    let mut intern_map: FastStrMap<u32> = FastStrMap::default();
+    // 先查 intern 表：已登记过的基名不再走 `allowed`（调用方是 AST 候选表的
+    // SipHash 查找）；未允许的名字也不会被写进表，语义与旧顺序完全一致。
+    let mut intern = |s: &str| -> Option<u32> {
+        if let Some(&id) = intern_map.get(s) {
+            return Some(id);
+        }
+        if let Some(pred) = allowed {
+            if !pred(s) {
+                return None;
+            }
+        }
+        let id = names.len() as u32;
+        names.push(s.to_string());
+        intern_map.insert(s.to_string(), id);
+        Some(id)
+    };
 
     let order = ordered_block_names(func);
     let idx: HashMap<&str, usize> = order
@@ -559,7 +604,7 @@ pub fn compute_bases_filtered(
         for inst in &bb.insts {
             scratch_uses.clear();
             for_each_inst_operand(&inst.kind, |o| {
-                operand_ids(o, &mut scratch_uses, &mut intern);
+                push_operand_ids(o, &mut scratch_uses, &mut intern);
             });
             if let InstKind::PreservedDecl { var } = &inst.kind {
                 if let Some(init) = &var.init {
@@ -598,7 +643,7 @@ pub fn compute_bases_filtered(
         }
         scratch_uses.clear();
         {
-            let mut take = |o: &Operand| operand_ids(o, &mut scratch_uses, &mut intern);
+            let mut take = |o: &Operand| push_operand_ids(o, &mut scratch_uses, &mut intern);
             match &bb.term {
                 Terminator::Ret { val: Some(o) } => take(o),
                 Terminator::Branch { cond, .. } | Terminator::SwitchTable { idx: cond, .. } => {
@@ -758,7 +803,7 @@ pub fn compute_bases_filtered(
             }
         }
     }
-    let ids: HashMap<String, usize> = names
+    let ids: FastStrMap<usize> = names
         .iter()
         .enumerate()
         .map(|(i, s)| (s.clone(), i))
@@ -780,19 +825,10 @@ pub fn compute_bases_filtered(
                     set_bit(&mut cf_buf, u);
                 }
                 clear_bit(&mut cf_buf, di_u);
+                // 只记单向边（定义者 → 与之冲突的活名）；`conflict()` 查询时两侧都看，
+                // 省掉每个定义点上按活变量集合逐位反向散位的 O(点 × 活名) 循环。
                 for w in 0..words {
                     out.conflicts[di][w] |= cf_buf[w];
-                }
-                let di_word = di / 64;
-                let di_mask = 1u64 << (di % 64);
-                for (w, &bits) in cf_buf.iter().enumerate() {
-                    let mut b = bits;
-                    while b != 0 {
-                        let bit = b.trailing_zeros() as usize;
-                        let oi = w * 64 + bit;
-                        out.conflicts[oi][di_word] |= di_mask;
-                        b &= b - 1;
-                    }
                 }
             }
             // 非 SSA 下同一条指令可以既读又写同一个基名（`x = x + 1`）：

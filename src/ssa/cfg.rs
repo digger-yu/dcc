@@ -111,6 +111,14 @@ impl Dominators {
         let (Some(&i), Some(&j)) = (self.index.get(a), self.index.get(b)) else {
             return false;
         };
+        self.dominates_index(i, j)
+    }
+
+    /// 已解析下标形态的 `dominates`，供热循环避免每次两次 `HashMap` 查名。
+    pub(crate) fn dominates_index(&self, i: usize, j: usize) -> bool {
+        if i >= self.reachable.len() || j >= self.reachable.len() {
+            return false;
+        }
         if !self.reachable[j] {
             // 不可达块：旧实现的支配集收敛成 {自己}。
             return i == j;
