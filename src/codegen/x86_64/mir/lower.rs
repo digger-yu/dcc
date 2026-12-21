@@ -707,9 +707,10 @@ impl<'a> Lowerer<'a> {
                 if scalar_of(&v.ty).is_some() {
                     if let Some(exp) = expected {
                         let own = scalar_of(&v.ty)?;
-                        if own.is_float != exp.is_float
-                            || (!own.is_float && !exp.is_float && own.width != exp.width)
-                        {
+                        // 宽度不同都要转换：整数是提升，浮点是 float↔double
+                        // （`f == 30.0` 的常用算术转换必须发 cvtss2sd，否则
+                        // 拿 float 位型去和 double 比较，结果恒假）。
+                        if own.is_float != exp.is_float || own.width != exp.width {
                             // Materialise then convert to the expected common
                             // operation type (integer promotions / ABI width).
                             let r = self.vreg_for_var(v)?;
@@ -778,12 +779,17 @@ impl<'a> Lowerer<'a> {
                 }
             },
             Operand::IntTy(v, ty) => {
-                let sc = scalar_of(ty).or(expected).unwrap_or(Scalar {
-                    is_bool: false,
-                    is_float: false,
-                    width: 4,
-                    signed: true,
-                });
+                // 与 `Operand::Int` 同口径：共同运算类型是浮点时，整型常量要
+                // 直接物化成该浮点宽度的常量。
+                let sc = match expected {
+                    Some(e) if e.is_float => e,
+                    _ => scalar_of(ty).or(expected).unwrap_or(Scalar {
+                        is_bool: false,
+                        is_float: false,
+                        width: 4,
+                        signed: true,
+                    }),
+                };
                 if sc.is_float {
                     let fv = *v as f64;
                     let bits = if sc.width == 4 {
@@ -811,10 +817,16 @@ impl<'a> Lowerer<'a> {
                 }
             },
             Operand::Float(c, ty) => {
-                let sc = scalar_of(ty)?;
-                if !sc.is_float {
+                let own = scalar_of(ty)?;
+                if !own.is_float {
                     return None;
                 }
+                // 常量按**共同运算类型**物化：`d == 30.0f` 的 30.0f 必须发成
+                // double，否则比较用 8 字节却只初始化了低 4 字节。
+                let sc = match expected {
+                    Some(e) if e.is_float => e,
+                    _ => own,
+                };
                 let bits = if sc.width == 4 {
                     (c.as_f64() as f32).to_bits() as u64
                 } else {

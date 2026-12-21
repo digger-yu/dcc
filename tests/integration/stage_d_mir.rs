@@ -345,3 +345,41 @@ int main(void) {
         &[],
     );
 }
+
+/// `float` 与 `double` 常量混用时，常用算术转换必须真的把 float 提升成
+/// double（`cvtss2sd`）；否则 `f == 30.0` 拿 float 位型去比 double，恒假。
+#[test]
+fn mir_stage_d_mixed_float_width_promotions() {
+    const SRC: &str = r#"
+#include <stdio.h>
+
+int main(void) {
+    float f = 30.0f;
+    double d = 30.0;
+    int ok = 1;
+    ok &= (f == 30.0);
+    ok &= (d == 30.0f);
+    ok &= (f == d);
+    ok &= (f != 30.5);
+    ok &= (f < 30.5);
+    ok &= (30.5 > f);
+    ok &= (f == 30U);
+    ok &= (f == 30);
+    ok &= ((f + 0.5) == 30.5);
+    printf("%d %d %d %.1f\n", f == 30.0, d == 30.0f, f == d, f + 0.5);
+    return ok ? 0 : 1;
+}
+"#;
+    assert_all_levels_match_gcc_env(
+        "stage-d-mir-float-promote",
+        SRC,
+        "MIR float/double 混合宽度提升语义错误",
+        &[("DCC_MIR", "1")],
+    );
+    assert_all_levels_match_gcc_env(
+        "stage-d-legacy-float-promote",
+        SRC,
+        "legacy float/double 混合宽度提升语义错误",
+        &[],
+    );
+}
