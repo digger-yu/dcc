@@ -12781,6 +12781,14 @@ impl<'a> Lowerer<'a> {
                         span,
                         RematKind::FrameAddr { slot, addend: 0 },
                     );
+                } else if base.starts_with(".Ll_") {
+                    self.emit(
+                        MirInstKind::LabelAddr {
+                            dst,
+                            label: base.clone(),
+                        },
+                        span,
+                    );
                 } else {
                     let is_func = self.func_names.contains(base);
                     self.emit_remat(

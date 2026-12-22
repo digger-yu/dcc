@@ -697,6 +697,11 @@ pub enum MirInstKind {
         width: u8,
         bool_result: bool,
     },
+    /// Address of a source-level label alias (`.Ll_<func>_.<label>`).
+    LabelAddr {
+        dst: Reg,
+        label: String,
+    },
     /// Segment-prefixed per-CPU memory access (`%gs:[addr]`).
     GsMem {
         op: GsMemOp,
@@ -1176,6 +1181,7 @@ impl MirInstKind {
                 | AtomicRmw { .. }
                 | AtomicCas { .. }
                 | GsMem { .. }
+                | LabelAddr { .. }
         );
         let pure = matches!(
             self,
@@ -1447,6 +1453,7 @@ pub(crate) fn map_regs_in_kind(kind: &mut MirInstKind, map: &mut dyn FnMut(&mut 
             }
         },
         AtomicRmw { dst, .. } | AtomicCas { dst, .. } => r(dst, map),
+        LabelAddr { dst, .. } => r(dst, map),
         GsMem { dst, addr, src, .. } => {
             if let Some(d) = dst.as_mut() {
                 r(d, map);
@@ -1679,6 +1686,7 @@ pub(crate) fn map_use_regs_in_kind(
             }
         },
         AtomicRmw { .. } | AtomicCas { .. } => {},
+        LabelAddr { .. } => {},
         GsMem {
             addr, src, width, ..
         } => {
@@ -1786,6 +1794,7 @@ pub(crate) fn visit_def_regs(kind: &MirInstKind, f: &mut dyn FnMut(Reg)) {
                 f(Reg::Phys(PhysReg::gp(n)));
             }
         },
+        LabelAddr { dst, .. } => f(*dst),
         GsMem { dst, .. } => {
             if let Some(d) = dst {
                 f(*d);

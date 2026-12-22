@@ -1218,6 +1218,9 @@ fn rewrite_spills(
                 AtomicRmw { dst, .. } | AtomicCas { dst, .. } => {
                     *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
                 },
+                LabelAddr { dst, .. } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                },
                 GsMem { dst, addr, src, .. } => {
                     *addr = remap_reg(*addr, &alloc.locs, &use_scratch);
                     if let Some(d) = dst.as_mut() {

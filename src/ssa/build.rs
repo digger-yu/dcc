@@ -3796,6 +3796,25 @@ impl Builder {
                 self.define(dest.clone());
                 Operand::Var(dest)
             },
+            Expr::LabelAddr { label, span, ty } => {
+                if !self.mir_mode {
+                    self.unsupported("label 地址");
+                    return Operand::Int(0);
+                }
+                let ptr_ty = match ty {
+                    Type::Ptr(_) => ty.clone(),
+                    _ => Type::Ptr(TyBox::new(QualType::new(ty.clone()))),
+                };
+                let dest = target.unwrap_or_else(|| self.fresh("laddr", ptr_ty.clone(), span));
+                let base = format!(".Ll_{}_.{}", self.func.name, label.name);
+                self.emit(Inst {
+                    dest: Some(dest.clone()),
+                    kind: InstKind::AddrOf { base },
+                    span: span.clone(),
+                });
+                self.define(dest.clone());
+                Operand::Var(dest)
+            },
             // 其余形态（`_Complex` 家族、复合字面量、InitList、label 地址）在 SSA 里
             // 没有忠实表达：放弃整个函数的 SSA 化，而不是静默返 0（原因与实测见
             // `Builder::unsupported`）。这里必须是 catch-all：以后新增的 `Expr` 变体要

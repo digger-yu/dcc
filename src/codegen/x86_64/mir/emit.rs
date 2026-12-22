@@ -1028,6 +1028,10 @@ fn emit_indirect_jmp(cg: &mut Codegen, target: Reg) {
     let Some(r) = gp_of(target) else {
         return;
     };
+    if let Some(thunk) = cg.indirect_thunk_sym(r) {
+        cg.jmp_external(&thunk);
+        return;
+    }
     let mut out = Vec::new();
     if r >= 8 {
         out.push(0x41);
@@ -2710,6 +2714,28 @@ fn emit_inst(
             width,
             signed,
         } => emit_gs_mem(cg, *op, *dst, *addr, src.as_ref(), *width, *signed),
+        LabelAddr { dst, label } => {
+            if let Some(d) = gp_of(*dst) {
+                cg.emit_insn(&Insn::new(
+                    X86_64Opcode::Lea {
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            d,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                        mem: OpcodeMemOperand {
+                            disp: 0,
+                            base: None,
+                            index: None,
+                            seg: None,
+                        },
+                        rip_relative: true,
+                    },
+                    &[],
+                ));
+                let disp32_pos = cg.pos().saturating_sub(4);
+                cg.label_addr_refs.push((disp32_pos, label.clone()));
+            }
+        },
         Cmov {
             dst,
             cond,
@@ -2774,11 +2800,15 @@ fn emit_inst(
                 cg.call_label(name);
             } else if let Some(r) = indirect {
                 if let Some(n) = gp_of(*r) {
-                    let mut out = Vec::new();
-                    push_rex(&mut out, false, 0, 0, n, false);
-                    out.push(0xFF);
-                    out.push(modrm_reg(2, n));
-                    emit(cg, &out);
+                    if let Some(thunk) = cg.indirect_thunk_sym(n) {
+                        cg.call_label(&thunk);
+                    } else {
+                        let mut out = Vec::new();
+                        push_rex(&mut out, false, 0, 0, n, false);
+                        out.push(0xFF);
+                        out.push(modrm_reg(2, n));
+                        emit(cg, &out);
+                    }
                 }
             }
         },

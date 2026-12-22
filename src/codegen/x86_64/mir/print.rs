@@ -434,6 +434,9 @@ fn fmt_kind(k: &MirInstKind, locs: Option<&[AllocLoc]>) -> String {
             desired_slot,
             reg(*dst, locs)
         ),
+        MirInstKind::LabelAddr { dst, label } => {
+            format!("label_addr({}, {})", reg(*dst, locs), label)
+        },
         MirInstKind::GsMem {
             op,
             dst,

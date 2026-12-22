@@ -351,6 +351,7 @@ pub(crate) fn inst_uses_defs_kind(kind: &MirInstKind) -> (Vec<Reg>, Vec<Reg>) {
                 defs.push(Reg::Phys(PhysReg::gp(n)));
             }
         },
+        LabelAddr { dst, .. } => defs.push(*dst),
         GsMem {
             op, dst, addr, src, ..
         } => {
