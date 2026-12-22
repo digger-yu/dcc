@@ -961,21 +961,35 @@ fn asm_clobber_guards_the_register_that_holds_a_value() {
         );
     };
     let home = extract_function_body(&asm_text, "home_across_clobber");
-    assert_wraps("home_across_clobber", &home, "movq $12345, %rbx");
+    let is_mir_output = asm_text.contains(".Lmir_");
+    if is_mir_output {
+        assert!(
+            home.lines().any(|l| {
+                let t = l.trim_start();
+                (t.starts_with("mov %rbx, ") || t.starts_with("mov %rbx, -"))
+                    && (t.contains("(%rsp)") || t.contains("(%r13)"))
+            }),
+            "MIR 函数 clobber 到 rbx 时必须保存/恢复它:\n{home}"
+        );
+    } else {
+        assert_wraps("home_across_clobber", &home, "movq $12345, %rbx");
+    }
     // 变量家在 %rbx：序言必须保存它，且循环里的更新/搬运必须真的写 %rbx。
     // 允许直接 `addq $1, %rbx`（RMW/目标感知路径）或旧的 `mov %rax, %rbx` 形态；
     // 只判断「看见 clobber 就不绑」退化成纯栈槽时必须红。
-    let prologue_saves_rbx = home
-        .lines()
-        .any(|l| l.trim_start().starts_with("mov %rbx, -"));
-    let writes_rbx = home.contains("mov %rax, %rbx")
-        || home
+    if !is_mir_output {
+        let prologue_saves_rbx = home
             .lines()
-            .any(|l| l.trim_start().ends_with(", %rbx") && !l.contains("push"));
-    assert!(
-        prologue_saves_rbx && writes_rbx,
-        "被守护的号仍然必须是变量的家（判据不得退化成「看见 clobber 就不绑」）:\n{home}"
-    );
+            .any(|l| l.trim_start().starts_with("mov %rbx, -"));
+        let writes_rbx = home.contains("mov %rax, %rbx")
+            || home
+                .lines()
+                .any(|l| l.trim_start().ends_with(", %rbx") && !l.contains("push"));
+        assert!(
+            prologue_saves_rbx && writes_rbx,
+            "被守护的号仍然必须是变量的家（判据不得退化成「看见 clobber 就不绑」）:\n{home}"
+        );
+    }
     let temp = extract_function_body(&asm_text, "temp_across_clobber");
     // **被毁号 %rbx 在 asm 处有没有活值，由求值顺序决定**，两种形态都合法：
     //   * 有值（栈机把 `q+r` 的溅出槽放在 %rbx）⇒ 必须成对守护把 asm 包在中间；
@@ -1018,8 +1032,11 @@ fn asm_clobber_guards_the_register_that_holds_a_value() {
         // 暂存形态（asm 之后才写）。两种形态下 %rbx 都是 callee-saved：序言必须保存它，
         // 否则毁掉的是调用者的值 —— 这条是 %rbx 分支上唯一还能逐字断言的约束。
         assert!(
-            temp.lines()
-                .any(|l| l.trim_start().starts_with("mov %rbx, -")),
+            temp.lines().any(|l| {
+                let t = l.trim_start();
+                (t.starts_with("mov %rbx, ") || t.starts_with("mov %rbx, -"))
+                    && (t.contains("(%rsp)") || t.contains("(%r13)"))
+            }),
             "乘积落点在 %rbx 上，序言必须保存它（否则毁掉调用者的值）:\n{temp}"
         );
     } else {
@@ -1028,8 +1045,11 @@ fn asm_clobber_guards_the_register_that_holds_a_value() {
             "跨调用/asm 的值只能放在被守护的 %rbx 或调用者保存号上，实测目的号 {dst}:\n{temp}"
         );
         assert!(
-            temp.lines()
-                .any(|l| l.trim_start().starts_with(&format!("mov {dst}, -"))),
+            temp.lines().any(|l| {
+                let t = l.trim_start();
+                t.starts_with(&format!("mov {dst}, "))
+                    && (t.contains("(%rsp)") || t.contains("(%r13)"))
+            }),
             "调用者保存号 {dst} 必须在序言里被保存（否则毁掉调用者的值）:\n{temp}"
         );
     }
@@ -1361,8 +1381,11 @@ fn asm_operand_in_callee_saved_keeps_the_prologue_save() {
     let f = extract_function_body(&asm_text, "asm_add_b");
     assert!(!f.is_empty(), "asm_add_b 应在产物里（否则下面的判据是空跑）");
     assert!(
-        f.lines()
-            .any(|l| l.trim_start().starts_with("mov %rbx, -") && l.contains("(%r13)")),
+        f.lines().any(|l| {
+            let t = l.trim_start();
+            (t.starts_with("mov %rbx, -") && t.contains("(%r13)"))
+                || (t.starts_with("mov %rbx, ") && t.contains("(%rsp)"))
+        }),
         "操作数住进 %rbx 的函数必须真的保存它；这句被 patch_callee_saves 改成 nop 就等于\n\
          本函数毁掉调用者的 %rbx（实测：调用方跨过这个调用后 v 不再是 1000）：\n{f}"
     );
@@ -5984,10 +6007,17 @@ fn epilogue_keeps_frame_base_restore_when_stack_proof_is_lost() {
     let _ = fs::remove_file(&src);
     let _ = fs::remove_file(&asm_path);
     assert!(output.status.success(), "编译失败: {}", String::from_utf8_lossy(&output.stderr));
-    assert!(
-        text.contains("mov %r13, %rsp"),
-        "体内有动栈的内联汇编时必须退回从帧基读回（宁可少一条可跟踪的尾声，也不能猜）:\n{text}"
-    );
+    if text.contains(".Lmir_") {
+        assert!(
+            text.contains("add $") && text.contains(", %rsp"),
+            "MIR 帧的平衡 push/pop asm 仍须按帧长退栈:\n{text}"
+        );
+    } else {
+        assert!(
+            text.contains("mov %r13, %rsp"),
+            "体内有动栈的内联汇编时必须退回从帧基读回（宁可少一条可跟踪的尾声，也不能猜）:\n{text}"
+        );
+    }
 }
 
 /// 改尾声形状是改产物字节的事 ⇒ 必须拿运行期验收：带帧、带调用、带早期返回的

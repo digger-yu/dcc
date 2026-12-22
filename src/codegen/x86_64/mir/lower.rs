@@ -12382,6 +12382,955 @@ impl<'a> Lowerer<'a> {
         self.convert_scalar_between(comp, inner_sc, target, span)
     }
 
+    fn asm_imm_text(op: &Operand) -> Option<String> {
+        match op {
+            Operand::Int(v) | Operand::IntTy(v, _) => Some(format!("${}", v)),
+            Operand::SymAddr(n, _) | Operand::FnAddr(n, _) => Some(n.clone()),
+            _ => None,
+        }
+    }
+
+    fn asm_store_value_slot(&mut self, v: Value, width: u8, span: &Span) -> u32 {
+        let slot = self.mir.new_stack_slot(16, 8, None);
+        let addr = self.frame_addr(slot, span);
+        self.emit(
+            MirInstKind::Store {
+                base: addr,
+                index: None,
+                disp: 0,
+                src: v,
+                width,
+            },
+            span,
+        );
+        slot
+    }
+
+    fn asm_assign_var(&mut self, var: &SsaVar, val: Value, sc: Scalar, span: &Span) -> Option<()> {
+        if self.is_local_name(&var.base) {
+            if let Some(vsc) = scalar_of(&var.ty) {
+                if let Some(d) = self.vreg_for_var(var) {
+                    let val = if vsc == sc {
+                        val.clone()
+                    } else {
+                        match self.convert_value(val.clone(), sc, vsc, span) {
+                            Some(v) => v,
+                            None => val.clone(),
+                        }
+                    };
+                    let width = if vsc.is_float { vsc.width } else { vsc.width.max(1) };
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: d,
+                            src: val.clone(),
+                            width,
+                        },
+                        span,
+                    );
+                }
+            }
+        }
+        if let Some(vsc) = scalar_of(&var.ty) {
+            if let Some(addr) = self.object_addr_for_base(&var.base, &var.ty, span) {
+                let val = match val {
+                    Value::Reg(_) => val,
+                    Value::Imm(x) => {
+                        if vsc.is_float {
+                            Value::Reg(self.materialize_imm(x, vsc, span))
+                        } else {
+                            Value::Imm(x)
+                        }
+                    },
+                };
+                self.emit(
+                    MirInstKind::Store {
+                        base: addr,
+                        index: None,
+                        disp: 0,
+                        src: val,
+                        width: vsc.width.max(1),
+                    },
+                    span,
+                );
+            }
+        }
+        Some(())
+    }
+
+    fn static_addr_expr(&self, e: &Expr) -> Option<(String, i64)> {
+        match e {
+            Expr::Ident { name, .. } => {
+                let n = name.name.as_str();
+                if !self.is_local_name(n)
+                    && (self.global_names.contains(n) || self.func_names.contains(n))
+                {
+                    Some((n.to_string(), 0))
+                } else {
+                    None
+                }
+            },
+            Expr::AddrOf { e, .. } => self.static_addr_expr(e),
+            Expr::Deref { e, .. } => self.static_ptr_value(e),
+            Expr::Cast { e, .. } => self.static_ptr_value(e),
+            Expr::Member {
+                expr,
+                field,
+                is_arrow: false,
+                ..
+            } => {
+                let (sym, off) = self.static_addr_expr(expr)?;
+                let base_ty = expr.ty();
+                let (_fty, foff, _bits) = field_layout(&base_ty, &field.name, self.struct_defs)?;
+                Some((sym, off + foff))
+            },
+            _ => None,
+        }
+    }
+
+    fn static_ptr_value(&self, e: &Expr) -> Option<(String, i64)> {
+        match e {
+            Expr::AddrOf { e, .. } => self.static_addr_expr(e),
+            Expr::Cast { e, .. } => self.static_ptr_value(e),
+            Expr::Deref { e, .. } => self.static_ptr_value(e),
+            _ => None,
+        }
+    }
+
+    fn find_ssa_inst(&self, v: &SsaVar) -> Option<&Inst> {
+        for bb in self.ssa.blocks.values() {
+            for inst in &bb.insts {
+                if let Some(d) = &inst.dest {
+                    if d.base == v.base && d.version == v.version {
+                        return Some(inst);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn static_addr_operand(&self, op: &Operand) -> Option<(String, i64)> {
+        match op {
+            Operand::SymAddr(n, _) => {
+                if !self.is_local_name(n)
+                    && (self.global_names.contains(n) || self.func_names.contains(n))
+                {
+                    Some((n.clone(), 0))
+                } else {
+                    None
+                }
+            },
+            Operand::Var(v) => {
+                let inst = self.find_ssa_inst(v)?;
+                match &inst.kind {
+                    InstKind::AddrOf { base } => {
+                        if !self.is_local_name(base)
+                            && (self.global_names.contains(base) || self.func_names.contains(base))
+                        {
+                            Some((base.clone(), 0))
+                        } else {
+                            None
+                        }
+                    },
+                    InstKind::MemberAddr {
+                        obj, obj_ty, field, ..
+                    } => {
+                        let (sym, off) = self.static_addr_operand(obj)?;
+                        let (_fty, foff, _bits) = field_layout(obj_ty, field, self.struct_defs)?;
+                        Some((sym, off + foff))
+                    },
+                    InstKind::Cast { e, .. } => self.static_addr_operand(e),
+                    _ => None,
+                }
+            },
+            _ => None,
+        }
+    }
+
+    fn lower_inline_asm_inst(&mut self, inst: &Inst, span: &Span) -> Option<()> {
+        let InstKind::InlineAsm {
+            asm_str,
+            outputs: ast_outputs,
+            output_names,
+            output_constraints,
+            output_vars,
+            inputs: ssa_inputs,
+            input_names,
+            input_constraints,
+            clobbers,
+            volatile,
+            ty: asm_ty,
+        } = &inst.kind
+        else {
+            return None;
+        };
+        let asm_str = asm_str.clone();
+        let ast_outputs = ast_outputs.clone();
+        let output_names = output_names.clone();
+        let output_constraints = output_constraints.clone();
+        let output_vars = output_vars.clone();
+        let ssa_inputs = ssa_inputs.clone();
+        let input_names = input_names.clone();
+        let input_constraints = input_constraints.clone();
+        let clobbers = clobbers.clone();
+        let volatile = *volatile;
+        let asm_ty = asm_ty.clone();
+        let q_count = output_constraints
+            .iter()
+            .chain(input_constraints.iter())
+            .filter(|c| {
+                let digits = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+                let core = c
+                    .trim_start_matches(['=', '+', '&', '%'])
+                    .trim_start_matches(digits);
+                !core.contains('{') && core.chars().any(|ch| ch == 'q' || ch == 'Q')
+            })
+            .count();
+        if q_count > 6 {
+            return None;
+        }
+        for c in output_constraints.iter().chain(input_constraints.iter()) {
+            let raw = c.trim_start_matches(['=', '+', '&']);
+            if crate::codegen::x86_64::Codegen::asm_constraint_wants_mmx(raw) {
+                return None;
+            }
+            if let Some(eri) = crate::codegen::x86_64::Codegen::asm_parse_explicit_reg(c) {
+                if matches!(eri.kind, crate::codegen::x86_64::asm::ExplicitRegKind::Seg) {
+                    return None;
+                }
+            }
+        }
+        enum Post {
+            VarSlot {
+                var: SsaVar,
+                slot: u32,
+                is_xmm: bool,
+                is_cc: bool,
+                sc: Scalar,
+            },
+            PtrSlot {
+                ptr: Reg,
+                slot: u32,
+                is_xmm: bool,
+                sc: Scalar,
+            },
+            VarMem {
+                var: SsaVar,
+                ptr: Reg,
+                sc: Scalar,
+            },
+        }
+        let ptr_sc = Scalar {
+            is_bool: false,
+            is_float: false,
+            width: 8,
+            signed: false,
+        };
+        let n_real_inputs = input_constraints.len();
+        if ssa_inputs.len() < n_real_inputs {
+            return None;
+        }
+        let mut extra_idx = n_real_inputs;
+        let mut mir_outputs: Vec<InlineAsmOperand> = Vec::with_capacity(ast_outputs.len());
+        let mut posts: Vec<Post> = Vec::new();
+        for (i, out) in ast_outputs.iter().enumerate() {
+            let constraint = output_constraints
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| "=r".to_string());
+            let raw = constraint.as_str();
+            let (_, is_inout, _, _) =
+                crate::codegen::x86_64::Codegen::parse_asm_constraint_flags(raw);
+            let is_cc = raw.contains("@cc");
+            let explicit_gp = crate::codegen::x86_64::Codegen::asm_parse_explicit_reg(raw)
+                .is_some_and(|eri| {
+                    matches!(eri.kind, crate::codegen::x86_64::asm::ExplicitRegKind::Gp)
+                });
+            let is_x87 = !is_cc
+                && !explicit_gp
+                && crate::codegen::x86_64::Codegen::asm_constraint_wants_x87(raw).is_some();
+            let is_mem = !is_cc
+                && !explicit_gp
+                && !is_x87
+                && crate::codegen::x86_64::Codegen::asm_constraint_prefers_memory(raw, is_inout);
+            let is_xmm = !is_cc
+                && !explicit_gp
+                && !is_x87
+                && !is_mem
+                && crate::codegen::x86_64::Codegen::asm_constraint_wants_xmm(raw).is_some();
+            let kind = if is_cc {
+                InlineAsmKind::Cc
+            } else if is_x87 {
+                InlineAsmKind::X87
+            } else if is_mem {
+                InlineAsmKind::Mem
+            } else if is_xmm {
+                InlineAsmKind::Xmm
+            } else {
+                InlineAsmKind::Gp
+            };
+            let out_is_ident = matches!(out, Expr::Ident { .. });
+            let has_plus = is_inout || constraint.contains('+');
+            if kind == InlineAsmKind::X87 {
+                let out_ty = out.ty();
+                let x87_width = match out_ty {
+                    Type::LongDouble => 10u8,
+                    Type::Double => 8,
+                    Type::Float => 4,
+                    _ => return None,
+                };
+                if matches!(out_ty, Type::LongDouble) {
+                    let (dest_ptr, init_ptr) = if out_is_ident {
+                        let (base_name, var_ty) = match out {
+                            Expr::Ident { name, ty, .. } => (name.name.as_str(), ty.clone()),
+                            _ => return None,
+                        };
+                        let dest = self.object_addr_for_base(base_name, &var_ty, span)?;
+                        let mut init = None;
+                        if has_plus {
+                            let extra = ssa_inputs.get(extra_idx)?.clone();
+                            extra_idx += 1;
+                            let pv = self.lower_operand_value(&extra, None, span)?;
+                            let pv = match pv {
+                                Value::Reg(r) => r,
+                                Value::Imm(x) => self.materialize_imm(x, ptr_sc, span),
+                            };
+                            init = Some(pv);
+                        }
+                        (dest, init)
+                    } else {
+                        let extra = ssa_inputs.get(extra_idx)?.clone();
+                        extra_idx += 1;
+                        let pv = self.lower_operand_value(&extra, Some(ptr_sc), span)?;
+                        let pv = self.coerce_value(pv, &extra, ptr_sc, span);
+                        let pr = match pv {
+                            Value::Reg(r) => r,
+                            Value::Imm(x) => self.materialize_imm(x, ptr_sc, span),
+                        };
+                        (pr, if has_plus { Some(pr) } else { None })
+                    };
+                    let slot = self.asm_store_value_slot(Value::Reg(dest_ptr), 8, span);
+                    let init_slot =
+                        init_ptr.map(|r| self.asm_store_value_slot(Value::Reg(r), 8, span));
+                    mir_outputs.push(InlineAsmOperand {
+                        constraint,
+                        name: output_names.get(i).cloned().flatten(),
+                        kind,
+                        slot,
+                        init_slot,
+                        init_addr_slot: None,
+                        imm: None,
+                        mem_addr: None,
+                        width: x87_width,
+                        is_float: false,
+                        signed: false,
+                        is_output: true,
+                    });
+                    continue;
+                }
+                let out_sc = scalar_of(&out_ty)?;
+                let mut init_slot = None;
+                let mut ptr_reg: Option<Reg> = None;
+                if has_plus {
+                    if !out_is_ident {
+                        return None;
+                    }
+                    let extra = ssa_inputs.get(extra_idx)?.clone();
+                    extra_idx += 1;
+                    let v = self.lower_operand_value(&extra, Some(out_sc), span)?;
+                    let v = self.coerce_value(v, &extra, out_sc, span);
+                    let v = match v {
+                        Value::Reg(r) => Value::Reg(r),
+                        Value::Imm(x) => Value::Reg(self.materialize_imm(x, out_sc, span)),
+                    };
+                    init_slot = Some(self.asm_store_value_slot(v, out_sc.width.max(1), span));
+                } else if !out_is_ident {
+                    let extra = ssa_inputs.get(extra_idx)?.clone();
+                    extra_idx += 1;
+                    let pv = self.lower_operand_value(&extra, Some(ptr_sc), span)?;
+                    let pv = self.coerce_value(pv, &extra, ptr_sc, span);
+                    let pr = match pv {
+                        Value::Reg(r) => r,
+                        Value::Imm(x) => self.materialize_imm(x, ptr_sc, span),
+                    };
+                    ptr_reg = Some(pr);
+                }
+                if ptr_reg.is_none() && output_vars.get(i).and_then(|v| v.as_ref()).is_none() {
+                    if let Expr::Ident { name, ty, .. } = out {
+                        ptr_reg = Some(self.object_addr_for_base(&name.name, ty, span)?);
+                    }
+                }
+                let result_slot = self.mir.new_stack_slot(16, 8, None);
+                mir_outputs.push(InlineAsmOperand {
+                    constraint,
+                    name: output_names.get(i).cloned().flatten(),
+                    kind,
+                    slot: result_slot,
+                    init_slot,
+                    init_addr_slot: None,
+                    imm: None,
+                    mem_addr: None,
+                    width: x87_width,
+                    is_float: true,
+                    signed: false,
+                    is_output: true,
+                });
+                if let Some(var) = output_vars.get(i).cloned().flatten() {
+                    posts.push(Post::VarSlot {
+                        var,
+                        slot: result_slot,
+                        is_xmm: true,
+                        is_cc: false,
+                        sc: out_sc,
+                    });
+                } else if let Some(ptr) = ptr_reg {
+                    posts.push(Post::PtrSlot {
+                        ptr,
+                        slot: result_slot,
+                        is_xmm: true,
+                        sc: out_sc,
+                    });
+                }
+                continue;
+            }
+            let out_ty = out.ty();
+            if matches!(out_ty, Type::LongDouble) {
+                return None;
+            }
+            let out_sc = scalar_of(&out_ty).or_else(|| match &out_ty {
+                Type::Array(elem, _) => scalar_of(&elem.base),
+                _ => None,
+            })?;
+            if !is_cc && is_xmm && (!out_sc.is_float || !matches!(out_sc.width, 4 | 8)) {
+                return None;
+            }
+            if !is_cc && !is_xmm && !is_mem && out_sc.is_float {
+                return None;
+            }
+            let out_addr_form = !out_is_ident
+                || (has_plus
+                    && crate::codegen::x86_64::Codegen::asm_constraint_prefers_memory(raw, true));
+            let mut init_slot = None;
+            let mut init_addr_slot = None;
+            let mut ptr_reg: Option<Reg> = None;
+            if has_plus || !out_is_ident {
+                let extra = ssa_inputs.get(extra_idx)?.clone();
+                extra_idx += 1;
+                if out_addr_form {
+                    let pv = self.lower_operand_value(&extra, Some(ptr_sc), span)?;
+                    let pv = self.coerce_value(pv, &extra, ptr_sc, span);
+                    let pr = match pv {
+                        Value::Reg(r) => r,
+                        Value::Imm(x) => self.materialize_imm(x, ptr_sc, span),
+                    };
+                    let slot = self.asm_store_value_slot(Value::Reg(pr), 8, span);
+                    if has_plus {
+                        init_addr_slot = Some(slot);
+                    }
+                    if is_mem || has_plus || !out_is_ident {
+                        ptr_reg = Some(pr);
+                    }
+                    if is_mem {
+                        mir_outputs.push(InlineAsmOperand {
+                            constraint,
+                            name: output_names.get(i).cloned().flatten(),
+                            kind,
+                            slot,
+                            init_slot: None,
+                            init_addr_slot: None,
+                            imm: None,
+                            mem_addr: if is_mem { self.static_addr_expr(out) } else { None },
+                            width: out_sc.width.max(1),
+                            is_float: out_sc.is_float,
+                            signed: out_sc.signed,
+                            is_output: true,
+                        });
+                        if let Some(var) = output_vars.get(i).cloned().flatten() {
+                            posts.push(Post::VarMem {
+                                var,
+                                ptr: pr,
+                                sc: out_sc,
+                            });
+                        }
+                        continue;
+                    }
+                } else {
+                    let v = self.lower_operand_value(&extra, Some(out_sc), span)?;
+                    let v = self.coerce_value(v, &extra, out_sc, span);
+                    let v = match v {
+                        Value::Reg(r) => Value::Reg(r),
+                        Value::Imm(x) => Value::Reg(self.materialize_imm(x, out_sc, span)),
+                    };
+                    init_slot = Some(self.asm_store_value_slot(v, out_sc.width.max(1), span));
+                }
+            } else if is_mem && out_is_ident {
+                let (base_name, var_ty) = match out {
+                    Expr::Ident { name, ty, .. } => (name.name.as_str(), ty.clone()),
+                    _ => return None,
+                };
+                let pr = self.object_addr_for_base(base_name, &var_ty, span)?;
+                let slot = self.asm_store_value_slot(Value::Reg(pr), 8, span);
+                mir_outputs.push(InlineAsmOperand {
+                    constraint,
+                    name: output_names.get(i).cloned().flatten(),
+                    kind,
+                    slot,
+                    init_slot: None,
+                    init_addr_slot: None,
+                    imm: None,
+                    mem_addr: if is_mem { self.static_addr_expr(out) } else { None },
+                    width: out_sc.width.max(1),
+                    is_float: out_sc.is_float,
+                    signed: out_sc.signed,
+                    is_output: true,
+                });
+                continue;
+            }
+            if ptr_reg.is_none() && output_vars.get(i).and_then(|v| v.as_ref()).is_none() {
+                if let Expr::Ident { name, ty, .. } = out {
+                    ptr_reg = Some(self.object_addr_for_base(&name.name, ty, span)?);
+                }
+            }
+            let result_slot = self.mir.new_stack_slot(16, 8, None);
+            let width = if is_cc { 8 } else { out_sc.width.max(1) };
+            mir_outputs.push(InlineAsmOperand {
+                constraint,
+                name: output_names.get(i).cloned().flatten(),
+                kind,
+                slot: result_slot,
+                init_slot,
+                init_addr_slot,
+                imm: None,
+                width,
+                is_float: out_sc.is_float,
+                signed: out_sc.signed,
+                is_output: true,
+                mem_addr: None,
+            });
+            if let Some(var) = output_vars.get(i).cloned().flatten() {
+                posts.push(Post::VarSlot {
+                    var,
+                    slot: result_slot,
+                    is_xmm,
+                    is_cc,
+                    sc: out_sc,
+                });
+            } else if let Some(ptr) = ptr_reg {
+                posts.push(Post::PtrSlot {
+                    ptr,
+                    slot: result_slot,
+                    is_xmm,
+                    sc: out_sc,
+                });
+            }
+        }
+        let mut mir_inputs: Vec<InlineAsmOperand> = Vec::with_capacity(n_real_inputs);
+        for i in 0..n_real_inputs {
+            let op = &ssa_inputs[i];
+            let constraint = input_constraints
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| "r".to_string());
+            let raw = constraint.as_str();
+            let (_, _, _, match_digit) =
+                crate::codegen::x86_64::Codegen::parse_asm_constraint_flags(raw);
+            if let Some(md) = match_digit {
+                if let Some(out_op) = mir_outputs.get(md as usize) {
+                    // Matching input shares the output register/memory; still
+                    // stage its value so the emitter can reload it.
+                    let kind = out_op.kind;
+                    if kind == InlineAsmKind::X87 {
+                        let ty = operand_type(op)
+                            .or_else(|| self.operand_type_hint(op))
+                            .unwrap_or(Type::LongDouble);
+                        if matches!(ty, Type::LongDouble) {
+                            let pv = self.lower_operand_value(op, None, span)?;
+                            let pv = match pv {
+                                Value::Reg(r) => r,
+                                Value::Imm(x) => self.materialize_imm(x, ptr_sc, span),
+                            };
+                            let slot = self.asm_store_value_slot(Value::Reg(pv), 8, span);
+                            mir_inputs.push(InlineAsmOperand {
+                                constraint,
+                                name: input_names.get(i).cloned().flatten(),
+                                kind,
+                                slot,
+                                init_slot: None,
+                                init_addr_slot: None,
+                                imm: None,
+                                mem_addr: None,
+                                width: 10,
+                                is_float: false,
+                                signed: false,
+                                is_output: false,
+                            });
+                        } else {
+                            let sc = scalar_of(&ty)?;
+                            let w = match ty {
+                                Type::Double => 8u8,
+                                Type::Float => 4,
+                                _ => out_op.width,
+                            };
+                            let v = self.lower_operand_value(op, Some(sc), span)?;
+                            let v = self.coerce_value(v, op, sc, span);
+                            let v = match v {
+                                Value::Reg(r) => Value::Reg(r),
+                                Value::Imm(x) => Value::Reg(self.materialize_imm(x, sc, span)),
+                            };
+                            let slot = self.asm_store_value_slot(v, sc.width.max(1), span);
+                            mir_inputs.push(InlineAsmOperand {
+                                constraint,
+                                name: input_names.get(i).cloned().flatten(),
+                                kind,
+                                slot,
+                                init_slot: None,
+                                init_addr_slot: None,
+                                imm: None,
+                                mem_addr: None,
+                                width: w,
+                                is_float: true,
+                                signed: false,
+                                is_output: false,
+                            });
+                        }
+                        continue;
+                    }
+                    let ty = operand_type(op)
+                        .or_else(|| self.operand_type_hint(op))
+                        .unwrap_or(Type::Int);
+                    let sc = scalar_of(&ty).unwrap_or(Scalar {
+                        is_bool: false,
+                        is_float: false,
+                        width: 4,
+                        signed: true,
+                    });
+                    if kind == InlineAsmKind::Xmm && (!sc.is_float || !matches!(sc.width, 4 | 8)) {
+                        return None;
+                    }
+                    if kind == InlineAsmKind::Mem {
+                        let pv = self.lower_operand_value(op, Some(ptr_sc), span)?;
+                        let pv = self.coerce_value(pv, op, ptr_sc, span);
+                        let pv = match pv {
+                            Value::Reg(r) => Value::Reg(r),
+                            Value::Imm(x) => Value::Reg(self.materialize_imm(x, ptr_sc, span)),
+                        };
+                        let slot = self.asm_store_value_slot(pv, 8, span);
+                        mir_inputs.push(InlineAsmOperand {
+                            constraint,
+                            name: input_names.get(i).cloned().flatten(),
+                            kind,
+                            slot,
+                            init_slot: None,
+                            init_addr_slot: None,
+                            imm: None,
+                            mem_addr: self.static_addr_operand(op),
+                            width: 8,
+                            is_float: false,
+                            signed: false,
+                            is_output: false,
+                        });
+                        continue;
+                    }
+                    let v = self.lower_operand_value(op, Some(sc), span)?;
+                    let v = self.coerce_value(v, op, sc, span);
+                    let v = match v {
+                        Value::Reg(r) => Value::Reg(r),
+                        Value::Imm(x) => Value::Reg(self.materialize_imm(x, sc, span)),
+                    };
+                    let slot = self.asm_store_value_slot(v, sc.width.max(1), span);
+                    mir_inputs.push(InlineAsmOperand {
+                        constraint,
+                        name: input_names.get(i).cloned().flatten(),
+                        kind,
+                        slot,
+                        init_slot: None,
+                        init_addr_slot: None,
+                        imm: None,
+                        mem_addr: None,
+                        width: sc.width.max(1),
+                        is_float: sc.is_float,
+                        signed: sc.signed,
+                        is_output: false,
+                    });
+                    continue;
+                }
+            }
+            let is_imm = crate::codegen::x86_64::Codegen::asm_constraint_is_immediate(raw);
+            if is_imm {
+                if let Some(imm) = Self::asm_imm_text(op) {
+                    if crate::codegen::shared::asm_constraints::immediate_text_fits(raw, &imm) {
+                        mir_inputs.push(InlineAsmOperand {
+                            constraint,
+                            name: input_names.get(i).cloned().flatten(),
+                            kind: InlineAsmKind::Imm,
+                            slot: 0,
+                            init_slot: None,
+                            init_addr_slot: None,
+                            imm: Some(imm),
+                            mem_addr: None,
+                            width: 8,
+                            is_float: false,
+                            signed: false,
+                            is_output: false,
+                        });
+                        continue;
+                    }
+                    if crate::codegen::x86_64::Codegen::asm_constraint_is_immediate_only(raw) {
+                        return None;
+                    }
+                } else if crate::codegen::x86_64::Codegen::asm_constraint_is_immediate_only(raw) {
+                    return None;
+                }
+            }
+            let explicit_gp = crate::codegen::x86_64::Codegen::asm_parse_explicit_reg(raw)
+                .is_some_and(|eri| {
+                    matches!(eri.kind, crate::codegen::x86_64::asm::ExplicitRegKind::Gp)
+                });
+            let is_x87 = !explicit_gp
+                && crate::codegen::x86_64::Codegen::asm_constraint_wants_x87(raw).is_some();
+            if is_x87 {
+                let ty = operand_type(op)
+                    .or_else(|| self.operand_type_hint(op))
+                    .unwrap_or(Type::LongDouble);
+                if matches!(ty, Type::LongDouble) {
+                    let pv = self.lower_operand_value(op, None, span)?;
+                    let pv = match pv {
+                        Value::Reg(r) => r,
+                        Value::Imm(x) => self.materialize_imm(x, ptr_sc, span),
+                    };
+                    let slot = self.asm_store_value_slot(Value::Reg(pv), 8, span);
+                    mir_inputs.push(InlineAsmOperand {
+                        constraint,
+                        name: input_names.get(i).cloned().flatten(),
+                        kind: InlineAsmKind::X87,
+                        slot,
+                        init_slot: None,
+                        init_addr_slot: None,
+                        imm: None,
+                        mem_addr: None,
+                        width: 10,
+                        is_float: false,
+                        signed: false,
+                        is_output: false,
+                    });
+                } else {
+                    let sc = scalar_of(&ty)?;
+                    let w = match ty {
+                        Type::Double => 8u8,
+                        Type::Float => 4,
+                        _ => return None,
+                    };
+                    let v = self.lower_operand_value(op, Some(sc), span)?;
+                    let v = self.coerce_value(v, op, sc, span);
+                    let v = match v {
+                        Value::Reg(r) => Value::Reg(r),
+                        Value::Imm(x) => Value::Reg(self.materialize_imm(x, sc, span)),
+                    };
+                    let slot = self.asm_store_value_slot(v, sc.width.max(1), span);
+                    mir_inputs.push(InlineAsmOperand {
+                        constraint,
+                        name: input_names.get(i).cloned().flatten(),
+                        kind: InlineAsmKind::X87,
+                        slot,
+                        init_slot: None,
+                        init_addr_slot: None,
+                        imm: None,
+                        mem_addr: None,
+                        width: w,
+                        is_float: true,
+                        signed: false,
+                        is_output: false,
+                    });
+                }
+                continue;
+            }
+            let is_mem = !explicit_gp
+                && crate::codegen::x86_64::Codegen::asm_constraint_prefers_memory(raw, false);
+            if is_mem {
+                let pv = self.lower_operand_value(op, Some(ptr_sc), span)?;
+                let pv = self.coerce_value(pv, op, ptr_sc, span);
+                let pv = match pv {
+                    Value::Reg(r) => Value::Reg(r),
+                    Value::Imm(x) => Value::Reg(self.materialize_imm(x, ptr_sc, span)),
+                };
+                let slot = self.asm_store_value_slot(pv, 8, span);
+                mir_inputs.push(InlineAsmOperand {
+                    constraint,
+                    name: input_names.get(i).cloned().flatten(),
+                    kind: InlineAsmKind::Mem,
+                    slot,
+                    init_slot: None,
+                    init_addr_slot: None,
+                    imm: None,
+                    mem_addr: self.static_addr_operand(op),
+                    width: 8,
+                    is_float: false,
+                    signed: false,
+                    is_output: false,
+                });
+                continue;
+            }
+            let is_xmm = !explicit_gp
+                && crate::codegen::x86_64::Codegen::asm_constraint_wants_xmm(raw).is_some();
+            let ty = operand_type(op)
+                .or_else(|| self.operand_type_hint(op))
+                .unwrap_or(Type::Int);
+            if matches!(ty, Type::LongDouble) {
+                return None;
+            }
+            let sc = scalar_of(&ty).unwrap_or(Scalar {
+                is_bool: false,
+                is_float: false,
+                width: 4,
+                signed: true,
+            });
+            if is_xmm && (!sc.is_float || !matches!(sc.width, 4 | 8)) {
+                return None;
+            }
+            if !is_xmm && sc.is_float {
+                return None;
+            }
+            let v = self.lower_operand_value(op, Some(sc), span)?;
+            let v = self.coerce_value(v, op, sc, span);
+            let v = match v {
+                Value::Reg(r) => Value::Reg(r),
+                Value::Imm(x) => Value::Reg(self.materialize_imm(x, sc, span)),
+            };
+            let slot = self.asm_store_value_slot(v, sc.width.max(1), span);
+            mir_inputs.push(InlineAsmOperand {
+                constraint,
+                name: input_names.get(i).cloned().flatten(),
+                kind: if is_xmm { InlineAsmKind::Xmm } else { InlineAsmKind::Gp },
+                slot,
+                init_slot: None,
+                init_addr_slot: None,
+                imm: None,
+                mem_addr: None,
+                width: sc.width.max(1),
+                is_float: sc.is_float,
+                signed: sc.signed,
+                is_output: false,
+            });
+        }
+        if extra_idx != ssa_inputs.len() {
+            return None;
+        }
+        self.emit(
+            MirInstKind::InlineAsm(Box::new(MirInlineAsm {
+                asm_str,
+                outputs: mir_outputs,
+                inputs: mir_inputs,
+                clobbers,
+                volatile,
+                frame_base: self.frame_base,
+                src_line: span.line,
+            })),
+            span,
+        );
+        for post in posts {
+            match post {
+                Post::VarSlot {
+                    var,
+                    slot,
+                    is_xmm,
+                    is_cc,
+                    sc,
+                } => {
+                    let slot_addr = self.frame_addr(slot, span);
+                    let vsc = scalar_of(&var.ty).unwrap_or(sc);
+                    let load_width = if is_cc {
+                        vsc.width.max(1)
+                    } else if is_xmm {
+                        sc.width
+                    } else {
+                        sc.width.max(1)
+                    };
+                    let class = if is_xmm { RegClass::Xmm } else { RegClass::Gp };
+                    let tmp = self.tmp_reg(class, load_width);
+                    self.emit(
+                        MirInstKind::Load {
+                            dst: tmp,
+                            base: slot_addr,
+                            index: None,
+                            disp: 0,
+                            width: load_width,
+                            signed: !is_xmm && !is_cc && sc.signed,
+                        },
+                        span,
+                    );
+                    self.asm_assign_var(&var, Value::Reg(tmp), if is_cc { vsc } else { sc }, span)?;
+                },
+                Post::PtrSlot {
+                    ptr,
+                    slot,
+                    is_xmm,
+                    sc,
+                } => {
+                    let slot_addr = self.frame_addr(slot, span);
+                    let class = if is_xmm { RegClass::Xmm } else { RegClass::Gp };
+                    let tmp = self.tmp_reg(class, sc.width.max(1));
+                    self.emit(
+                        MirInstKind::Load {
+                            dst: tmp,
+                            base: slot_addr,
+                            index: None,
+                            disp: 0,
+                            width: sc.width.max(1),
+                            signed: !is_xmm && sc.signed,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Store {
+                            base: ptr,
+                            index: None,
+                            disp: 0,
+                            src: Value::Reg(tmp),
+                            width: sc.width.max(1),
+                        },
+                        span,
+                    );
+                },
+                Post::VarMem { var, ptr, sc } => {
+                    let class = if sc.is_float { RegClass::Xmm } else { RegClass::Gp };
+                    let tmp = self.tmp_reg(class, sc.width.max(1));
+                    self.emit(
+                        MirInstKind::Load {
+                            dst: tmp,
+                            base: ptr,
+                            index: None,
+                            disp: 0,
+                            width: sc.width.max(1),
+                            signed: !sc.is_float && sc.signed,
+                        },
+                        span,
+                    );
+                    self.asm_assign_var(&var, Value::Reg(tmp), sc, span)?;
+                },
+            }
+        }
+        if let Some(d) = inst.dest.as_ref() {
+            if !matches!(asm_ty, Type::Void) {
+                let dreg = self.dest_vreg(d)?;
+                let sc = scalar_of(&asm_ty).unwrap_or(Scalar {
+                    is_bool: false,
+                    is_float: false,
+                    width: 4,
+                    signed: true,
+                });
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: dreg,
+                        src: Value::Imm(0),
+                        width: if sc.is_float { sc.width } else { sc.width.max(4) },
+                    },
+                    span,
+                );
+            }
+        }
+        Some(())
+    }
+
     fn lower_inst(&mut self, inst: &Inst) -> Option<()> {
         let span = &inst.span;
         match &inst.kind {
@@ -13678,8 +14627,8 @@ impl<'a> Lowerer<'a> {
                 let dst = self.dest_vreg(dest)?;
                 self.lower_va_arg(dst, ap, ty, span)
             },
-            InstKind::InlineAsm { .. }
-            | InstKind::PreservedDecl { .. }
+            InstKind::InlineAsm { .. } => self.lower_inline_asm_inst(inst, span),
+            InstKind::PreservedDecl { .. }
             | InstKind::Invoke { .. }
             | InstKind::EhLandingPad { .. } => None,
         }
@@ -14575,7 +15524,7 @@ fn mir_mem_inline_size(args: &[Operand]) -> Option<i64> {
         return None;
     }
     let n = const_int_operand(&args[2])?;
-    if (0..=32).contains(&n) {
+    if n >= 0 {
         Some(n)
     } else {
         None
@@ -14603,6 +15552,76 @@ impl<'a> Lowerer<'a> {
             Value::Reg(r) => r,
             Value::Imm(x) => self.materialize_imm(x, ptr_sc, span),
         };
+        if n > 32 {
+            let mut inputs: Vec<InlineAsmOperand> = Vec::new();
+            let mut push_input = |lw: &mut Self, value: Value, constraint: &str, width: u8| {
+                let slot = lw.asm_store_value_slot(value, width, span);
+                inputs.push(InlineAsmOperand {
+                    constraint: constraint.to_string(),
+                    name: None,
+                    kind: InlineAsmKind::Gp,
+                    slot,
+                    init_slot: None,
+                    init_addr_slot: None,
+                    imm: None,
+                    mem_addr: None,
+                    width,
+                    is_float: false,
+                    signed: false,
+                    is_output: false,
+                });
+            };
+            let template =
+                if matches!(name, "memcpy" | "__builtin_memcpy" | "__builtin_memcpy_inline") {
+                    let src_val = self.lower_operand_value(&args[1], Some(ptr_sc), span)?;
+                    let src_val = self.coerce_value(src_val, &args[1], ptr_sc, span);
+                    let src_reg = match src_val {
+                        Value::Reg(r) => r,
+                        Value::Imm(x) => self.materialize_imm(x, ptr_sc, span),
+                    };
+                    push_input(self, Value::Reg(dst_reg), "D", 8);
+                    push_input(self, Value::Reg(src_reg), "S", 8);
+                    push_input(self, Value::Imm(n), "c", 8);
+                    "cld\n\trep movsb"
+                } else {
+                    let int_sc = Scalar {
+                        is_bool: false,
+                        is_float: false,
+                        width: 4,
+                        signed: true,
+                    };
+                    let val = self.lower_operand_value(&args[1], Some(int_sc), span)?;
+                    let val = self.coerce_value(val, &args[1], int_sc, span);
+                    push_input(self, Value::Reg(dst_reg), "D", 8);
+                    push_input(self, Value::Imm(n), "c", 8);
+                    push_input(self, val, "a", 1);
+                    "cld\n\trep stosb"
+                };
+            self.emit(
+                MirInstKind::InlineAsm(Box::new(MirInlineAsm {
+                    asm_str: template.to_string(),
+                    outputs: Vec::new(),
+                    inputs,
+                    clobbers: vec!["memory".to_string()],
+                    volatile: false,
+                    frame_base: self.frame_base,
+                    src_line: span.line,
+                })),
+                span,
+            );
+            if let Some(d) = dst {
+                let w = scalar_of(ret_ty).map(|s| s.width.max(4)).unwrap_or(8);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: d,
+                        src: Value::Reg(dst_reg),
+                        width: w,
+                    },
+                    span,
+                );
+            }
+            return Some(());
+        }
         if matches!(name, "memcpy" | "__builtin_memcpy" | "__builtin_memcpy_inline") {
             let src_val = self.lower_operand_value(&args[1], Some(ptr_sc), span)?;
             let src_reg = match src_val {
@@ -15164,10 +16183,13 @@ pub(crate) fn rewrite_static_locals(f: &mut FuncDecl, sigs: &ProgramSigs) -> boo
                 .all(|it| rewrite_init_item(it, scopes, entries, runtime)),
             Expr::StmtExpr { block, .. } => rewrite_block(block, scopes, entries, runtime),
             Expr::AsmExpr { data, .. } => {
-                data.asm_str == "#pragma omp simd"
-                    && data.outputs.is_empty()
-                    && data.inputs.is_empty()
-                    && data.clobbers.is_empty()
+                data.outputs
+                    .iter_mut()
+                    .all(|e| rewrite_expr(e, scopes, entries, runtime))
+                    && data
+                        .inputs
+                        .iter_mut()
+                        .all(|e| rewrite_expr(e, scopes, entries, runtime))
             },
             _ => true,
         }
@@ -15508,23 +16530,7 @@ pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
     }
     fn expr_bad(e: &Expr) -> Option<&'static str> {
         match e {
-            Expr::AsmExpr { data, span, .. } => {
-                // -O3 loop_opt marks parallelizable loops with a comment-only
-                // `asm volatile("#pragma omp simd")` that x86_64 assemblers
-                // discard; MIR treats the marker as a no-op too.
-                if data.asm_str == "#pragma omp simd"
-                    && data.outputs.is_empty()
-                    && data.inputs.is_empty()
-                    && data.clobbers.is_empty()
-                {
-                    return None;
-                }
-                if std::env::var_os("DCC_MIR_DIAG").is_some() {
-                    let s: String = data.asm_str.chars().take(160).collect();
-                    eprintln!("MIRDIAG reject asm-expr at {:?} asm={:?}", span, s);
-                }
-                Some("asm-expr")
-            },
+            Expr::AsmExpr { .. } => None,
             Expr::Call {
                 callee, args, ty, ..
             } => {
@@ -16489,7 +17495,10 @@ fn body_has_nested_func_or_vla(b: &crate::ast::Block) -> bool {
     }
     fn expr_bad(e: &Expr) -> bool {
         match e {
-            Expr::AsmExpr { .. } | Expr::CompoundLit { .. } | Expr::InitList { .. } => true,
+            Expr::AsmExpr { data, .. } => {
+                data.outputs.iter().any(expr_bad) || data.inputs.iter().any(expr_bad)
+            },
+            Expr::CompoundLit { .. } | Expr::InitList { .. } => true,
             Expr::Call {
                 callee, args, ty, ..
             } => {

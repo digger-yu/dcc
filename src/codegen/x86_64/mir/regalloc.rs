@@ -352,6 +352,14 @@ pub(crate) fn inst_uses_defs_kind(kind: &MirInstKind) -> (Vec<Reg>, Vec<Reg>) {
             }
         },
         LabelAddr { dst, .. } => defs.push(*dst),
+        InlineAsm(ia) => {
+            for n in 0..16u8 {
+                if n != 4 && n != ia.frame_base {
+                    defs.push(Reg::Phys(PhysReg::gp(n)));
+                }
+                defs.push(Reg::Phys(PhysReg::xmm(n)));
+            }
+        },
         GsMem {
             op, dst, addr, src, ..
         } => {

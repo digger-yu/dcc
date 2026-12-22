@@ -5,7 +5,7 @@
 // existing Codegen relocation/string/float/CFI plumbing so ET_REL, ET_EXEC,
 // COFF and `-S` all see the same byte stream as the rest of the backend.
 
-use crate::ast::{BlockItem, Decl, FuncDecl, Program, Stmt, Type};
+use crate::ast::{BlockItem, Decl, Expr, FuncDecl, Program, Stmt, Type};
 use crate::codegen::x86_64::codegen::{AbiClass, DebugVarLoc, JumpKind};
 use crate::codegen::x86_64::eh_tables::FuncCfi;
 use crate::codegen::x86_64::insn::Insn;
@@ -2452,6 +2452,581 @@ fn emit_function_body(
     prologue_end
 }
 
+fn asm_gp_operand_name(reg: u8, width: u8, is_float: bool) -> String {
+    if crate::codegen::x86_64::emit::expr::int32_model() && width == 4 && !is_float {
+        if let Some(name) = crate::codegen::x86_64::abi::regnames::bare_name_of_num(reg, 32) {
+            return name.to_string();
+        }
+    }
+    crate::codegen::x86_64::abi::regnames::gp_name_of_num(reg)
+        .unwrap_or("rax")
+        .to_string()
+}
+
+fn normalize_asm_matching(raw: &str, names: &std::collections::HashMap<String, usize>) -> String {
+    if !raw.contains('[') {
+        return raw.to_string();
+    }
+    let t = raw.trim();
+    let mut prefix = String::new();
+    let mut rest = t;
+    while let Some(c) = rest.chars().next() {
+        if matches!(c, '=' | '+' | '&' | '%') {
+            prefix.push(c);
+            rest = &rest[1..];
+        } else {
+            break;
+        }
+    }
+    for part in rest.split(',') {
+        let p = part.trim();
+        if let Some(after) = p.strip_prefix('[') {
+            if let Some((name, _)) = after.split_once(']') {
+                if let Some(idx) = names.get(name) {
+                    return format!("{prefix}{idx}");
+                }
+            }
+        }
+    }
+    raw.to_string()
+}
+
+fn asm_pick_reg(cand: &[u8], avoid: &std::collections::HashSet<u8>) -> Option<u8> {
+    cand.iter().copied().find(|r| !avoid.contains(r))
+}
+
+fn emit_inline_asm(cg: &mut Codegen, layout: &FrameLayout, ia: &MirInlineAsm) {
+    use std::collections::{HashMap, HashSet};
+    let nout = ia.outputs.len();
+    let nin = ia.inputs.len();
+    let total = nout + nin;
+    let ops: Vec<&InlineAsmOperand> = ia.outputs.iter().chain(ia.inputs.iter()).collect();
+    let mut name_index: HashMap<String, usize> = HashMap::new();
+    for (i, op) in ia.outputs.iter().enumerate() {
+        if let Some(n) = &op.name {
+            name_index.entry(n.clone()).or_insert(i);
+        }
+    }
+    for (i, op) in ia.inputs.iter().enumerate() {
+        if let Some(n) = &op.name {
+            name_index.entry(n.clone()).or_insert(nout + i);
+        }
+    }
+    let norm: Vec<String> = ops
+        .iter()
+        .map(|op| normalize_asm_matching(&op.constraint, &name_index))
+        .collect();
+    let flags: Vec<(bool, bool, bool, Option<u32>)> = norm
+        .iter()
+        .map(|c| Codegen::parse_asm_constraint_flags(c))
+        .collect();
+    let mut matches = vec![None; nin];
+    for j in 0..nin {
+        if let Some(d) = flags[nout + j].3 {
+            if (d as usize) < nout {
+                matches[j] = Some(d as usize);
+            }
+        }
+    }
+    let fixed: Vec<Option<u8>> = (0..total)
+        .map(|idx| {
+            if idx >= nout && matches[idx - nout].is_some() {
+                return None;
+            }
+            if ops[idx].kind == InlineAsmKind::Gp {
+                Codegen::fixed_gp_of_constraint(&norm[idx])
+            } else {
+                None
+            }
+        })
+        .collect();
+    let (clob_gp, clob_xmm, _) = Codegen::parse_clobber_registers(&ia.clobbers);
+    let order = [0u8, 1, 2, 6, 7, 8, 9, 10, 11, 3, 5, 12, 14, 15];
+    let gp_cand: Vec<u8> = order
+        .iter()
+        .copied()
+        .filter(|&r| r != 4 && r != ia.frame_base && !clob_gp.contains(&r))
+        .collect();
+    let gp_all: Vec<u8> = order
+        .iter()
+        .copied()
+        .filter(|&r| r != 4 && r != ia.frame_base)
+        .collect();
+    let xmm_cand: Vec<u8> = (0..16u8).filter(|r| !clob_xmm.contains(r)).collect();
+    let xmm_all: Vec<u8> = (0..16u8).collect();
+    let q_cand: Vec<u8> = [0u8, 3, 1, 2, 6, 7]
+        .iter()
+        .copied()
+        .filter(|r| *r != 4 && *r != ia.frame_base && !clob_gp.contains(r))
+        .collect();
+    let is_q = |idx: usize| -> bool {
+        let raw = norm[idx].as_str();
+        let digits = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+        let core = raw
+            .trim_start_matches(['=', '+', '&', '%'])
+            .trim_start_matches(digits);
+        !core.contains('{') && core.chars().any(|c| c == 'q' || c == 'Q')
+    };
+    let mem_order = [3u8, 12, 14, 15, 0, 1, 2, 6, 7, 8, 9, 10, 11];
+    let mem_cand: Vec<u8> = mem_order
+        .iter()
+        .copied()
+        .filter(|&r| r != 4 && r != ia.frame_base && !clob_gp.contains(&r))
+        .collect();
+    let mem_all: Vec<u8> = mem_order
+        .iter()
+        .copied()
+        .filter(|&r| r != 4 && r != ia.frame_base)
+        .collect();
+    let fixed_reserved: HashSet<u8> = fixed.iter().flatten().copied().collect();
+    let mut regs: Vec<Option<u8>> = vec![None; total];
+    let mut mem_regs: Vec<Option<u8>> = vec![None; total];
+    let mut used_gp: HashSet<u8> = HashSet::new();
+    let mut used_xmm: HashSet<u8> = HashSet::new();
+    let mut early_gp: HashSet<u8> = HashSet::new();
+    // Outputs first.
+    for i in 0..nout {
+        match ops[i].kind {
+            InlineAsmKind::Gp => {
+                let r = if let Some(r) = fixed[i] {
+                    r
+                } else {
+                    let mut avoid = used_gp.clone();
+                    avoid.extend(fixed_reserved.iter().copied());
+                    let prim = if is_q(i) { &q_cand } else { &gp_cand };
+                    asm_pick_reg(prim, &avoid)
+                        .or_else(|| asm_pick_reg(&gp_all, &used_gp))
+                        .unwrap_or(0)
+                };
+                regs[i] = Some(r);
+                used_gp.insert(r);
+                if flags[i].2 {
+                    early_gp.insert(r);
+                }
+            },
+            InlineAsmKind::Xmm => {
+                let r = asm_pick_reg(&xmm_cand, &used_xmm)
+                    .or_else(|| asm_pick_reg(&xmm_all, &used_xmm))
+                    .unwrap_or(0);
+                regs[i] = Some(r);
+                used_xmm.insert(r);
+            },
+            _ => {},
+        }
+    }
+    // Inputs.
+    for j in 0..nin {
+        let idx = nout + j;
+        match ops[idx].kind {
+            InlineAsmKind::Gp => {
+                if let Some(m) = matches[j] {
+                    if let Some(r) = regs[m] {
+                        regs[idx] = Some(r);
+                        continue;
+                    }
+                }
+                let r = if let Some(r) = fixed[idx] {
+                    r
+                } else {
+                    let mut avoid = used_gp.clone();
+                    avoid.extend(fixed_reserved.iter().copied());
+                    let prim = if is_q(idx) { &q_cand } else { &gp_cand };
+                    asm_pick_reg(prim, &avoid).unwrap_or_else(|| {
+                        let mut avoid2 = early_gp.clone();
+                        avoid2.extend(fixed_reserved.iter().copied());
+                        avoid2.extend(used_gp.iter().copied());
+                        asm_pick_reg(&gp_all, &avoid2)
+                            .or_else(|| asm_pick_reg(&gp_all, &early_gp))
+                            .unwrap_or(0)
+                    })
+                };
+                regs[idx] = Some(r);
+                used_gp.insert(r);
+            },
+            InlineAsmKind::Xmm => {
+                if let Some(m) = matches[j] {
+                    if let Some(r) = regs[m] {
+                        regs[idx] = Some(r);
+                        continue;
+                    }
+                }
+                let r = asm_pick_reg(&xmm_cand, &used_xmm)
+                    .or_else(|| asm_pick_reg(&xmm_all, &used_xmm))
+                    .unwrap_or(0);
+                regs[idx] = Some(r);
+                used_xmm.insert(r);
+            },
+            _ => {},
+        }
+    }
+    // Memory operand address scratch registers.
+    for idx in 0..total {
+        if ops[idx].kind == InlineAsmKind::Mem && ops[idx].mem_addr.is_none() {
+            let mut avoid = used_gp.clone();
+            avoid.extend(fixed_reserved.iter().copied());
+            let r = asm_pick_reg(&mem_cand, &avoid)
+                .or_else(|| asm_pick_reg(&mem_all, &used_gp))
+                .unwrap_or(0);
+            mem_regs[idx] = Some(r);
+            used_gp.insert(r);
+        }
+    }
+    // Build template operand substitution map.
+    let mut map: HashMap<String, String> = HashMap::new();
+    let mut map_values: Vec<Option<String>> = vec![None; total];
+    for idx in 0..total {
+        let op = ops[idx];
+        let val = match op.kind {
+            InlineAsmKind::Gp => {
+                let reg = regs[idx].unwrap_or(0);
+                if idx >= nout {
+                    if let Some(m) = matches[idx - nout] {
+                        if let Some(v) = map_values[m].clone() {
+                            map_values[idx] = Some(v);
+                            continue;
+                        }
+                    }
+                }
+                if let Some(eri) = Codegen::asm_parse_explicit_reg(&norm[idx]) {
+                    if matches!(eri.kind, crate::codegen::x86_64::asm::ExplicitRegKind::Gp) {
+                        eri.att_name.to_string()
+                    } else {
+                        asm_gp_operand_name(reg, op.width, op.is_float)
+                    }
+                } else {
+                    asm_gp_operand_name(reg, op.width, op.is_float)
+                }
+            },
+            InlineAsmKind::Xmm => {
+                let reg = regs[idx].unwrap_or(0);
+                if idx >= nout {
+                    if let Some(m) = matches[idx - nout] {
+                        if let Some(v) = map_values[m].clone() {
+                            map_values[idx] = Some(v);
+                            continue;
+                        }
+                    }
+                }
+                format!("xmm{}", reg)
+            },
+            InlineAsmKind::X87 => {
+                if idx >= nout {
+                    if let Some(m) = matches[idx - nout] {
+                        if let Some(v) = map_values[m].clone() {
+                            map_values[idx] = Some(v);
+                            continue;
+                        }
+                    }
+                }
+                let st = Codegen::asm_constraint_wants_x87(&norm[idx]).unwrap_or(0);
+                if st == 0 {
+                    "st".to_string()
+                } else {
+                    "%st(1)".to_string()
+                }
+            },
+            InlineAsmKind::Mem => {
+                if let Some((sym, off)) = &op.mem_addr {
+                    if *off != 0 {
+                        format!("{}{:+}(%rip)", sym, off)
+                    } else {
+                        format!("{}(%rip)", sym)
+                    }
+                } else {
+                    let reg = mem_regs[idx].unwrap_or(0);
+                    let name =
+                        crate::codegen::x86_64::abi::regnames::gp_name_of_num(reg).unwrap_or("rax");
+                    format!("(%{})", name)
+                }
+            },
+            InlineAsmKind::Imm => op.imm.clone().unwrap_or_default(),
+            InlineAsmKind::Cc => {
+                continue;
+            },
+        };
+        map_values[idx] = Some(val);
+    }
+    for idx in 0..total {
+        if let Some(v) = &map_values[idx] {
+            map.insert(format!("%{}", idx), v.clone());
+        }
+        if let Some(name) = &ops[idx].name {
+            if let Some(v) = &map_values[idx] {
+                map.insert(format!("%[{}]", name), v.clone());
+            }
+        }
+        let raw = &ops[idx].constraint;
+        if let (Some(a), Some(b)) = (raw.find('['), raw.find(']')) {
+            if b > a + 1 {
+                if let Some(v) = &map_values[idx] {
+                    map.entry(format!("%[{}]", &raw[a + 1..b]))
+                        .or_insert_with(|| v.clone());
+                }
+            }
+        }
+    }
+    let explicit = nout + nin;
+    let mut plus_ord = 0usize;
+    for i in 0..nout {
+        if ia.outputs[i].constraint.trim().starts_with('+') {
+            if let Some(v) = &map_values[i] {
+                map.insert(format!("%{}", explicit + plus_ord), v.clone());
+            }
+            plus_ord += 1;
+        }
+    }
+    let frame_base = Reg::Phys(layout.base);
+    let slot_off =
+        |slot: u32| -> i64 { layout.slot_offsets.get(slot as usize).copied().unwrap_or(0) };
+    // Stage x87 operands (pointers to long double objects) before GP/XMM
+    // operands so loading them cannot clobber a staged GP operand.
+    let x87_ptr = Reg::Phys(PhysReg::gp(0));
+    for i in 0..nout {
+        let op = &ia.outputs[i];
+        if op.kind == InlineAsmKind::X87 {
+            if let Some(sl) = op.init_slot {
+                if op.is_float {
+                    emit_x87_mem_at(
+                        cg,
+                        X87Op::FldMem { width: op.width },
+                        layout.base.num,
+                        slot_off(sl),
+                    );
+                } else {
+                    emit_load(cg, x87_ptr, frame_base, None, slot_off(sl), 8, false);
+                    emit_x87_mem_op(
+                        cg,
+                        X87Op::FldMem { width: op.width },
+                        &MemOperand::new(x87_ptr, None, 0, op.width, false),
+                    );
+                }
+            }
+        }
+    }
+    for i in 0..nin {
+        let op = &ia.inputs[i];
+        if op.kind == InlineAsmKind::X87 {
+            if op.is_float {
+                emit_x87_mem_at(
+                    cg,
+                    X87Op::FldMem { width: op.width },
+                    layout.base.num,
+                    slot_off(op.slot),
+                );
+            } else {
+                emit_load(cg, x87_ptr, frame_base, None, slot_off(op.slot), 8, false);
+                emit_x87_mem_op(
+                    cg,
+                    X87Op::FldMem { width: op.width },
+                    &MemOperand::new(x87_ptr, None, 0, op.width, false),
+                );
+            }
+        }
+    }
+    // Stage initial values into operand registers.
+    for idx in 0..total {
+        let op = ops[idx];
+        match op.kind {
+            InlineAsmKind::Gp => {
+                let reg = regs[idx].unwrap_or(0);
+                let slot = if idx < nout { op.init_slot } else { Some(op.slot) };
+                if let Some(sl) = slot {
+                    emit_load(
+                        cg,
+                        Reg::Phys(PhysReg::gp(reg)),
+                        frame_base,
+                        None,
+                        slot_off(sl),
+                        op.width,
+                        !op.is_float && op.signed,
+                    );
+                }
+            },
+            InlineAsmKind::Xmm => {
+                let reg = regs[idx].unwrap_or(0);
+                let slot = if idx < nout { op.init_slot } else { Some(op.slot) };
+                if let Some(sl) = slot {
+                    emit_load(
+                        cg,
+                        Reg::Phys(PhysReg::xmm(reg)),
+                        frame_base,
+                        None,
+                        slot_off(sl),
+                        op.width,
+                        false,
+                    );
+                }
+            },
+            InlineAsmKind::Mem => {
+                if op.mem_addr.is_none() {
+                    let reg = mem_regs[idx].unwrap_or(0);
+                    emit_load(
+                        cg,
+                        Reg::Phys(PhysReg::gp(reg)),
+                        frame_base,
+                        None,
+                        slot_off(op.slot),
+                        8,
+                        false,
+                    );
+                }
+            },
+            InlineAsmKind::Imm | InlineAsmKind::Cc | InlineAsmKind::X87 => {},
+        }
+    }
+    // Resolve template text.
+    let asm_str = &ia.asm_str;
+    let s = if asm_str.starts_with('"') && asm_str.ends_with('"') && asm_str.len() >= 2 {
+        &asm_str[1..asm_str.len() - 1]
+    } else {
+        asm_str.as_str()
+    };
+    let raw_lines: Vec<String> = s
+        .split(['\n', ';'])
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let raw_lines = Codegen::merge_standalone_prefixes(raw_lines);
+    let dummy_outputs = vec![
+        Expr::Int {
+            v: 0,
+            span: crate::diagnostics::Span::point("", 1, 1),
+            ty: Type::Int,
+        };
+        nout
+    ];
+    let dummy_inputs = vec![
+        Expr::Int {
+            v: 0,
+            span: crate::diagnostics::Span::point("", 1, 1),
+            ty: Type::Int,
+        };
+        nin
+    ];
+    let output_names: Vec<Option<String>> = ia.outputs.iter().map(|o| o.name.clone()).collect();
+    let input_names: Vec<Option<String>> = ia.inputs.iter().map(|o| o.name.clone()).collect();
+    let resolved_lines: Vec<String> = raw_lines
+        .iter()
+        .map(|line| {
+            cg.resolve_asm_template(
+                line.trim(),
+                &dummy_outputs,
+                &output_names,
+                &dummy_inputs,
+                &input_names,
+                &map,
+            )
+        })
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let mut expander = crate::codegen::x86_64::asm::AsmDirectiveExpander::new();
+    let expanded_lines = expander.expand(&resolved_lines);
+    let resolved_lines =
+        crate::codegen::x86_64::asm::AsmLocalLabels::expand_label_insn_lines(expanded_lines);
+    cg.mark_asm_stack_effects(&resolved_lines);
+    let memory_clobber = ia.clobbers.iter().any(|c| c == "memory");
+    if ia.volatile {
+        let code_len = cg.pos() as usize;
+        let already_fenced = code_len >= 3 && {
+            let bytes = &cg.code;
+            bytes[code_len - 3] == 0x0F
+                && bytes[code_len - 2] == 0xAE
+                && bytes[code_len - 1] == 0xF0
+        };
+        if !already_fenced {
+            emit(cg, &[0x0F, 0xAE, 0xF0]);
+        }
+    }
+    let prev_line = cg.current_asm_src_line;
+    if ia.src_line > 0 {
+        cg.current_asm_src_line = ia.src_line;
+    }
+    let asm_pc_start = cg.pos();
+    cg.emit_resolved_asm_lines(&resolved_lines, false);
+    let asm_pc_end = cg.pos();
+    if cg.debug_level > 0 && ia.src_line > 0 && asm_pc_end > asm_pc_start {
+        cg.asm_line_entries
+            .push((asm_pc_start, asm_pc_end, ia.src_line));
+    }
+    cg.current_asm_src_line = prev_line;
+    // Write back register outputs.
+    for i in 0..nout {
+        let op = &ia.outputs[i];
+        match op.kind {
+            InlineAsmKind::Gp => {
+                if let Some(reg) = regs[i] {
+                    emit_store(
+                        cg,
+                        frame_base,
+                        None,
+                        slot_off(op.slot),
+                        &Value::Reg(Reg::Phys(PhysReg::gp(reg))),
+                        op.width,
+                    );
+                }
+            },
+            InlineAsmKind::Xmm => {
+                if let Some(reg) = regs[i] {
+                    emit_store(
+                        cg,
+                        frame_base,
+                        None,
+                        slot_off(op.slot),
+                        &Value::Reg(Reg::Phys(PhysReg::xmm(reg))),
+                        op.width,
+                    );
+                }
+            },
+            InlineAsmKind::Cc | InlineAsmKind::Mem | InlineAsmKind::Imm | InlineAsmKind::X87 => {},
+        }
+    }
+    // Condition-code outputs use %al/%eax as scratch, so store them only
+    // after every register output has been written back.
+    for i in 0..nout {
+        let op = &ia.outputs[i];
+        if op.kind != InlineAsmKind::Cc {
+            continue;
+        }
+        let letters = Codegen::asm_parse_cc_constraint(&norm[i]).unwrap_or("e");
+        let opcode = crate::codegen::x86_64::asm::expansion::cc_letter_to_setcc_opcode(letters)
+            .unwrap_or(0x94);
+        emit(cg, &[0x0F, opcode, 0xC0]);
+        emit(cg, &[0x0F, 0xB6, 0xC0]);
+        emit_store(
+            cg,
+            frame_base,
+            None,
+            slot_off(op.slot),
+            &Value::Reg(Reg::Phys(PhysReg::gp(0))),
+            8,
+        );
+    }
+    for i in 0..nout {
+        let op = &ia.outputs[i];
+        if op.kind != InlineAsmKind::X87 {
+            continue;
+        }
+        if op.is_float {
+            emit_x87_mem_at(
+                cg,
+                X87Op::FstpMem { width: op.width },
+                layout.base.num,
+                slot_off(op.slot),
+            );
+        } else {
+            emit_load(cg, x87_ptr, frame_base, None, slot_off(op.slot), 8, false);
+            emit_x87_mem_op(
+                cg,
+                X87Op::FstpMem { width: op.width },
+                &MemOperand::new(x87_ptr, None, 0, op.width, false),
+            );
+        }
+    }
+    if memory_clobber || ia.volatile {
+        emit(cg, &[0x0F, 0xAE, 0xF0]);
+    }
+}
+
 fn emit_inst(
     cg: &mut Codegen,
     _mir: &MirFunction,
@@ -2714,6 +3289,7 @@ fn emit_inst(
             width,
             signed,
         } => emit_gs_mem(cg, *op, *dst, *addr, src.as_ref(), *width, *signed),
+        InlineAsm(ia) => emit_inline_asm(cg, layout, ia),
         LabelAddr { dst, label } => {
             if let Some(d) = gp_of(*dst) {
                 cg.emit_insn(&Insn::new(
@@ -3363,7 +3939,29 @@ fn tu_eligible(cg: &Codegen, prog: &Program) -> bool {
 fn prune_unreachable_blocks(mir: &mut MirFunction) {
     use std::collections::{HashMap, HashSet};
     let mut reachable: HashSet<u32> = HashSet::new();
-    let mut stack = vec![mir.entry];
+    let mut roots = vec![mir.entry];
+    let addr_prefix = format!(".Ll_{}_.", mir.name);
+    let mut addr_labels: HashSet<String> = HashSet::new();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            if let MirInstKind::LabelAddr { label, .. } = &inst.kind {
+                if let Some(src) = label.strip_prefix(&addr_prefix) {
+                    addr_labels.insert(src.to_string());
+                }
+            }
+        }
+    }
+    for bb in &mir.blocks {
+        if let Some(src) = bb.name.strip_prefix("label.") {
+            if addr_labels.contains(src) {
+                roots.push(bb.id);
+            }
+        }
+        if addr_labels.contains(&bb.name) {
+            roots.push(bb.id);
+        }
+    }
+    let mut stack = roots;
     while let Some(id) = stack.pop() {
         if !reachable.insert(id) {
             continue;

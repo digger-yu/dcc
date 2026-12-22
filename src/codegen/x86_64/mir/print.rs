@@ -437,6 +437,13 @@ fn fmt_kind(k: &MirInstKind, locs: Option<&[AllocLoc]>) -> String {
         MirInstKind::LabelAddr { dst, label } => {
             format!("label_addr({}, {})", reg(*dst, locs), label)
         },
+        MirInstKind::InlineAsm(ia) => format!(
+            "inlineasm({}, outs={}, ins={}, clobbers={})",
+            ia.asm_str.replace('\n', "\\n"),
+            ia.outputs.len(),
+            ia.inputs.len(),
+            ia.clobbers.len()
+        ),
         MirInstKind::GsMem {
             op,
             dst,

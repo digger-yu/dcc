@@ -3676,9 +3676,25 @@ impl Builder {
                         } else {
                             input_ops.push(self.lower_expr(out));
                         }
+                    } else if self.mir_mode && !matches!(out, Expr::Ident { .. }) {
+                        // MIR needs the destination address for pure non-Ident
+                        // outputs too (register writeback / memory output).
+                        input_ops.push(self.lower_lvalue_addr(out, span));
                     }
+                    let raw_out = output_constraints
+                        .get(idx)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let (_, out_inout, _, _) =
+                        crate::codegen::x86_64::Codegen::parse_asm_constraint_flags(raw_out);
+                    let mem_out =
+                        crate::codegen::shared::asm_constraints::constraint_prefers_memory(
+                            raw_out, out_inout,
+                        );
                     match out {
-                        Expr::Ident { name, ty, .. } => {
+                        Expr::Ident { name, ty, .. }
+                            if !mem_out && self.is_local_object(&name.name) =>
+                        {
                             let v = SsaVar {
                                 base: name.name.to_string(),
                                 version: self.next_version(&name.name),

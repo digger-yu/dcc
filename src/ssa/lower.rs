@@ -828,6 +828,23 @@ pub(crate) fn repair_ssa_phis(func: &mut Function) {
                     base_ty[id as usize] = Some(d.ty.clone());
                 }
             }
+            if let crate::ssa::ir::InstKind::InlineAsm { output_vars, .. } = &inst.kind {
+                for v in output_vars.iter().flatten() {
+                    let id = intern(
+                        &v.base,
+                        &mut base_ids,
+                        &mut base_names,
+                        &mut base_ty,
+                        &mut max_version,
+                        &mut base_defs,
+                    );
+                    base_defs[id as usize].insert(bi);
+                    max_version[id as usize] = max_version[id as usize].max(v.version);
+                    if base_ty[id as usize].is_none() {
+                        base_ty[id as usize] = Some(v.ty.clone());
+                    }
+                }
+            }
         }
         visit_term_uses(&bb.term, &mut |base| {
             intern(
@@ -1049,6 +1066,13 @@ pub(crate) fn repair_ssa_phis(func: &mut Function) {
                     let bid = base_ids[d.base.as_str()] as usize;
                     let old = current[bid].replace(d);
                     undo.push((bid, old));
+                }
+                if let crate::ssa::ir::InstKind::InlineAsm { output_vars, .. } = &inst.kind {
+                    for v in output_vars.iter().flatten() {
+                        let bid = base_ids[v.base.as_str()] as usize;
+                        let old = current[bid].replace(v.clone());
+                        undo.push((bid, old));
+                    }
                 }
             }
             let cur = &*current;

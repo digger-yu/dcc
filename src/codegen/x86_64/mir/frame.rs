@@ -1221,6 +1221,7 @@ fn rewrite_spills(
                 LabelAddr { dst, .. } => {
                     *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
                 },
+                InlineAsm(_) => {},
                 GsMem { dst, addr, src, .. } => {
                     *addr = remap_reg(*addr, &alloc.locs, &use_scratch);
                     if let Some(d) = dst.as_mut() {
@@ -3292,7 +3293,8 @@ fn forward_frame_store_loads(mir: &mut MirFunction, slot_offsets: &[i64], frame_
                 | MirInstKind::CallRaw { .. }
                 | MirInstKind::AtomicRmw { .. }
                 | MirInstKind::AtomicCas { .. }
-                | MirInstKind::GsMem { .. } => {
+                | MirInstKind::GsMem { .. }
+                | MirInstKind::InlineAsm(_) => {
                     pending.clear();
                 },
                 MirInstKind::SpillStore { .. } => {
@@ -3503,6 +3505,18 @@ fn forward_frame_store_loads(mir: &mut MirFunction, slot_offsets: &[i64], frame_
                     for &sl in &[*addr_slot, *rhs_slot] {
                         if (sl as usize) < nslots {
                             read[sl as usize] = true;
+                        }
+                    }
+                },
+                MirInstKind::InlineAsm(ia) => {
+                    for op in ia.outputs.iter().chain(ia.inputs.iter()) {
+                        for sl in [Some(op.slot), op.init_slot, op.init_addr_slot]
+                            .into_iter()
+                            .flatten()
+                        {
+                            if (sl as usize) < nslots {
+                                read[sl as usize] = true;
+                            }
                         }
                     }
                 },

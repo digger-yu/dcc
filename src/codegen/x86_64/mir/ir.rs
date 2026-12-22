@@ -414,6 +414,44 @@ pub enum X87CmpKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineAsmKind {
+    Gp,
+    Xmm,
+    X87,
+    Mem,
+    Imm,
+    Cc,
+}
+
+#[derive(Clone, Debug)]
+pub struct InlineAsmOperand {
+    pub constraint: String,
+    pub name: Option<String>,
+    pub kind: InlineAsmKind,
+    pub slot: u32,
+    pub init_slot: Option<u32>,
+    pub init_addr_slot: Option<u32>,
+    pub imm: Option<String>,
+    /// Static RIP-relative address (`symbol + offset`) for memory operands.
+    pub mem_addr: Option<(String, i64)>,
+    pub width: u8,
+    pub is_float: bool,
+    pub signed: bool,
+    pub is_output: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MirInlineAsm {
+    pub asm_str: String,
+    pub outputs: Vec<InlineAsmOperand>,
+    pub inputs: Vec<InlineAsmOperand>,
+    pub clobbers: Vec<String>,
+    pub volatile: bool,
+    pub frame_base: u8,
+    pub src_line: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GsMemOp {
     Load,
     Store,
@@ -697,6 +735,8 @@ pub enum MirInstKind {
         width: u8,
         bool_result: bool,
     },
+    /// Inline assembly block with pre-staged operand slots.
+    InlineAsm(Box<MirInlineAsm>),
     /// Address of a source-level label alias (`.Ll_<func>_.<label>`).
     LabelAddr {
         dst: Reg,
@@ -1158,6 +1198,7 @@ impl MirInstKind {
                 | CallRaw { .. }
                 | Call { .. }
                 | X87Cmp { .. }
+                | InlineAsm(..)
         );
         let side_effect = matches!(
             self,
@@ -1182,6 +1223,7 @@ impl MirInstKind {
                 | AtomicCas { .. }
                 | GsMem { .. }
                 | LabelAddr { .. }
+                | InlineAsm(..)
         );
         let pure = matches!(
             self,
@@ -1454,6 +1496,7 @@ pub(crate) fn map_regs_in_kind(kind: &mut MirInstKind, map: &mut dyn FnMut(&mut 
         },
         AtomicRmw { dst, .. } | AtomicCas { dst, .. } => r(dst, map),
         LabelAddr { dst, .. } => r(dst, map),
+        InlineAsm(..) => {},
         GsMem { dst, addr, src, .. } => {
             if let Some(d) = dst.as_mut() {
                 r(d, map);
@@ -1686,7 +1729,7 @@ pub(crate) fn map_use_regs_in_kind(
             }
         },
         AtomicRmw { .. } | AtomicCas { .. } => {},
-        LabelAddr { .. } => {},
+        LabelAddr { .. } | InlineAsm(..) => {},
         GsMem {
             addr, src, width, ..
         } => {
@@ -1795,6 +1838,14 @@ pub(crate) fn visit_def_regs(kind: &MirInstKind, f: &mut dyn FnMut(Reg)) {
             }
         },
         LabelAddr { dst, .. } => f(*dst),
+        InlineAsm(ia) => {
+            for n in 0..16u8 {
+                if n != 4 && n != ia.frame_base {
+                    f(Reg::Phys(PhysReg::gp(n)));
+                }
+                f(Reg::Phys(PhysReg::xmm(n)));
+            }
+        },
         GsMem { dst, .. } => {
             if let Some(d) = dst {
                 f(*d);

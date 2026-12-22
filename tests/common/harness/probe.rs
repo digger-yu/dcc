@@ -177,7 +177,12 @@ const S1_CORPUS: &str = "tests/fixtures/c/bootstrap_selftest.c";
 pub(crate) fn compile_s1_with(rules: &str) -> (String, String) {
     let src = std::fs::read_to_string(S1_CORPUS)
         .unwrap_or_else(|e| panic!("读语料 {S1_CORPUS} 失败：{e}"));
-    compile_asm_text_with_env("s1-corpus", &src, &["-O2"], &[("DCC_BLOCKOPT_RULES", rules)])
+    compile_asm_text_with_env(
+        "s1-corpus",
+        &src,
+        &["-O2"],
+        &[("DCC_BLOCKOPT_RULES", rules), ("DCC_MIR", "0")],
+    )
 }
 
 /// 数一份汇编里的**帧载入**次数。

@@ -176,6 +176,28 @@ fn reachable(mir: &MirFunction) -> Vec<bool> {
         seen[mir.entry as usize] = true;
         q.push_back(mir.entry);
     }
+    let prefix = format!(".Ll_{}_.", mir.name);
+    let mut addr_labels: HashSet<String> = HashSet::new();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            if let MirInstKind::LabelAddr { label, .. } = &inst.kind {
+                if let Some(src) = label.strip_prefix(&prefix) {
+                    addr_labels.insert(src.to_string());
+                }
+            }
+        }
+    }
+    for bb in &mir.blocks {
+        let wanted = bb
+            .name
+            .strip_prefix("label.")
+            .is_some_and(|s| addr_labels.contains(s))
+            || addr_labels.contains(&bb.name);
+        if wanted && !seen[bb.id as usize] {
+            seen[bb.id as usize] = true;
+            q.push_back(bb.id);
+        }
+    }
     while let Some(b) = q.pop_front() {
         for s in mir.succs(b) {
             if let Some(flag) = seen.get_mut(s as usize) {
