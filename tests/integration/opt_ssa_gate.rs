@@ -2621,10 +2621,12 @@ fn o2_inlines_call_sites_behind_switch_and_jump_table_labels() {
 /// ⇒ 收益全在体量通道里，线程形那一半多付 460 条指令而买不到时间。
 #[test]
 fn oversized_threaded_callers_walk_arms_only_when_the_shape_channel_is_on() {
-    // 垫到远超 800 节点：300 条独立赋值，与臂体形状无关。
+    // 垫到远超 800 节点：300 条独立赋值，与臂体形状无关。右侧掺入未知形参 a，
+    // 防止 bit_ccp / KnownBits / VRP 把整条 `acc + 常量` 链折成一个常量而把
+    // 体量垫料本身消掉（折叠后汇编 < 4000 字节，体量通道的防伪断言会失去意义）。
     let mut pad = String::new();
     for i in 0..300 {
-        pad.push_str(&format!("acc = acc + {};\n", i % 7 + 1));
+        pad.push_str(&format!("acc = acc + a + {};\n", i % 7 + 1));
     }
     let mut src = String::from(
         "static int add3(int a, int b, int c) { return a + b + c; }\n\

@@ -69,6 +69,8 @@ pub mod expr_rebuild;
 pub mod home_cost;
 pub mod inline_temps;
 pub mod ir;
+// known_bits.rs    SSA 级已知位分析: 0/1 位事实的不动点 + 分支/比较/掩码简化。
+pub mod known_bits;
 pub mod liveness;
 pub mod location;
 pub mod loop_exit;

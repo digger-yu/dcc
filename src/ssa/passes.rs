@@ -161,6 +161,11 @@ fn run_with_opts_inner(
         if !ssa_dbg_off("simp") {
             changed |= crate::pass_probe::probe_fn("ssa.simp", || simplify_identities(func));
         }
+        // 已知位传播: 在 SCCP 之前把位级事实变成常量/分支条件，本轮 SCCP 随即
+        // 把它们传播到使用者。排在 simp 之后，让复制链先归一减少待分析节点。
+        if !ssa_dbg_off("kb") {
+            changed |= crate::pass_probe::probe_fn("ssa.kb", || crate::ssa::known_bits::run(func));
+        }
         // P18 DSE: 用自有位置模型（Named/Via/Opaque）判「再没人读」的写。
         // 只跑第一轮：本轮实测它对自己的产物不幂等（见 `ssa.vrp`/`ssa.jt` 那一组注释）。
         if round == 0 && !ssa_dbg_off("dse") {
@@ -729,7 +734,7 @@ fn operand_is_unsigned(o: &Operand, ty_map: &HashMap<String, Type>) -> bool {
     }
 }
 
-fn is_unsigned_ty(ty: &Type) -> bool {
+pub(super) fn is_unsigned_ty(ty: &Type) -> bool {
     matches!(
         ty,
         Type::UChar
@@ -5158,16 +5163,11 @@ pub fn member_store_forward(func: &mut Function, strict_aliasing: bool) -> bool 
 }
 
 /// 不允许进常量表的名字集合 (根因见 `sparse_conditional_constant_propagation` 内的注释)。
-fn non_propagatable_names(func: &Function) -> HashSet<String> {
-    let mut locked: HashSet<String> = HashSet::new();
-    // 基名 → 出现过的不同 SSA 版本数。
+/// 基名 → 出现过的不同 SSA 版本名。
+fn ssa_base_versions(func: &Function) -> HashMap<String, HashSet<String>> {
     let mut versions: HashMap<String, HashSet<String>> = HashMap::new();
     for bb in func.blocks.values() {
         for phi in &bb.phis {
-            locked.insert(phi.dest.name());
-            for (v, _) in &phi.incoming {
-                locked.insert(v.name());
-            }
             versions
                 .entry(phi.dest.base.clone())
                 .or_default()
@@ -5192,11 +5192,29 @@ fn non_propagatable_names(func: &Function) -> HashSet<String> {
     for p in &func.params {
         versions.entry(p.base.clone()).or_default().insert(p.name());
     }
-    // 多版本基名下的**全部**版本都不可传播: 只要基名是个可变量, 任何一次替换都可能
-    // 发生在它已被后续赋值改写之后。
-    for (_base, vs) in versions {
+    versions
+}
+
+/// 多版本基名下的**全部**版本：重建按基名塌缩成同一个可变量，任何跨点常量替换都
+/// 可能发生在它已被后续赋值改写之后，因此这些名字不能作为跨点事实传播。
+pub(super) fn collapsed_base_names(func: &Function) -> HashSet<String> {
+    let mut locked = HashSet::new();
+    for (_base, vs) in ssa_base_versions(func) {
         if vs.len() > 1 {
             locked.extend(vs);
+        }
+    }
+    locked
+}
+
+pub(super) fn non_propagatable_names(func: &Function) -> HashSet<String> {
+    let mut locked = collapsed_base_names(func);
+    for bb in func.blocks.values() {
+        for phi in &bb.phis {
+            locked.insert(phi.dest.name());
+            for (v, _) in &phi.incoming {
+                locked.insert(v.name());
+            }
         }
     }
     locked
@@ -5297,7 +5315,7 @@ fn replace_op(o: &mut Operand, consts: &HashMap<String, i128>) {
 }
 
 /// Return the bit width of an integer type, or None for non-integer types.
-fn type_bits(ty: &Type) -> Option<usize> {
+pub(super) fn type_bits(ty: &Type) -> Option<usize> {
     Some(match ty {
         Type::Bool | Type::Char | Type::SChar | Type::UChar => 8,
         Type::Short | Type::UShort => 16,
@@ -5312,7 +5330,7 @@ fn type_bits(ty: &Type) -> Option<usize> {
 /// Mask i128 value to the bit width of the given integer type.
 /// For unsigned types: zero-extend (mask upper bits).
 /// For signed types: mask then sign-extend from type width.
-fn mask_to_type(v: i128, ty: &Type) -> i128 {
+pub(super) fn mask_to_type(v: i128, ty: &Type) -> i128 {
     let bits = match type_bits(ty) {
         Some(b) if b < 128 => b,
         _ => return v,
