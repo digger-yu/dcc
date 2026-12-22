@@ -149,9 +149,10 @@ macro_rules! p16_rot_split_loads {
         }
         let (kd, kr) = best.expect("函数体里应能找到回边（循环还在）");
         let hits = |r: std::ops::Range<usize>| -> usize {
-            // 指纹取 `lea idx(%rip)`：每次下标载入恰好伴一条（寻址寄存器怎么分配不影响
-            // 这个计数，而 `movsxd (%r11,...)` 那种写法会把后端的寄存器选择当判据）。
-            lines[r].iter().filter(|l| l.contains("idx(%rip)")).count()
+            // 指纹取 `movsxd (`：每次下标载入恰好一条（地址形成可被全局值编号
+            // 提升到循环外，因此不能再用 `lea idx(%rip)` 当每次载入的代理；
+            // `movsxd (` 只匹配从内存取下标，寄存器符号扩展不计入）。
+            lines[r].iter().filter(|l| l.contains("movsxd (")).count()
         };
         (hits(0..kd), hits(kd..kr + 1), hits(kr + 1..lines.len()))
     }};

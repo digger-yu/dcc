@@ -16,6 +16,7 @@
 use std::collections::VecDeque;
 
 use super::cfgopt;
+use super::gvn;
 use super::ir::*;
 use super::lower::scalar_of;
 use crate::ast::Type;
@@ -34,6 +35,8 @@ pub(crate) fn select(mir: &mut MirFunction, _frame_pointer: bool) {
     lower_selects(mir);
     lower_calls(mir);
     select_instructions(mir);
+    cleanup_machine(mir);
+    gvn::optimize(mir);
     cleanup_machine(mir);
     cfgopt::optimize(mir);
     cleanup_machine(mir);

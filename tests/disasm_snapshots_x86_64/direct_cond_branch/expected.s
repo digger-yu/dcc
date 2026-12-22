@@ -1,25 +1,17 @@
 j_signed:
 cmp %esi,%edi
 jl <j_signed>
-cmp %esi,%edi
-jge <j_signed>
-mov $0x3,%eax
+mov $0x2,%eax
 ret
 mov $0x1,%eax
-ret
-mov $0x2,%eax
 ret
 <nop padding>
 j_unsigned:
 cmp %esi,%edi
 ja <j_unsigned>
-cmp %esi,%edi
-jbe <j_unsigned>
-mov $0x3,%eax
+mov $0x2,%eax
 ret
 mov $0x1,%eax
-ret
-mov $0x2,%eax
 ret
 <nop padding>
 j_narrow:
@@ -34,13 +26,9 @@ ret
 j_ptr:
 cmp $0x0,%rdi
 jne <j_ptr>
-cmp $0x0,%rdi
-je <j_ptr>
-mov $0x3,%eax
+mov $0x2,%eax
 ret
 mov $0x1,%eax
-ret
-mov $0x2,%eax
 ret
 <nop padding>
 j_ternary:

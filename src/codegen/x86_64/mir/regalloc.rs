@@ -97,10 +97,16 @@ pub(crate) fn inst_uses_defs(_mir: &MirFunction, inst: &MirInst) -> (Vec<Reg>, V
 
 /// Pure instruction use/def accessor that does not need a `MirFunction`.
 pub(crate) fn inst_uses_defs_raw(inst: &MirInst) -> (Vec<Reg>, Vec<Reg>) {
+    inst_uses_defs_kind(&inst.kind)
+}
+
+/// Same as `inst_uses_defs_raw`, but for an instruction kind without
+/// constructing a full `MirInst`.
+pub(crate) fn inst_uses_defs_kind(kind: &MirInstKind) -> (Vec<Reg>, Vec<Reg>) {
     use MirInstKind::*;
     let mut uses = Vec::new();
     let mut defs = Vec::new();
-    match &inst.kind {
+    match kind {
         Mov { dst, src, .. } => {
             push_value_reg(src, &mut uses);
             defs.push(*dst);

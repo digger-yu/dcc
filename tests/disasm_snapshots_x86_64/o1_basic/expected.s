@@ -1,13 +1,16 @@
 sum:
+mov $0x0,%eax
+cmp %esi,%eax
+jl <sum>
+mov $0x0,%ecx
+mov %rcx,%rax
+ret
 mov $0x0,%edx
 mov $0x0,%ecx
-cmp %esi,%ecx
-jge <sum>
-movslq %ecx,%rax
+movslq %edx,%rax
 movslq (%rdi,%rax,4),%rax
-lea (%rax,%rdx,1),%edx
-lea 0x1(%rcx),%ecx
-cmp %esi,%ecx
-jl <sum>
-mov %rdx,%rax
-ret
+lea (%rax,%rcx,1),%ecx
+lea 0x1(%rdx),%edx
+cmp %esi,%edx
+jge <sum>
+jmp <sum>

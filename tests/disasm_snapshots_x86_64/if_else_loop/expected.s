@@ -11,13 +11,16 @@ mov $0x0,%eax
 ret
 <nop padding>
 sum_range:
+mov $0x0,%eax
+cmp %edi,%eax
+jl <sum_range>
 mov $0x0,%edx
+mov %rdx,%rax
+ret
 mov $0x0,%ecx
-cmp %edi,%ecx
-jge <sum_range>
+mov $0x0,%edx
 lea (%rcx,%rdx,1),%edx
 lea 0x1(%rcx),%ecx
 cmp %edi,%ecx
-jl <sum_range>
-mov %rdx,%rax
-ret
+jge <sum_range>
+jmp <sum_range>

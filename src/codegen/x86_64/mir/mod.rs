@@ -2,6 +2,7 @@
 pub(crate) mod cfgopt;
 pub(crate) mod emit;
 pub(crate) mod frame;
+pub(crate) mod gvn;
 pub(crate) mod inline;
 pub(crate) mod ir;
 pub(crate) mod isel;
