@@ -1216,7 +1216,8 @@ impl Builder {
         if matches!(
             obj_ty,
             Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
-        ) || (self.mir_mode && matches!(obj_ty, Type::Vector(_, _)))
+        ) || (self.mir_mode
+            && matches!(obj_ty, Type::Vector(_, _) | Type::Complex(_) | Type::Imaginary(_)))
         {
             if !self.mir_mode {
                 self.unsupported("聚合对象的整体赋值无法在 IR 里表达");
@@ -1954,7 +1955,12 @@ impl Builder {
         if self.mir_mode
             && matches!(
                 target.ty,
-                Type::Array(..) | Type::Struct(..) | Type::Union(..) | Type::Vector(..)
+                Type::Array(..)
+                    | Type::Struct(..)
+                    | Type::Union(..)
+                    | Type::Vector(..)
+                    | Type::Complex(_)
+                    | Type::Imaginary(_)
             )
         {
             if !matches!(&got, Operand::Var(v) if v.name() == target.name()) {
@@ -2426,6 +2432,48 @@ impl Builder {
                     }
                 }
                 let ro = self.lower_expr(r);
+                if self.mir_mode {
+                    if let Expr::Real { e, ty: part_ty, .. } | Expr::Imag { e, ty: part_ty, .. } =
+                        l.as_ref()
+                    {
+                        let field = if matches!(l.as_ref(), Expr::Real { .. }) {
+                            "__real__"
+                        } else {
+                            "__imag__"
+                        };
+                        let base_ty = e.ty();
+                        let addr = self.lower_lvalue_addr(e, span);
+                        let ptr_ty = Type::Ptr(TyBox::new(QualType::new(base_ty.clone())));
+                        self.emit(Inst {
+                            dest: None,
+                            kind: InstKind::MemberStore {
+                                obj: addr.clone(),
+                                obj_ty: ptr_ty.clone(),
+                                field: field.to_string(),
+                                src: ro,
+                                ty: part_ty.clone(),
+                                is_volatile: false,
+                                is_arrow: true,
+                            },
+                            span: span.clone(),
+                        });
+                        let dest = self.fresh("cxpart", part_ty.clone(), span);
+                        self.emit(Inst {
+                            dest: Some(dest.clone()),
+                            kind: InstKind::MemberLoad {
+                                obj: addr,
+                                obj_ty: ptr_ty,
+                                field: field.to_string(),
+                                ty: part_ty.clone(),
+                                is_volatile: false,
+                                is_arrow: true,
+                            },
+                            span: span.clone(),
+                        });
+                        self.define(dest.clone());
+                        return Operand::Var(dest);
+                    }
+                }
                 if let Some(dest_var) = lower_lvalue(l, &BinOp::Add, ro.clone(), span, ty, self) {
                     return Operand::Var(dest_var);
                 }
@@ -3213,6 +3261,200 @@ impl Builder {
                 }
                 let cur = self.current.get(&var.base).cloned().unwrap_or(var);
                 Operand::Var(cur)
+            },
+            Expr::ComplexLit {
+                real,
+                imag,
+                span,
+                ty,
+            } => {
+                if !self.mir_mode {
+                    self.unsupported("复合字面量");
+                    return Operand::Int(0);
+                }
+                let inner = match ty {
+                    Type::Complex(q) => q.base.clone(),
+                    _ => {
+                        self.unsupported("_Complex 字面量类型异常");
+                        return Operand::Int(0);
+                    },
+                };
+                let cx = self.fresh_named_local("cx", ty, span);
+                let re_op = Operand::Float(real.coerce_to(&inner), inner.clone());
+                let im_op = Operand::Float(imag.coerce_to(&inner), inner.clone());
+                for (field, op) in [("__real__", re_op), ("__imag__", im_op)] {
+                    self.emit(Inst {
+                        dest: None,
+                        kind: InstKind::MemberStore {
+                            obj: Operand::Var(cx.clone()),
+                            obj_ty: ty.clone(),
+                            field: field.to_string(),
+                            src: op,
+                            ty: inner.clone(),
+                            is_volatile: false,
+                            is_arrow: false,
+                        },
+                        span: span.clone(),
+                    });
+                }
+                self.define(cx.clone());
+                Operand::Var(cx)
+            },
+            Expr::ComplexIntLit {
+                real,
+                imag,
+                span,
+                ty,
+            } => {
+                if !self.mir_mode {
+                    self.unsupported("_Complex 字面量");
+                    return Operand::Int(0);
+                }
+                let inner = match ty {
+                    Type::Complex(q) => q.base.clone(),
+                    _ => {
+                        self.unsupported("_Complex 字面量类型异常");
+                        return Operand::Int(0);
+                    },
+                };
+                let cx = self.fresh_named_local("cx", ty, span);
+                let re_op = Operand::IntTy(*real, inner.clone());
+                let im_op = Operand::IntTy(*imag, inner.clone());
+                for (field, op) in [("__real__", re_op), ("__imag__", im_op)] {
+                    self.emit(Inst {
+                        dest: None,
+                        kind: InstKind::MemberStore {
+                            obj: Operand::Var(cx.clone()),
+                            obj_ty: ty.clone(),
+                            field: field.to_string(),
+                            src: op,
+                            ty: inner.clone(),
+                            is_volatile: false,
+                            is_arrow: false,
+                        },
+                        span: span.clone(),
+                    });
+                }
+                self.define(cx.clone());
+                Operand::Var(cx)
+            },
+            Expr::Real { e, span, ty } => {
+                if !self.mir_mode {
+                    self.unsupported("__real__/__imag__");
+                    return Operand::Int(0);
+                }
+                let src_ty = e.ty();
+                match &src_ty {
+                    Type::Complex(_) => {
+                        let obj = self.lower_expr(e);
+                        let dest = self.fresh("cxreal", ty.clone(), span);
+                        self.emit(Inst {
+                            dest: Some(dest.clone()),
+                            kind: InstKind::MemberLoad {
+                                obj,
+                                obj_ty: src_ty.clone(),
+                                field: "__real__".to_string(),
+                                ty: ty.clone(),
+                                is_volatile: false,
+                                is_arrow: false,
+                            },
+                            span: span.clone(),
+                        });
+                        self.define(dest.clone());
+                        Operand::Var(dest)
+                    },
+                    Type::Imaginary(_) => {
+                        let obj = self.lower_expr(e);
+                        let dest = self.fresh("czero", ty.clone(), span);
+                        self.emit(Inst {
+                            dest: Some(dest.clone()),
+                            kind: InstKind::Cast {
+                                ty: ty.clone(),
+                                e: Operand::Int(0),
+                            },
+                            span: span.clone(),
+                        });
+                        let _ = obj;
+                        self.define(dest.clone());
+                        Operand::Var(dest)
+                    },
+                    _ => {
+                        let obj = self.lower_expr(e);
+                        if src_ty == *ty {
+                            obj
+                        } else {
+                            let dest = self.fresh("cast", ty.clone(), span);
+                            self.emit(Inst {
+                                dest: Some(dest.clone()),
+                                kind: InstKind::Cast {
+                                    ty: ty.clone(),
+                                    e: obj,
+                                },
+                                span: span.clone(),
+                            });
+                            self.define(dest.clone());
+                            Operand::Var(dest)
+                        }
+                    },
+                }
+            },
+            Expr::Imag { e, span, ty } => {
+                if !self.mir_mode {
+                    self.unsupported("__real__/__imag__");
+                    return Operand::Int(0);
+                }
+                let src_ty = e.ty();
+                match &src_ty {
+                    Type::Complex(_) => {
+                        let obj = self.lower_expr(e);
+                        let dest = self.fresh("cximag", ty.clone(), span);
+                        self.emit(Inst {
+                            dest: Some(dest.clone()),
+                            kind: InstKind::MemberLoad {
+                                obj,
+                                obj_ty: src_ty.clone(),
+                                field: "__imag__".to_string(),
+                                ty: ty.clone(),
+                                is_volatile: false,
+                                is_arrow: false,
+                            },
+                            span: span.clone(),
+                        });
+                        self.define(dest.clone());
+                        Operand::Var(dest)
+                    },
+                    Type::Imaginary(_) => {
+                        let obj = self.lower_expr(e);
+                        if src_ty == *ty {
+                            obj
+                        } else {
+                            let dest = self.fresh("cast", ty.clone(), span);
+                            self.emit(Inst {
+                                dest: Some(dest.clone()),
+                                kind: InstKind::Cast {
+                                    ty: ty.clone(),
+                                    e: obj,
+                                },
+                                span: span.clone(),
+                            });
+                            self.define(dest.clone());
+                            Operand::Var(dest)
+                        }
+                    },
+                    _ => {
+                        let dest = self.fresh("czero", ty.clone(), span);
+                        self.emit(Inst {
+                            dest: Some(dest.clone()),
+                            kind: InstKind::Cast {
+                                ty: ty.clone(),
+                                e: Operand::Int(0),
+                            },
+                            span: span.clone(),
+                        });
+                        self.define(dest.clone());
+                        Operand::Var(dest)
+                    },
+                }
             },
             Expr::AsmExpr { data, span, ty } => {
                 let crate::ast::AsmPayload {

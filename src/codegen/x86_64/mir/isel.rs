@@ -2023,6 +2023,23 @@ fn lower_calls(mir: &mut MirFunction) {
                                 .with_call_group(group),
                             );
                         }
+                    } else if matches!(
+                        &ret_ty,
+                        Type::Complex(c) if matches!(c.base, Type::LongDouble)
+                    ) {
+                        if let Some(dst_addr) = dst {
+                            for disp in [0i64, 16] {
+                                out.push(
+                                    MirInst::new(
+                                        MirInstKind::X87StoreSt0 {
+                                            dst: MemOperand::new(dst_addr, None, disp, 16, false),
+                                        },
+                                        span.clone(),
+                                    )
+                                    .with_call_group(group),
+                                );
+                            }
+                        }
                     } else if ret_agg && !needs_sret {
                         if let Some(dst_addr) = dst {
                             let classes = crate::codegen::x86_64::Codegen::abi_classes(&ret_ty);

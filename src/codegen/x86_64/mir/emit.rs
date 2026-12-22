@@ -2101,6 +2101,21 @@ fn emit_function_body(
                 }
             },
             MirTerm::Ret { val, ret_ty } => {
+                if matches!(ret_ty, Type::Complex(c) if matches!(c.base, Type::LongDouble)) {
+                    if let Some(Value::Reg(r)) = val {
+                        let base = gp_of(*r).unwrap_or(RAX);
+                        emit_x87_mem_at(cg, X87Op::FldMem { width: 10 }, base, 16);
+                        emit_x87_mem_at(cg, X87Op::FldMem { width: 10 }, base, 0);
+                    }
+                    if layout.restore_blocks.contains(&bid) {
+                        emit_epilogue(cg, layout);
+                    }
+                    if mir.is_noreturn {
+                        emit_ud2(cg);
+                    }
+                    emit_ret(cg);
+                    continue;
+                }
                 if matches!(ret_ty, Type::LongDouble) {
                     if let Some(Value::Reg(r)) = val {
                         let base = gp_of(*r).unwrap_or(RAX);
