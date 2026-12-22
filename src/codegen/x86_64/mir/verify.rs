@@ -190,6 +190,29 @@ pub(crate) fn check(mir: &MirFunction, phase: &str) -> Result<(), String> {
                 MirInstKind::AluMem { mem, .. }
                 | MirInstKind::CmpSetMem { mem, .. }
                 | MirInstKind::CmovMem { mem, .. } => check_mem(mir, mem)?,
+                MirInstKind::X87Bin { dst, lhs, rhs, .. } => {
+                    check_mem(mir, dst)?;
+                    check_mem(mir, lhs)?;
+                    check_mem(mir, rhs)?;
+                },
+                MirInstKind::X87Un { dst, src, .. } => {
+                    check_mem(mir, dst)?;
+                    check_mem(mir, src)?;
+                },
+                MirInstKind::X87Cmp { lhs, rhs, .. } => {
+                    check_mem(mir, lhs)?;
+                    check_mem(mir, rhs)?;
+                },
+                MirInstKind::X87Cvt {
+                    dst, src, scratch, ..
+                } => {
+                    check_mem(mir, dst)?;
+                    check_mem(mir, src)?;
+                    if let Some(sc) = scratch {
+                        check_mem(mir, sc)?;
+                    }
+                },
+                MirInstKind::X87StoreSt0 { dst } => check_mem(mir, dst)?,
                 MirInstKind::SpillLoad { slot, .. } | MirInstKind::SpillStore { slot, .. } => {
                     // Spill slots are validated after allocation; before RA
                     // they must not exist (they are inserted by frame rewriting).

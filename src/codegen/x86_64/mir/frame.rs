@@ -1181,6 +1181,32 @@ fn rewrite_spills(
                 SpillStore { src, .. } => {
                     *src = remap_value(src, &alloc.locs, &use_scratch);
                 },
+                X87Bin { dst, lhs, rhs, .. } => {
+                    dst.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
+                    lhs.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
+                    rhs.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
+                },
+                X87Un { dst, src, .. } => {
+                    dst.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
+                    src.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
+                },
+                X87Cmp { dst, lhs, rhs, .. } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                    lhs.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
+                    rhs.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
+                },
+                X87Cvt {
+                    dst, src, scratch, ..
+                } => {
+                    dst.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
+                    src.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
+                    if let Some(sc) = scratch.as_mut() {
+                        sc.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
+                    }
+                },
+                X87StoreSt0 { dst } => {
+                    dst.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
+                },
                 Nop => {},
             }
             new_insts.extend(pre);

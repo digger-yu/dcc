@@ -304,6 +304,30 @@ pub(crate) fn inst_uses_defs_kind(kind: &MirInstKind) -> (Vec<Reg>, Vec<Reg>) {
         StoreOutgoing { src, .. } => {
             push_value_reg(src, &mut uses);
         },
+        X87Bin { dst, lhs, rhs, .. } => {
+            uses.extend(dst.regs());
+            uses.extend(lhs.regs());
+            uses.extend(rhs.regs());
+        },
+        X87Un { dst, src, .. } => {
+            uses.extend(dst.regs());
+            uses.extend(src.regs());
+        },
+        X87Cmp { dst, lhs, rhs, .. } => {
+            uses.extend(lhs.regs());
+            uses.extend(rhs.regs());
+            defs.push(*dst);
+        },
+        X87Cvt {
+            dst, src, scratch, ..
+        } => {
+            uses.extend(dst.regs());
+            uses.extend(src.regs());
+            if let Some(sc) = scratch {
+                uses.extend(sc.regs());
+            }
+        },
+        X87StoreSt0 { dst } => uses.extend(dst.regs()),
         SpillLoad { dst, .. } => defs.push(*dst),
         SpillStore { src, .. } => push_value_reg(src, &mut uses),
         Nop => {},

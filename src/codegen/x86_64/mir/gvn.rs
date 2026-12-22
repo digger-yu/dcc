@@ -789,6 +789,29 @@ fn rename_uses_in_kind(kind: &mut MirInstKind, map: &mut dyn FnMut(&mut Reg)) {
                 r(i, map);
             }
         },
+        X87Bin { dst, lhs, rhs, .. } => {
+            addr_core(&mut dst.base, &mut dst.index, map);
+            addr_core(&mut lhs.base, &mut lhs.index, map);
+            addr_core(&mut rhs.base, &mut rhs.index, map);
+        },
+        X87Un { dst, src, .. } => {
+            addr_core(&mut dst.base, &mut dst.index, map);
+            addr_core(&mut src.base, &mut src.index, map);
+        },
+        X87Cmp { lhs, rhs, .. } => {
+            addr_core(&mut lhs.base, &mut lhs.index, map);
+            addr_core(&mut rhs.base, &mut rhs.index, map);
+        },
+        X87Cvt {
+            dst, src, scratch, ..
+        } => {
+            addr_core(&mut dst.base, &mut dst.index, map);
+            addr_core(&mut src.base, &mut src.index, map);
+            if let Some(sc) = scratch.as_mut() {
+                addr_core(&mut sc.base, &mut sc.index, map);
+            }
+        },
+        X87StoreSt0 { dst } => addr_core(&mut dst.base, &mut dst.index, map),
     }
 }
 

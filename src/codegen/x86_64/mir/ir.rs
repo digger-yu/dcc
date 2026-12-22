@@ -389,6 +389,42 @@ pub struct CvtType {
     pub is_float: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum X87BinKind {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum X87UnKind {
+    Neg,
+    Abs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum X87CmpKind {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum X87CvtKind {
+    FromF32,
+    FromF64,
+    FromI64,
+    FromU64,
+    ToF32,
+    ToF64,
+    ToI64,
+    ToU64,
+}
+
 #[derive(Clone, Debug)]
 pub enum MirInstKind {
     /// Register/value move.  `width` is the destination width; narrow moves
@@ -577,6 +613,37 @@ pub enum MirInstKind {
         src: Value,
         from: CvtType,
         to: CvtType,
+    },
+    /// x87 memory-to-memory long double binary arithmetic.
+    X87Bin {
+        op: X87BinKind,
+        dst: MemOperand,
+        lhs: MemOperand,
+        rhs: MemOperand,
+    },
+    /// x87 long double unary operations.
+    X87Un {
+        op: X87UnKind,
+        dst: MemOperand,
+        src: MemOperand,
+    },
+    /// x87 long double comparison producing a 0/1 GP result.
+    X87Cmp {
+        dst: Reg,
+        op: X87CmpKind,
+        lhs: MemOperand,
+        rhs: MemOperand,
+    },
+    /// x87 scalar <-> long double conversion through memory.
+    X87Cvt {
+        kind: X87CvtKind,
+        dst: MemOperand,
+        src: MemOperand,
+        scratch: Option<MemOperand>,
+    },
+    /// Store the x87 st(0) result of a call into a long double slot.
+    X87StoreSt0 {
+        dst: MemOperand,
     },
     /// Conditional move with an explicit truthiness condition (0 = else).
     Cmov {
@@ -1024,6 +1091,7 @@ impl MirInstKind {
                 | SetRdxSign { .. }
                 | CallRaw { .. }
                 | Call { .. }
+                | X87Cmp { .. }
         );
         let side_effect = matches!(
             self,
@@ -1038,6 +1106,11 @@ impl MirInstKind {
                 | Call { .. }
                 | Load { .. }
                 | SpillLoad { .. }
+                | X87Bin { .. }
+                | X87Un { .. }
+                | X87Cmp { .. }
+                | X87Cvt { .. }
+                | X87StoreSt0 { .. }
         );
         let pure = matches!(
             self,
@@ -1276,6 +1349,30 @@ pub(crate) fn map_regs_in_kind(kind: &mut MirInstKind, map: &mut dyn FnMut(&mut 
                 r(i, map);
             }
         },
+        X87Bin { dst, lhs, rhs, .. } => {
+            dst.map_regs(map);
+            lhs.map_regs(map);
+            rhs.map_regs(map);
+        },
+        X87Un { dst, src, .. } => {
+            dst.map_regs(map);
+            src.map_regs(map);
+        },
+        X87Cmp { dst, lhs, rhs, .. } => {
+            r(dst, map);
+            lhs.map_regs(map);
+            rhs.map_regs(map);
+        },
+        X87Cvt {
+            dst, src, scratch, ..
+        } => {
+            dst.map_regs(map);
+            src.map_regs(map);
+            if let Some(sc) = scratch.as_mut() {
+                sc.map_regs(map);
+            }
+        },
+        X87StoreSt0 { dst } => dst.map_regs(map),
         StoreOutgoing { src, .. } => v(src, map),
         SpillLoad { dst, .. } => r(dst, map),
         SpillStore { src, .. } => v(src, map),
@@ -1470,6 +1567,29 @@ pub(crate) fn map_use_regs_in_kind(
                 }
             }
         },
+        X87Bin { dst, lhs, rhs, .. } => {
+            addr(&mut dst.base, &mut dst.index, max_width, map);
+            addr(&mut lhs.base, &mut lhs.index, max_width, map);
+            addr(&mut rhs.base, &mut rhs.index, max_width, map);
+        },
+        X87Un { dst, src, .. } => {
+            addr(&mut dst.base, &mut dst.index, max_width, map);
+            addr(&mut src.base, &mut src.index, max_width, map);
+        },
+        X87Cmp { lhs, rhs, .. } => {
+            addr(&mut lhs.base, &mut lhs.index, max_width, map);
+            addr(&mut rhs.base, &mut rhs.index, max_width, map);
+        },
+        X87Cvt {
+            dst, src, scratch, ..
+        } => {
+            addr(&mut dst.base, &mut dst.index, max_width, map);
+            addr(&mut src.base, &mut src.index, max_width, map);
+            if let Some(sc) = scratch.as_mut() {
+                addr(&mut sc.base, &mut sc.index, max_width, map);
+            }
+        },
+        X87StoreSt0 { dst } => addr(&mut dst.base, &mut dst.index, max_width, map),
         StoreOutgoing { src, width, .. } | SpillStore { src, width, .. } => {
             if *width <= max_width {
                 v(src, map);
@@ -1510,7 +1630,8 @@ pub(crate) fn visit_def_regs(kind: &MirInstKind, f: &mut dyn FnMut(Reg)) {
         | Cmov { dst, .. }
         | CmovCmp { dst, .. }
         | Select { dst, .. }
-        | SpillLoad { dst, .. } => f(*dst),
+        | SpillLoad { dst, .. }
+        | X87Cmp { dst, .. } => f(*dst),
         OverflowOp {
             result, overflow, ..
         } => {
@@ -1541,6 +1662,10 @@ pub(crate) fn visit_def_regs(kind: &MirInstKind, f: &mut dyn FnMut(Reg)) {
         | Fence
         | Prefetch { .. }
         | Trap { .. }
+        | X87Bin { .. }
+        | X87Un { .. }
+        | X87Cvt { .. }
+        | X87StoreSt0 { .. }
         | Nop => {},
     }
 }

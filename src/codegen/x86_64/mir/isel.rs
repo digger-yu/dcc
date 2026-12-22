@@ -2011,7 +2011,19 @@ fn lower_calls(mir: &mut MirFunction) {
                         )
                         .with_call_group(group),
                     );
-                    if ret_agg && !needs_sret {
+                    if matches!(ret_ty, Type::LongDouble) {
+                        if let Some(dst_addr) = dst {
+                            out.push(
+                                MirInst::new(
+                                    MirInstKind::X87StoreSt0 {
+                                        dst: MemOperand::new(dst_addr, None, 0, 16, false),
+                                    },
+                                    span.clone(),
+                                )
+                                .with_call_group(group),
+                            );
+                        }
+                    } else if ret_agg && !needs_sret {
                         if let Some(dst_addr) = dst {
                             let classes = crate::codegen::x86_64::Codegen::abi_classes(&ret_ty);
                             let size = ret_ty.size() as i64;

@@ -364,6 +364,44 @@ fn fmt_kind(k: &MirInstKind, locs: Option<&[AllocLoc]>) -> String {
             args,
             clobbers.len()
         ),
+        MirInstKind::X87Bin { op, dst, lhs, rhs } => format!(
+            "x87bin.{:?}({}, {}, {})",
+            op,
+            mem(dst.base, dst.index, dst.disp, locs),
+            mem(lhs.base, lhs.index, lhs.disp, locs),
+            mem(rhs.base, rhs.index, rhs.disp, locs)
+        ),
+        MirInstKind::X87Un { op, dst, src } => format!(
+            "x87un.{:?}({}, {})",
+            op,
+            mem(dst.base, dst.index, dst.disp, locs),
+            mem(src.base, src.index, src.disp, locs)
+        ),
+        MirInstKind::X87Cmp { dst, op, lhs, rhs } => format!(
+            "x87cmp.{:?}({}, {} -> {})",
+            op,
+            mem(lhs.base, lhs.index, lhs.disp, locs),
+            mem(rhs.base, rhs.index, rhs.disp, locs),
+            reg(*dst, locs)
+        ),
+        MirInstKind::X87Cvt {
+            kind,
+            dst,
+            src,
+            scratch,
+        } => format!(
+            "x87cvt.{:?}({}, {}{})",
+            kind,
+            mem(src.base, src.index, src.disp, locs),
+            mem(dst.base, dst.index, dst.disp, locs),
+            scratch
+                .as_ref()
+                .map(|sc| format!(", {}", mem(sc.base, sc.index, sc.disp, locs)))
+                .unwrap_or_default()
+        ),
+        MirInstKind::X87StoreSt0 { dst } => {
+            format!("x87store_st0({})", mem(dst.base, dst.index, dst.disp, locs))
+        },
         MirInstKind::StoreOutgoing {
             offset, src, width, ..
         } => {

@@ -9,6 +9,7 @@ use crate::ast::{BlockItem, Decl, FuncDecl, Program, Stmt, Type};
 use crate::codegen::x86_64::codegen::{AbiClass, DebugVarLoc, JumpKind};
 use crate::codegen::x86_64::eh_tables::FuncCfi;
 use crate::codegen::x86_64::insn::Insn;
+use crate::codegen::x86_64::opcode::{MemOperand as OpcodeMemOperand, X86_64Opcode, X87Op};
 use crate::codegen::x86_64::Codegen;
 use crate::location::{Location, RegBank, RegId};
 use std::sync::Arc;
@@ -194,6 +195,170 @@ fn emit_mov_xmm_rr(cg: &mut Codegen, dst: u8, src: u8, width: u8) {
     push_rex(&mut out, false, dst, 0, src, false);
     out.extend_from_slice(&[0x0F, 0x10, modrm_reg(dst, src)]);
     emit(cg, &out);
+}
+
+fn emit_x87_fixed(cg: &mut Codegen, escap: u8, modrm: u8) {
+    cg.emit_insn(&Insn::new(
+        X86_64Opcode::X87 {
+            op: X87Op::Fixed { escap, modrm },
+            mem: None,
+        },
+        &[],
+    ));
+}
+
+fn emit_x87_mem_at(cg: &mut Codegen, op: X87Op, base: u8, disp: i64) {
+    cg.emit_insn(&Insn::new(
+        X86_64Opcode::X87 {
+            op,
+            mem: Some(OpcodeMemOperand {
+                disp: disp as i32,
+                base: Some(base),
+                index: None,
+                seg: None,
+            }),
+        },
+        &[],
+    ));
+}
+
+fn emit_x87_mem_op(cg: &mut Codegen, op: X87Op, m: &MemOperand) {
+    let base = gp_of(m.base).unwrap_or(RSP);
+    emit_x87_mem_at(cg, op, base, m.disp);
+}
+
+fn emit_x87_fcw(cg: &mut Codegen, store: bool, base: u8, disp: i64) {
+    emit_x87_mem_at(cg, X87Op::FcwMem { store }, base, disp);
+}
+
+fn emit_x87_fld_ld(cg: &mut Codegen, m: &MemOperand) {
+    emit_x87_mem_op(cg, X87Op::FldMem { width: 10 }, m);
+}
+
+fn emit_x87_fstp_ld(cg: &mut Codegen, m: &MemOperand) {
+    emit_x87_mem_op(cg, X87Op::FstpMem { width: 10 }, m);
+}
+
+fn emit_and_reg32(cg: &mut Codegen, dst: u8, src: u8) {
+    let mut out = Vec::new();
+    push_rex(&mut out, false, src, 0, dst, false);
+    out.push(0x21);
+    out.push(modrm_reg(src, dst));
+    emit(cg, &out);
+}
+
+fn emit_x87_cmp_set(cg: &mut Codegen, dst: Reg, op: X87CmpKind) {
+    let Some(d) = gp_of(dst) else { return };
+    let (cc_main, need_np, invert) = match op {
+        X87CmpKind::Gt => (Cc::A, false, false),
+        X87CmpKind::Ge => (Cc::Ae, false, false),
+        X87CmpKind::Lt => (Cc::B, true, false),
+        X87CmpKind::Le => (Cc::Be, true, false),
+        X87CmpKind::Eq => (Cc::E, true, false),
+        X87CmpKind::Ne => (Cc::E, true, true),
+    };
+    emit_setcc(cg, cc_main, dst);
+    if need_np {
+        let scratch = Reg::Phys(PhysReg::gp(10));
+        emit_setcc(cg, Cc::Np, scratch);
+        emit_and_reg32(cg, d, 10);
+    }
+    if invert {
+        emit_alu_imm(cg, AluOp::Xor, d, 1, 4);
+    }
+}
+
+fn emit_x87_cvt(
+    cg: &mut Codegen,
+    kind: X87CvtKind,
+    dst: &MemOperand,
+    src: &MemOperand,
+    scratch: Option<&MemOperand>,
+) {
+    match kind {
+        X87CvtKind::FromF32 => {
+            emit_x87_mem_op(cg, X87Op::FldMem { width: 4 }, src);
+            emit_x87_fstp_ld(cg, dst);
+        },
+        X87CvtKind::FromF64 => {
+            emit_x87_mem_op(cg, X87Op::FldMem { width: 8 }, src);
+            emit_x87_fstp_ld(cg, dst);
+        },
+        X87CvtKind::FromI64 => {
+            emit_x87_mem_op(cg, X87Op::FildMem { width: 8 }, src);
+            emit_x87_fstp_ld(cg, dst);
+        },
+        X87CvtKind::FromU64 => {
+            emit_load(cg, Reg::Phys(PhysReg::gp(10)), src.base, None, src.disp, 8, false);
+            emit_test_self(cg, Reg::Phys(PhysReg::gp(10)), 8);
+            let pos = cg.fresh_label();
+            let done = cg.fresh_label();
+            emit_jcc(cg, Cc::Ns, &pos);
+            emit_x87_mem_op(cg, X87Op::FildMem { width: 8 }, src);
+            cg.emit_x87_float_imm(
+                crate::ast::FloatConst::LongDouble(crate::float80::from_i128(1i128 << 64)),
+                &Type::LongDouble,
+            );
+            emit_x87_fixed(cg, 0xDE, 0xC1);
+            emit_x87_fstp_ld(cg, dst);
+            cg.jmp_rel32(&done, JumpKind::Jmp);
+            cg.label(&pos);
+            emit_x87_mem_op(cg, X87Op::FildMem { width: 8 }, src);
+            emit_x87_fstp_ld(cg, dst);
+            cg.label(&done);
+        },
+        X87CvtKind::ToF32 => {
+            emit_x87_fld_ld(cg, src);
+            emit_x87_mem_op(cg, X87Op::FstpMem { width: 4 }, dst);
+        },
+        X87CvtKind::ToF64 => {
+            emit_x87_fld_ld(cg, src);
+            emit_x87_mem_op(cg, X87Op::FstpMem { width: 8 }, dst);
+        },
+        X87CvtKind::ToI64 | X87CvtKind::ToU64 => {
+            let Some(sc) = scratch else { return };
+            let sbase = gp_of(sc.base).unwrap_or(RSP);
+            emit_x87_fcw(cg, true, sbase, sc.disp);
+            emit_store(
+                cg,
+                Reg::Phys(PhysReg::gp(sbase)),
+                None,
+                sc.disp + 16,
+                &Value::Imm(0x0F3F),
+                2,
+            );
+            emit_x87_fcw(cg, false, sbase, sc.disp + 16);
+            emit_x87_fld_ld(cg, src);
+            emit_x87_mem_op(cg, X87Op::FistpMem { width: 8 }, dst);
+            emit_x87_fcw(cg, false, sbase, sc.disp);
+            if matches!(kind, X87CvtKind::ToU64) {
+                emit_load(cg, Reg::Phys(PhysReg::gp(10)), dst.base, None, dst.disp, 8, false);
+                emit_test_self(cg, Reg::Phys(PhysReg::gp(10)), 8);
+                let done = cg.fresh_label();
+                emit_jcc(cg, Cc::Ns, &done);
+                emit_x87_fcw(cg, false, sbase, sc.disp + 16);
+                emit_x87_fld_ld(cg, src);
+                cg.emit_x87_float_imm(
+                    crate::ast::FloatConst::LongDouble(crate::float80::from_i128(1i128 << 63)),
+                    &Type::LongDouble,
+                );
+                emit_x87_fixed(cg, 0xDE, 0xE9);
+                emit_x87_mem_op(cg, X87Op::FistpMem { width: 8 }, dst);
+                emit_x87_fcw(cg, false, sbase, sc.disp);
+                emit_load(cg, Reg::Phys(PhysReg::gp(10)), dst.base, None, dst.disp, 8, false);
+                emit(cg, &[0x49, 0x0F, 0xBA, 0xEA, 0x3F]);
+                emit_store(
+                    cg,
+                    dst.base,
+                    None,
+                    dst.disp,
+                    &Value::Reg(Reg::Phys(PhysReg::gp(10))),
+                    8,
+                );
+                cg.label(&done);
+            }
+        },
+    }
 }
 
 fn emit_load(
@@ -1936,6 +2101,20 @@ fn emit_function_body(
                 }
             },
             MirTerm::Ret { val, ret_ty } => {
+                if matches!(ret_ty, Type::LongDouble) {
+                    if let Some(Value::Reg(r)) = val {
+                        let base = gp_of(*r).unwrap_or(RAX);
+                        emit_x87_mem_at(cg, X87Op::FldMem { width: 10 }, base, 0);
+                    }
+                    if layout.restore_blocks.contains(&bid) {
+                        emit_epilogue(cg, layout);
+                    }
+                    if mir.is_noreturn {
+                        emit_ud2(cg);
+                    }
+                    emit_ret(cg);
+                    continue;
+                }
                 if (lower::aggregate_ty(ret_ty) || lower::is_128_ty(ret_ty))
                     && !Codegen::needs_memory_return(ret_ty)
                 {
@@ -2275,6 +2454,42 @@ fn emit_inst(
         FloatAbs { dst, width } => emit_float_abs(cg, *dst, *width),
         FloatRound { dst, width, mode } => emit_float_round(cg, *dst, *width, *mode),
         Convert { dst, src, from, to } => emit_convert(cg, *dst, src, *from, *to),
+        X87Bin { op, dst, lhs, rhs } => {
+            emit_x87_fld_ld(cg, lhs);
+            emit_x87_fld_ld(cg, rhs);
+            let (escap, modrm) = match op {
+                X87BinKind::Add => (0xDE, 0xC1),
+                X87BinKind::Sub => (0xDE, 0xE9),
+                X87BinKind::Mul => (0xDE, 0xC9),
+                X87BinKind::Div => (0xDE, 0xF9),
+            };
+            emit_x87_fixed(cg, escap, modrm);
+            emit_x87_fstp_ld(cg, dst);
+        },
+        X87Un { op, dst, src } => {
+            emit_x87_fld_ld(cg, src);
+            match op {
+                X87UnKind::Neg => emit_x87_fixed(cg, 0xD9, 0xE0),
+                X87UnKind::Abs => emit_x87_fixed(cg, 0xD9, 0xE1),
+            }
+            emit_x87_fstp_ld(cg, dst);
+        },
+        X87Cmp { dst, op, lhs, rhs } => {
+            emit_x87_fld_ld(cg, rhs);
+            emit_x87_fld_ld(cg, lhs);
+            let signaling =
+                matches!(op, X87CmpKind::Lt | X87CmpKind::Le | X87CmpKind::Gt | X87CmpKind::Ge);
+            emit_x87_fixed(cg, 0xDF, if signaling { 0xF1 } else { 0xE9 });
+            emit_x87_fixed(cg, 0xDD, 0xD8);
+            emit_x87_cmp_set(cg, *dst, *op);
+        },
+        X87Cvt {
+            kind,
+            dst,
+            src,
+            scratch,
+        } => emit_x87_cvt(cg, *kind, dst, src, scratch.as_ref()),
+        X87StoreSt0 { dst } => emit_x87_fstp_ld(cg, dst),
         Cmov {
             dst,
             cond,

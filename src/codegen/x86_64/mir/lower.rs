@@ -8,7 +8,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{ArraySize, BinOp, Expr, FuncDecl, Program, QualType, TyBox, Type, UnOp};
+use crate::ast::{
+    ArraySize, BinOp, Expr, FloatConst, FuncDecl, Program, QualType, TyBox, Type, UnOp,
+};
 use crate::codegen::x86_64::codegen::AbiClass;
 use crate::diagnostics::Span;
 use crate::ssa::ir::{
@@ -144,7 +146,10 @@ fn deref_ty(ty: &Type) -> &Type {
 }
 
 pub(super) fn aggregate_ty(ty: &Type) -> bool {
-    matches!(ty, Type::Array(..) | Type::Struct(..) | Type::Union(..) | Type::Vector(..))
+    matches!(
+        ty,
+        Type::Array(..) | Type::Struct(..) | Type::Union(..) | Type::Vector(..) | Type::LongDouble
+    )
 }
 
 pub(super) fn is_128_ty(ty: &Type) -> bool {
@@ -804,9 +809,18 @@ impl<'a> Lowerer<'a> {
         // `_Bool` is a value-normalising conversion (v != 0), not a width
         // conversion. Leave the source in its own type and let coerce_value
         // perform the normalisation.
+        let expected_raw = expected;
         let expected = expected.filter(|s| !s.is_bool);
         match op {
             Operand::Var(v) => {
+                if matches!(v.ty, Type::LongDouble) {
+                    if let Some(exp) = expected_raw {
+                        let base = v.base.clone();
+                        let ty = v.ty.clone();
+                        let addr = self.object_addr_for_base(&base, &ty, span)?;
+                        return self.ld_addr_to_scalar_value(addr, exp, span);
+                    }
+                }
                 if matches!(v.ty, Type::Array(_, _)) && !self.var_has_vreg(v) {
                     // Arrays decay to the address of their backing object,
                     // including synthetic aggregate temporaries such as a
@@ -838,6 +852,7 @@ impl<'a> Lowerer<'a> {
                         | Type::Struct(_, _, _, _, _)
                         | Type::Union(_, _, _, _, _)
                         | Type::Vector(_, _)
+                        | Type::LongDouble
                 ) {
                     let base = v.base.clone();
                     let ty = v.ty.clone();
@@ -933,6 +948,11 @@ impl<'a> Lowerer<'a> {
                 }
             },
             Operand::Float(c, ty) => {
+                if matches!(ty, Type::LongDouble) {
+                    let exp = expected_raw?;
+                    let addr = self.write_ld_const(*c, span)?;
+                    return self.ld_addr_to_scalar_value(addr, exp, span);
+                }
                 let own = scalar_of(ty)?;
                 if !own.is_float {
                     return None;
@@ -976,9 +996,20 @@ impl<'a> Lowerer<'a> {
             },
             Operand::SymAddr(name, ty) => {
                 if self.is_local_name(name) {
+                    if matches!(ty, Type::LongDouble) {
+                        if let Some(exp) = expected_raw {
+                            let slot = self.local_slot_for_ty(name, ty)?;
+                            let addr = self.frame_addr(slot, span);
+                            return self.ld_addr_to_scalar_value(addr, exp, span);
+                        }
+                    }
                     if matches!(
                         ty,
-                        Type::Array(..) | Type::Struct(..) | Type::Union(..) | Type::Vector(..)
+                        Type::Array(..)
+                            | Type::Struct(..)
+                            | Type::Union(..)
+                            | Type::Vector(..)
+                            | Type::LongDouble
                     ) {
                         let slot = self.local_slot_for_ty(name, ty)?;
                         return Some(Value::Reg(self.frame_addr(slot, span)));
@@ -1023,7 +1054,18 @@ impl<'a> Lowerer<'a> {
                 if matches!(ty, Type::Func(..)) || matches!(ty, Type::Array(_, _)) {
                     let r = self.sym_addr(name, matches!(ty, Type::Func(..)), span);
                     Some(Value::Reg(r))
-                } else if matches!(ty, Type::Struct(..) | Type::Union(..) | Type::Vector(..)) {
+                } else if matches!(ty, Type::LongDouble) {
+                    if let Some(exp) = expected_raw {
+                        let addr = self.sym_addr(name, false, span);
+                        self.ld_addr_to_scalar_value(addr, exp, span)
+                    } else {
+                        let r = self.sym_addr(name, false, span);
+                        Some(Value::Reg(r))
+                    }
+                } else if matches!(
+                    ty,
+                    Type::Struct(..) | Type::Union(..) | Type::Vector(..) | Type::LongDouble
+                ) {
                     let r = self.sym_addr(name, false, span);
                     Some(Value::Reg(r))
                 } else {
@@ -1073,6 +1115,10 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_value_for_type(&mut self, op: &Operand, ty: &Type, span: &Span) -> Option<Value> {
+        if matches!(ty, Type::LongDouble) {
+            let addr = self.long_double_value_addr(op, span)?;
+            return Some(Value::Reg(addr));
+        }
         if let Some(sc) = scalar_of(ty) {
             // Returning/casting a 128-bit value into a scalar target truncates
             // to the low part (SysV returns __int128 in rax:rdx, so the low
@@ -1373,7 +1419,11 @@ impl<'a> Lowerer<'a> {
             Operand::SymAddr(n, ty) if self.is_local_name(n) => {
                 if matches!(
                     ty,
-                    Type::Array(..) | Type::Struct(..) | Type::Union(..) | Type::Vector(..)
+                    Type::Array(..)
+                        | Type::Struct(..)
+                        | Type::Union(..)
+                        | Type::Vector(..)
+                        | Type::LongDouble
                 ) {
                     let slot = self.local_slot_for_ty(n, ty)?;
                     Some(self.frame_addr(slot, span))
@@ -1410,6 +1460,7 @@ impl<'a> Lowerer<'a> {
                         | Type::Struct(..)
                         | Type::Union(..)
                         | Type::Vector(..)
+                        | Type::LongDouble
                 ) =>
             {
                 Some(self.sym_addr(n, matches!(ty, Type::Func(..)), span))
@@ -1990,7 +2041,11 @@ impl<'a> Lowerer<'a> {
     }
 
     fn emit_ld_complex_truth(&mut self, op: &Operand, ty: &Type, span: &Span) -> Option<Reg> {
-        let addr = self.truth_mem_addr(op, ty, span)?;
+        let addr = match self.truth_mem_addr(op, ty, span) {
+            Some(a) => a,
+            None if matches!(ty, Type::LongDouble) => self.long_double_value_addr(op, span)?,
+            None => return None,
+        };
         match ty {
             Type::LongDouble => self.component_truth_at(addr, 0, ty, span),
             Type::Complex(elem) => {
@@ -7920,10 +7975,16 @@ impl<'a> Lowerer<'a> {
         for (i, a) in args.iter().enumerate() {
             let declared = param_tys.as_ref().and_then(|ps| ps.get(i));
             let ty = if forwarded_from_builtin {
+                let libm_ld = forwarded_is_libm
+                    && direct
+                        .as_deref()
+                        .and_then(crate::libm_builtins::result_type)
+                        .is_some_and(|t| matches!(t, Type::LongDouble));
+                let libm_default = if libm_ld { Type::LongDouble } else { Type::Double };
                 let mut t = ssa_arg_tys
                     .and_then(|tys| tys.get(i).cloned())
                     .or_else(|| self.operand_type_hint(a))
-                    .unwrap_or(if forwarded_is_libm { Type::Double } else { Type::Int });
+                    .unwrap_or(if forwarded_is_libm { libm_default } else { Type::Int });
                 if !forwarded_is_libm {
                     if let Type::Array(elem, _) = t {
                         t = Type::Ptr(elem);
@@ -8059,7 +8120,11 @@ impl<'a> Lowerer<'a> {
                     abi_gp += n8;
                     continue;
                 }
-                let addr = self.aggregate_operand_addr(a, &ty, span)?;
+                let addr = if matches!(ty, Type::LongDouble) {
+                    self.long_double_value_addr(a, span)?
+                } else {
+                    self.aggregate_operand_addr(a, &ty, span)?
+                };
                 lowered.push((Value::Reg(addr), ty.clone()));
                 continue;
             }
@@ -9113,19 +9178,464 @@ impl<'a> Lowerer<'a> {
         Some(())
     }
 
+    fn new_temp_slot_addr(&mut self, size: i64, align: u64, span: &Span) -> Reg {
+        let slot = self.mir.new_stack_slot(size, align, None);
+        self.frame_addr(slot, span)
+    }
+
+    fn ld_mem(base: Reg, disp: i64, width: u8) -> MemOperand {
+        MemOperand::new(base, None, disp, width, false)
+    }
+
+    fn write_ld_bits(&mut self, addr: Reg, bits: &[u8; 10], span: &Span) -> Option<()> {
+        let low = u64::from_le_bytes(bits[0..8].try_into().unwrap());
+        let high = u16::from_le_bytes([bits[8], bits[9]]) as i64;
+        let lo = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Mov {
+                dst: lo,
+                src: Value::Imm(low as i64),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Store {
+                base: addr,
+                index: None,
+                disp: 0,
+                src: Value::Reg(lo),
+                width: 8,
+            },
+            span,
+        );
+        let hi = self.tmp_reg(RegClass::Gp, 4);
+        self.emit(
+            MirInstKind::Mov {
+                dst: hi,
+                src: Value::Imm(high),
+                width: 4,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Store {
+                base: addr,
+                index: None,
+                disp: 8,
+                src: Value::Reg(hi),
+                width: 2,
+            },
+            span,
+        );
+        Some(())
+    }
+
+    fn write_ld_const(&mut self, c: FloatConst, span: &Span) -> Option<Reg> {
+        let addr = self.new_temp_slot_addr(16, 16, span);
+        let fc = c.coerce_to(&Type::LongDouble);
+        let FloatConst::LongDouble(bits) = fc else {
+            return None;
+        };
+        self.write_ld_bits(addr, &bits, span)?;
+        Some(addr)
+    }
+
+    fn write_ld_int_const(&mut self, v: i128, span: &Span) -> Option<Reg> {
+        let c = FloatConst::from_int(&Type::LongDouble, v);
+        let FloatConst::LongDouble(bits) = c else {
+            return None;
+        };
+        let addr = self.new_temp_slot_addr(16, 16, span);
+        self.write_ld_bits(addr, &bits, span)?;
+        Some(addr)
+    }
+
+    fn scalar_value_ld_addr(&mut self, v: Value, sc: Scalar, span: &Span) -> Option<Reg> {
+        let tmp = self.new_temp_slot_addr(16, 16, span);
+        if sc.is_float {
+            let r = match v {
+                Value::Reg(r) => r,
+                Value::Imm(x) => self.materialize_imm(x, sc, span),
+            };
+            self.emit(
+                MirInstKind::Store {
+                    base: tmp,
+                    index: None,
+                    disp: 0,
+                    src: Value::Reg(r),
+                    width: sc.width,
+                },
+                span,
+            );
+            let kind = if sc.width == 4 {
+                X87CvtKind::FromF32
+            } else {
+                X87CvtKind::FromF64
+            };
+            self.emit(
+                MirInstKind::X87Cvt {
+                    kind,
+                    dst: Self::ld_mem(tmp, 0, 16),
+                    src: Self::ld_mem(tmp, 0, sc.width),
+                    scratch: None,
+                },
+                span,
+            );
+            return Some(tmp);
+        }
+        let wide = Scalar {
+            is_float: false,
+            width: 8,
+            signed: sc.signed,
+            is_bool: false,
+        };
+        let wv = match v {
+            Value::Imm(x) => {
+                let val = norm_imm(x as i128, wide);
+                Value::Reg(self.materialize_imm(val, wide, span))
+            },
+            Value::Reg(_) => self.convert_value(v, sc, wide, span)?,
+        };
+        let wreg = match wv {
+            Value::Reg(r) => r,
+            Value::Imm(x) => self.materialize_imm(x, wide, span),
+        };
+        self.emit(
+            MirInstKind::Store {
+                base: tmp,
+                index: None,
+                disp: 0,
+                src: Value::Reg(wreg),
+                width: 8,
+            },
+            span,
+        );
+        let kind = if sc.width == 8 && !sc.signed {
+            X87CvtKind::FromU64
+        } else {
+            X87CvtKind::FromI64
+        };
+        self.emit(
+            MirInstKind::X87Cvt {
+                kind,
+                dst: Self::ld_mem(tmp, 0, 16),
+                src: Self::ld_mem(tmp, 0, 8),
+                scratch: None,
+            },
+            span,
+        );
+        Some(tmp)
+    }
+
+    fn long_double_value_addr(&mut self, op: &Operand, span: &Span) -> Option<Reg> {
+        match op {
+            Operand::Float(c, _) => return self.write_ld_const(*c, span),
+            Operand::Int(v) => return self.write_ld_int_const(*v, span),
+            Operand::IntTy(v, _) => return self.write_ld_int_const(*v, span),
+            Operand::Var(v) if matches!(v.ty, Type::LongDouble) => {
+                return self.aggregate_operand_addr(op, &v.ty, span);
+            },
+            Operand::SymAddr(name, ty) if matches!(ty, Type::LongDouble) => {
+                if self.is_local_name(name) {
+                    let slot = self.local_slot_for_ty(name, ty)?;
+                    return Some(self.frame_addr(slot, span));
+                }
+                return Some(self.sym_addr(name, false, span));
+            },
+            _ => {},
+        }
+        let src_ty = operand_type(op)
+            .or_else(|| self.operand_type_hint(op))
+            .unwrap_or(Type::Int);
+        if is_128_ty(&src_ty) {
+            return None;
+        }
+        let sc = scalar_of(&src_ty)?;
+        let v = self.lower_value_for_type(op, &src_ty, span)?;
+        self.scalar_value_ld_addr(v, sc, span)
+    }
+
+    fn ld_addr_to_scalar_value(&mut self, addr: Reg, to: Scalar, span: &Span) -> Option<Value> {
+        if to.is_bool {
+            let truth = self.component_truth_at(addr, 0, &Type::LongDouble, span)?;
+            return Some(Value::Reg(truth));
+        }
+        let tmp = self.new_temp_slot_addr(16, 16, span);
+        let (kind, dwidth, scratch) = if to.is_float {
+            let k = if to.width == 4 {
+                X87CvtKind::ToF32
+            } else {
+                X87CvtKind::ToF64
+            };
+            (k, if to.width == 4 { 4u8 } else { 8u8 }, None)
+        } else {
+            let k = if to.width == 8 && !to.signed {
+                X87CvtKind::ToU64
+            } else {
+                X87CvtKind::ToI64
+            };
+            let saddr = self.new_temp_slot_addr(48, 16, span);
+            (k, 8u8, Some(Self::ld_mem(saddr, 0, 16)))
+        };
+        self.emit(
+            MirInstKind::X87Cvt {
+                kind,
+                dst: Self::ld_mem(tmp, 0, dwidth),
+                src: Self::ld_mem(addr, 0, 16),
+                scratch,
+            },
+            span,
+        );
+        let class = if to.is_float { RegClass::Xmm } else { RegClass::Gp };
+        let out = self.tmp_reg(class, to.width);
+        self.emit(
+            MirInstKind::Load {
+                dst: out,
+                base: tmp,
+                index: None,
+                disp: 0,
+                width: to.width,
+                signed: !to.is_float && to.signed,
+            },
+            span,
+        );
+        Some(Value::Reg(out))
+    }
+
+    fn long_double_to_scalar_to_reg(
+        &mut self,
+        dst: Reg,
+        ty: &Type,
+        addr: Reg,
+        span: &Span,
+    ) -> Option<()> {
+        let sc = scalar_of(ty)?;
+        let v = self.ld_addr_to_scalar_value(addr, sc, span)?;
+        match v {
+            Value::Reg(r) => {
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: Value::Reg(r),
+                        width: sc.width.max(1),
+                    },
+                    span,
+                );
+            },
+            Value::Imm(x) => {
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: Value::Imm(x),
+                        width: sc.width.max(4),
+                    },
+                    span,
+                );
+            },
+        }
+        Some(())
+    }
+
+    fn lower_long_double_bin_inst(
+        &mut self,
+        dest: &SsaVar,
+        op: BinOp,
+        l: &Operand,
+        r: &Operand,
+        span: &Span,
+    ) -> Option<()> {
+        if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::EqEq | BinOp::Ne) {
+            let la = self.long_double_value_addr(l, span)?;
+            let ra = self.long_double_value_addr(r, span)?;
+            let dst = self.dest_vreg(dest)?;
+            let cop = match op {
+                BinOp::Lt => X87CmpKind::Lt,
+                BinOp::Le => X87CmpKind::Le,
+                BinOp::Gt => X87CmpKind::Gt,
+                BinOp::Ge => X87CmpKind::Ge,
+                BinOp::EqEq => X87CmpKind::Eq,
+                BinOp::Ne => X87CmpKind::Ne,
+                _ => unreachable!(),
+            };
+            self.emit(
+                MirInstKind::X87Cmp {
+                    dst,
+                    op: cop,
+                    lhs: Self::ld_mem(la, 0, 16),
+                    rhs: Self::ld_mem(ra, 0, 16),
+                },
+                span,
+            );
+            return Some(());
+        }
+        let is_ld_dest = matches!(dest.ty, Type::LongDouble);
+        let copy_shape = op == BinOp::Add
+            && (matches!(r, Operand::Int(0))
+                || (matches!(r, Operand::Float(c, _) if c.is_zero())
+                    && matches!(l, Operand::Float(..))));
+        if copy_shape {
+            let la = self.long_double_value_addr(l, span)?;
+            if is_ld_dest {
+                let da = self.aggregate_dest_addr(dest, &dest.ty, span)?;
+                if da != la {
+                    self.copy_aggregate_between(da, 0, la, 0, 16, span);
+                }
+            } else {
+                let dst = self.dest_vreg(dest)?;
+                self.long_double_to_scalar_to_reg(dst, &dest.ty, la, span)?;
+            }
+            return Some(());
+        }
+        let bop = match op {
+            BinOp::Add => X87BinKind::Add,
+            BinOp::Sub => X87BinKind::Sub,
+            BinOp::Mul => X87BinKind::Mul,
+            BinOp::Div => X87BinKind::Div,
+            _ => return None,
+        };
+        let la = self.long_double_value_addr(l, span)?;
+        let ra = self.long_double_value_addr(r, span)?;
+        if is_ld_dest {
+            let da = self.aggregate_dest_addr(dest, &dest.ty, span)?;
+            self.emit(
+                MirInstKind::X87Bin {
+                    op: bop,
+                    dst: Self::ld_mem(da, 0, 16),
+                    lhs: Self::ld_mem(la, 0, 16),
+                    rhs: Self::ld_mem(ra, 0, 16),
+                },
+                span,
+            );
+        } else {
+            let tmp = self.new_temp_slot_addr(16, 16, span);
+            self.emit(
+                MirInstKind::X87Bin {
+                    op: bop,
+                    dst: Self::ld_mem(tmp, 0, 16),
+                    lhs: Self::ld_mem(la, 0, 16),
+                    rhs: Self::ld_mem(ra, 0, 16),
+                },
+                span,
+            );
+            let dst = self.dest_vreg(dest)?;
+            self.long_double_to_scalar_to_reg(dst, &dest.ty, tmp, span)?;
+        }
+        Some(())
+    }
+
+    fn lower_long_double_un_inst(
+        &mut self,
+        dest: &SsaVar,
+        op: UnOp,
+        e: &Operand,
+        span: &Span,
+    ) -> Option<()> {
+        if op == UnOp::Not {
+            let addr = self.long_double_value_addr(e, span)?;
+            let dst = self.dest_vreg(dest)?;
+            let truth = self.component_truth_at(addr, 0, &Type::LongDouble, span)?;
+            self.emit(
+                MirInstKind::CmpSet {
+                    dst,
+                    lhs: Value::Reg(truth),
+                    rhs: Value::Imm(0),
+                    width: 8,
+                    signed: false,
+                    is_float: false,
+                    cc: Cc::E,
+                },
+                span,
+            );
+            return Some(());
+        }
+        let is_ld_dest = matches!(dest.ty, Type::LongDouble);
+        let la = self.long_double_value_addr(e, span)?;
+        if op == UnOp::Plus {
+            if is_ld_dest {
+                let da = self.aggregate_dest_addr(dest, &dest.ty, span)?;
+                if da != la {
+                    self.copy_aggregate_between(da, 0, la, 0, 16, span);
+                }
+            } else {
+                let dst = self.dest_vreg(dest)?;
+                self.long_double_to_scalar_to_reg(dst, &dest.ty, la, span)?;
+            }
+            return Some(());
+        }
+        if op == UnOp::Neg {
+            if is_ld_dest {
+                let da = self.aggregate_dest_addr(dest, &dest.ty, span)?;
+                self.emit(
+                    MirInstKind::X87Un {
+                        op: X87UnKind::Neg,
+                        dst: Self::ld_mem(da, 0, 16),
+                        src: Self::ld_mem(la, 0, 16),
+                    },
+                    span,
+                );
+            } else {
+                let tmp = self.new_temp_slot_addr(16, 16, span);
+                self.emit(
+                    MirInstKind::X87Un {
+                        op: X87UnKind::Neg,
+                        dst: Self::ld_mem(tmp, 0, 16),
+                        src: Self::ld_mem(la, 0, 16),
+                    },
+                    span,
+                );
+                let dst = self.dest_vreg(dest)?;
+                self.long_double_to_scalar_to_reg(dst, &dest.ty, tmp, span)?;
+            }
+            return Some(());
+        }
+        None
+    }
+
+    fn lower_long_double_cast_inst(
+        &mut self,
+        dest: &SsaVar,
+        ty: &Type,
+        e: &Operand,
+        span: &Span,
+    ) -> Option<()> {
+        let src_addr = self.long_double_value_addr(e, span)?;
+        if matches!(ty, Type::LongDouble) {
+            let dst_addr = self.aggregate_dest_addr(dest, ty, span)?;
+            if dst_addr != src_addr {
+                self.copy_aggregate_between(dst_addr, 0, src_addr, 0, 16, span);
+            }
+            return Some(());
+        }
+        let dst = self.dest_vreg(dest)?;
+        self.long_double_to_scalar_to_reg(dst, ty, src_addr, span)
+    }
+
     fn lower_inst(&mut self, inst: &Inst) -> Option<()> {
         let span = &inst.span;
         match &inst.kind {
             InstKind::Bin { op, l, r } => {
                 let dest = inst.dest.as_ref()?;
+                let mut hint_l = self.operand_type_hint(l);
+                let mut hint_r = self.operand_type_hint(r);
+                if let Some((lt, rt)) = self.ssa.bin_operand_ty_var(dest) {
+                    hint_l = Some(lt.clone());
+                    hint_r = Some(rt.clone());
+                }
+                let ld_involved = matches!(&dest.ty, Type::LongDouble)
+                    || operand_type(l).is_some_and(|t| matches!(t, Type::LongDouble))
+                    || operand_type(r).is_some_and(|t| matches!(t, Type::LongDouble))
+                    || hint_l
+                        .as_ref()
+                        .is_some_and(|t| matches!(t, Type::LongDouble))
+                    || hint_r
+                        .as_ref()
+                        .is_some_and(|t| matches!(t, Type::LongDouble));
+                if ld_involved {
+                    return self.lower_long_double_bin_inst(dest, *op, l, r, span);
+                }
                 if aggregate_ty(&dest.ty) {
                     if matches!(&dest.ty, Type::Vector(..)) {
-                        let mut hint_l = self.operand_type_hint(l);
-                        let mut hint_r = self.operand_type_hint(r);
-                        if let Some((lt, rt)) = self.ssa.bin_operand_ty_var(dest) {
-                            hint_l = Some(lt.clone());
-                            hint_r = Some(rt.clone());
-                        }
                         return self.lower_vector_bin(
                             dest,
                             *op,
@@ -9147,12 +9657,6 @@ impl<'a> Lowerer<'a> {
                         return Some(());
                     }
                     return None;
-                }
-                let mut hint_l = self.operand_type_hint(l);
-                let mut hint_r = self.operand_type_hint(r);
-                if let Some((lt, rt)) = self.ssa.bin_operand_ty_var(dest) {
-                    hint_l = Some(lt.clone());
-                    hint_r = Some(rt.clone());
                 }
                 if is_128_ty(&dest.ty)
                     || operand_type(l).is_some_and(|t| is_128_ty(&t))
@@ -9213,6 +9717,14 @@ impl<'a> Lowerer<'a> {
             },
             InstKind::Un { op, e } => {
                 let dest = inst.dest.as_ref()?;
+                let ld_involved = matches!(&dest.ty, Type::LongDouble)
+                    || operand_type(e).is_some_and(|t| matches!(t, Type::LongDouble))
+                    || self
+                        .operand_type_hint(e)
+                        .is_some_and(|t| matches!(t, Type::LongDouble));
+                if ld_involved {
+                    return self.lower_long_double_un_inst(dest, *op, e, span);
+                }
                 if aggregate_ty(&dest.ty) {
                     if matches!(&dest.ty, Type::Vector(..)) {
                         return self.lower_vector_un(dest, *op, e, span);
@@ -9225,9 +9737,21 @@ impl<'a> Lowerer<'a> {
                 {
                     return self.lower_u128_un(dest, *op, e, span);
                 }
-                let dst = self.dest_vreg(dest)?;
+                let real_dst = self.dest_vreg(dest)?;
                 let ety = operand_type(e).unwrap_or_else(|| dest.ty.clone());
                 let sc = scalar_of(&ety)?;
+                let dest_sc = scalar_of(&dest.ty)?;
+                let need_conv = !matches!(op, UnOp::Not)
+                    && (dest_sc.is_bool
+                        || dest_sc.is_float != sc.is_float
+                        || dest_sc.width != sc.width
+                        || (!dest_sc.is_float && dest_sc.signed != sc.signed));
+                let dst = if need_conv {
+                    let class = if sc.is_float { RegClass::Xmm } else { RegClass::Gp };
+                    self.tmp_reg(class, sc.width)
+                } else {
+                    real_dst
+                };
                 let v = self.lower_operand_value(e, Some(sc), span)?;
                 match op {
                     UnOp::Plus => {
@@ -9345,7 +9869,23 @@ impl<'a> Lowerer<'a> {
                         );
                         Some(())
                     },
+                }?;
+                if need_conv {
+                    if dest_sc.is_bool {
+                        self.emit_bool_convert(real_dst, Value::Reg(dst), sc, span)?;
+                    } else {
+                        self.emit(
+                            MirInstKind::Convert {
+                                dst: real_dst,
+                                src: Value::Reg(dst),
+                                from: sc.cvt(),
+                                to: dest_sc.cvt(),
+                            },
+                            span,
+                        );
+                    }
                 }
+                Some(())
             },
             InstKind::Cast { ty, e } => {
                 if matches!(ty, Type::Void) {
@@ -9353,10 +9893,17 @@ impl<'a> Lowerer<'a> {
                     return Some(());
                 }
                 let dest = inst.dest.as_ref()?;
-                let src_is_vector = operand_type(e).is_some_and(|t| matches!(t, Type::Vector(..)))
-                    || self
-                        .operand_type_hint(e)
-                        .is_some_and(|t| matches!(t, Type::Vector(..)));
+                let src_hint_ty = operand_type(e).or_else(|| self.operand_type_hint(e));
+                if matches!(ty, Type::LongDouble)
+                    || src_hint_ty
+                        .as_ref()
+                        .is_some_and(|t| matches!(t, Type::LongDouble))
+                {
+                    return self.lower_long_double_cast_inst(dest, ty, e, span);
+                }
+                let src_is_vector = src_hint_ty
+                    .as_ref()
+                    .is_some_and(|t| matches!(t, Type::Vector(..)));
                 if aggregate_ty(ty) {
                     if matches!(ty, Type::Vector(..)) || src_is_vector {
                         return self.lower_vector_cast(dest, ty, e, span);
@@ -9467,7 +10014,11 @@ impl<'a> Lowerer<'a> {
                 let base = self.operand_as_address(e, span)?;
                 let ty = Self::pointee_type_of_operand(e).unwrap_or(Type::Long);
                 if aggregate_ty(&ty) {
-                    let src_addr = self.aggregate_operand_addr(src, &ty, span)?;
+                    let src_addr = if matches!(ty, Type::LongDouble) {
+                        self.long_double_value_addr(src, span)?
+                    } else {
+                        self.aggregate_operand_addr(src, &ty, span)?
+                    };
                     let size = ty.size().max(1) as i64;
                     self.copy_aggregate_between(base, 0, src_addr, 0, size, span);
                     return Some(());
@@ -9639,7 +10190,11 @@ impl<'a> Lowerer<'a> {
                     } else {
                         base
                     };
-                    let src_addr = self.aggregate_operand_addr(src, ty, span)?;
+                    let src_addr = if matches!(ty, Type::LongDouble) {
+                        self.long_double_value_addr(src, span)?
+                    } else {
+                        self.aggregate_operand_addr(src, ty, span)?
+                    };
                     self.copy_aggregate_between(dst_addr, 0, src_addr, 0, elem, span);
                     return Some(());
                 }
@@ -9861,7 +10416,11 @@ impl<'a> Lowerer<'a> {
                     if bits.is_some() {
                         return None;
                     }
-                    let src_addr = self.aggregate_operand_addr(src, ty, span)?;
+                    let src_addr = if matches!(ty, Type::LongDouble) {
+                        self.long_double_value_addr(src, span)?
+                    } else {
+                        self.aggregate_operand_addr(src, ty, span)?
+                    };
                     let size = ty.size().max(1) as i64;
                     self.copy_aggregate_between(base, disp, src_addr, 0, size, span);
                     return Some(());
@@ -10155,6 +10714,47 @@ impl<'a> Lowerer<'a> {
                 args,
                 ret_ty,
             } => {
+                let ssa_arg_tys = inst
+                    .dest
+                    .as_ref()
+                    .and_then(|d| self.ssa.call_arg_ty(&d.base))
+                    .map(|t| t.to_vec());
+                if let Some(d) = inst.dest.as_ref() {
+                    if matches!(ret_ty, Type::LongDouble) && !matches!(d.ty, Type::LongDouble) {
+                        let slot = self.mir.new_stack_slot(16, 16, None);
+                        let addr = self.frame_addr(slot, span);
+                        self.lower_call(
+                            Some(addr),
+                            callee,
+                            args,
+                            ret_ty,
+                            span,
+                            ssa_arg_tys.as_deref(),
+                        )?;
+                        let dv = self.dest_vreg(d)?;
+                        self.long_double_to_scalar_to_reg(dv, &d.ty, addr, span)?;
+                        return Some(());
+                    }
+                    if matches!(d.ty, Type::LongDouble) && !matches!(ret_ty, Type::LongDouble) {
+                        if let Some(ret_sc) = scalar_of(ret_ty) {
+                            let class = if ret_sc.is_float { RegClass::Xmm } else { RegClass::Gp };
+                            let work = self.tmp_reg(class, ret_sc.width);
+                            self.lower_call(
+                                Some(work),
+                                callee,
+                                args,
+                                ret_ty,
+                                span,
+                                ssa_arg_tys.as_deref(),
+                            )?;
+                            let src_ld =
+                                self.scalar_value_ld_addr(Value::Reg(work), ret_sc, span)?;
+                            let dst_addr = self.aggregate_dest_addr(d, &d.ty, span)?;
+                            self.copy_aggregate_between(dst_addr, 0, src_ld, 0, 16, span);
+                            return Some(());
+                        }
+                    }
+                }
                 let dst = match inst.dest.as_ref() {
                     Some(d) => {
                         if is_128_ty(&d.ty) {
@@ -10168,11 +10768,6 @@ impl<'a> Lowerer<'a> {
                     },
                     None => None,
                 };
-                let ssa_arg_tys = inst
-                    .dest
-                    .as_ref()
-                    .and_then(|d| self.ssa.call_arg_ty(&d.base))
-                    .map(|t| t.to_vec());
                 self.lower_call(dst, callee, args, ret_ty, span, ssa_arg_tys.as_deref())
             },
             InstKind::VaArg { ap, ty } => {
@@ -11363,8 +11958,10 @@ fn mir_builtin_supported(name: &str) -> bool {
 
 fn mir_forward_builtin(name: &str) -> Option<String> {
     if let Some(sym) = crate::libm_builtins::libm_symbol(name) {
-        if matches!(crate::libm_builtins::result_type(name), Some(Type::Float) | Some(Type::Double))
-        {
+        if matches!(
+            crate::libm_builtins::result_type(name),
+            Some(Type::Float) | Some(Type::Double) | Some(Type::LongDouble)
+        ) {
             return Some(sym);
         }
     }
@@ -12765,8 +13362,7 @@ pub(crate) fn lower_function(
 
 fn type_unsupported_leaf(t: &Type) -> bool {
     match t {
-        Type::LongDouble
-        | Type::Float128
+        Type::Float128
         | Type::Complex(_)
         | Type::Imaginary(_)
         | Type::Atomic(_)
