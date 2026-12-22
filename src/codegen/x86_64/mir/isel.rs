@@ -1379,7 +1379,106 @@ fn emit_call_store_mem_to_outgoing(
     }
 }
 
+fn emit_call_copy_mem_bytes(
+    mir: &mut MirFunction,
+    out: &mut Vec<MirInst>,
+    src_base: Reg,
+    src_disp: i64,
+    dst_base: Reg,
+    dst_disp: i64,
+    len: i64,
+    span: &Span,
+    group: u32,
+) {
+    let tmp = mir.new_vreg(RegClass::Gp, 8, None);
+    let mut off = 0i64;
+    let mut rem = len;
+    for w in [8i64, 4, 2, 1] {
+        while rem >= w {
+            out.push(
+                MirInst::new(
+                    MirInstKind::Load {
+                        dst: tmp,
+                        base: src_base,
+                        index: None,
+                        disp: src_disp + off,
+                        width: w as u8,
+                        signed: false,
+                    },
+                    span.clone(),
+                )
+                .with_call_group(group),
+            );
+            out.push(
+                MirInst::new(
+                    MirInstKind::Store {
+                        base: dst_base,
+                        index: None,
+                        disp: dst_disp + off,
+                        src: Value::Reg(tmp),
+                        width: w as u8,
+                    },
+                    span.clone(),
+                )
+                .with_call_group(group),
+            );
+            off += w;
+            rem -= w;
+        }
+    }
+}
+
+fn emit_call_store_mem_to_base(
+    mir: &mut MirFunction,
+    out: &mut Vec<MirInst>,
+    src_base: Reg,
+    src_disp: i64,
+    dst_base: Reg,
+    dst_disp: i64,
+    len: i64,
+    span: &Span,
+    group: u32,
+) {
+    let tmp = mir.new_vreg(RegClass::Gp, 8, None);
+    let mut off = 0i64;
+    let mut rem = len;
+    for w in [8i64, 4, 2, 1] {
+        while rem >= w {
+            out.push(
+                MirInst::new(
+                    MirInstKind::Load {
+                        dst: tmp,
+                        base: src_base,
+                        index: None,
+                        disp: src_disp + off,
+                        width: w as u8,
+                        signed: false,
+                    },
+                    span.clone(),
+                )
+                .with_call_group(group),
+            );
+            out.push(
+                MirInst::new(
+                    MirInstKind::Store {
+                        base: dst_base,
+                        index: None,
+                        disp: dst_disp + off,
+                        src: Value::Reg(tmp),
+                        width: w as u8,
+                    },
+                    span.clone(),
+                )
+                .with_call_group(group),
+            );
+            off += w;
+            rem -= w;
+        }
+    }
+}
+
 fn emit_call_store_xmm_bytes(
+    mir: &mut MirFunction,
     out: &mut Vec<MirInst>,
     src: PhysReg,
     base: Reg,
@@ -1388,15 +1487,134 @@ fn emit_call_store_xmm_bytes(
     span: &Span,
     group: u32,
 ) {
-    let w = if len <= 4 { 4u8 } else { 8u8 };
+    if matches!(len, 4 | 8 | 16) {
+        out.push(
+            MirInst::new(
+                MirInstKind::Store {
+                    base,
+                    index: None,
+                    disp,
+                    src: Value::Reg(Reg::Phys(src)),
+                    width: len,
+                },
+                span.clone(),
+            )
+            .with_call_group(group),
+        );
+        return;
+    }
+    if len == 0 || len > 16 {
+        return;
+    }
+    let slot = mir.new_stack_slot(16, 16, None);
+    let tmp_base = mir.new_vreg(RegClass::Gp, 8, None);
+    out.push(
+        MirInst::new(
+            MirInstKind::FrameAddr {
+                dst: tmp_base,
+                slot,
+                addend: 0,
+            },
+            span.clone(),
+        )
+        .with_call_group(group),
+    );
     out.push(
         MirInst::new(
             MirInstKind::Store {
-                base,
+                base: tmp_base,
                 index: None,
-                disp,
+                disp: 0,
                 src: Value::Reg(Reg::Phys(src)),
-                width: w,
+                width: 16,
+            },
+            span.clone(),
+        )
+        .with_call_group(group),
+    );
+    emit_call_copy_mem_bytes(mir, out, tmp_base, 0, base, disp, len as i64, span, group);
+}
+
+fn emit_call_load_xmm_bytes(
+    mir: &mut MirFunction,
+    out: &mut Vec<MirInst>,
+    dst: PhysReg,
+    base: Reg,
+    disp: i64,
+    len: u8,
+    span: &Span,
+    group: u32,
+) {
+    if matches!(len, 4 | 8 | 16) {
+        out.push(
+            MirInst::new(
+                MirInstKind::Load {
+                    dst: Reg::Phys(dst),
+                    base,
+                    index: None,
+                    disp,
+                    width: len,
+                    signed: false,
+                },
+                span.clone(),
+            )
+            .with_call_group(group),
+        );
+        return;
+    }
+    if len == 0 || len > 16 {
+        return;
+    }
+    let slot = mir.new_stack_slot(16, 16, None);
+    let tmp_base = mir.new_vreg(RegClass::Gp, 8, None);
+    out.push(
+        MirInst::new(
+            MirInstKind::FrameAddr {
+                dst: tmp_base,
+                slot,
+                addend: 0,
+            },
+            span.clone(),
+        )
+        .with_call_group(group),
+    );
+    let zero = mir.new_vreg(RegClass::Gp, 8, None);
+    out.push(
+        MirInst::new(
+            MirInstKind::Mov {
+                dst: zero,
+                src: Value::Imm(0),
+                width: 8,
+            },
+            span.clone(),
+        )
+        .with_call_group(group),
+    );
+    for d in [0i64, 8] {
+        out.push(
+            MirInst::new(
+                MirInstKind::Store {
+                    base: tmp_base,
+                    index: None,
+                    disp: d,
+                    src: Value::Reg(zero),
+                    width: 8,
+                },
+                span.clone(),
+            )
+            .with_call_group(group),
+        );
+    }
+    emit_call_copy_mem_bytes(mir, out, base, disp, tmp_base, 0, len as i64, span, group);
+    out.push(
+        MirInst::new(
+            MirInstKind::Load {
+                dst: Reg::Phys(dst),
+                base: tmp_base,
+                index: None,
+                disp: 0,
+                width: 16,
+                signed: false,
             },
             span.clone(),
         )
@@ -1433,6 +1651,8 @@ fn lower_calls(mir: &mut MirFunction) {
                     let mut arg_phys = Vec::new();
                     let mut setup = Vec::new();
                     let mut store_stack = Vec::new();
+                    let mut dyn_cursor: Option<Reg> = None;
+                    let mut dyn_reserve = 0i64;
                     if needs_sret {
                         if let Some(addr) = dst {
                             let p = PhysReg::gp(gp_regs[0]);
@@ -1464,29 +1684,128 @@ fn lower_calls(mir: &mut MirFunction) {
                                 );
                             if force_mem {
                                 let align = ty.align().max(8) as i64;
-                                stack_off = ((stack_off + align - 1) / align) * align;
-                                if size > 0 {
-                                    emit_call_store_mem_to_outgoing(
-                                        mir,
-                                        &mut store_stack,
-                                        *addr,
-                                        0,
-                                        stack_off,
-                                        size,
-                                        &span,
-                                        group,
+                                let step = ((size + 7) / 8) * 8;
+                                if is_variadic {
+                                    let cur = match dyn_cursor {
+                                        Some(c) => c,
+                                        None => {
+                                            let c = mir.new_vreg(RegClass::Gp, 8, None);
+                                            setup.push(
+                                                MirInst::new(
+                                                    MirInstKind::Lea {
+                                                        dst: c,
+                                                        base: Reg::Phys(PhysReg::gp(4)),
+                                                        index: None,
+                                                        disp: 0,
+                                                        width: 8,
+                                                    },
+                                                    span.clone(),
+                                                )
+                                                .with_call_group(group),
+                                            );
+                                            c
+                                        },
+                                    };
+                                    let arg_base = if align > 8 {
+                                        let t = mir.new_vreg(RegClass::Gp, 8, None);
+                                        setup.push(
+                                            MirInst::new(
+                                                MirInstKind::Mov {
+                                                    dst: t,
+                                                    src: Value::Reg(cur),
+                                                    width: 8,
+                                                },
+                                                span.clone(),
+                                            )
+                                            .with_call_group(group),
+                                        );
+                                        setup.push(
+                                            MirInst::new(
+                                                MirInstKind::Alu {
+                                                    op: AluOp::Add,
+                                                    dst: t,
+                                                    src: Value::Imm(align - 1),
+                                                    width: 8,
+                                                },
+                                                span.clone(),
+                                            )
+                                            .with_call_group(group),
+                                        );
+                                        setup.push(
+                                            MirInst::new(
+                                                MirInstKind::Alu {
+                                                    op: AluOp::And,
+                                                    dst: t,
+                                                    src: Value::Imm(-align),
+                                                    width: 8,
+                                                },
+                                                span.clone(),
+                                            )
+                                            .with_call_group(group),
+                                        );
+                                        t
+                                    } else {
+                                        cur
+                                    };
+                                    if size > 0 {
+                                        emit_call_store_mem_to_base(
+                                            mir, &mut setup, *addr, 0, arg_base, 0, size, &span,
+                                            group,
+                                        );
+                                    }
+                                    let next = mir.new_vreg(RegClass::Gp, 8, None);
+                                    setup.push(
+                                        MirInst::new(
+                                            MirInstKind::Mov {
+                                                dst: next,
+                                                src: Value::Reg(arg_base),
+                                                width: 8,
+                                            },
+                                            span.clone(),
+                                        )
+                                        .with_call_group(group),
                                     );
+                                    setup.push(
+                                        MirInst::new(
+                                            MirInstKind::Alu {
+                                                op: AluOp::Add,
+                                                dst: next,
+                                                src: Value::Imm(step),
+                                                width: 8,
+                                            },
+                                            span.clone(),
+                                        )
+                                        .with_call_group(group),
+                                    );
+                                    dyn_cursor = Some(next);
+                                    dyn_reserve += (align - 1) + step;
+                                } else {
+                                    stack_off = ((stack_off + align - 1) / align) * align;
+                                    if size > 0 {
+                                        emit_call_store_mem_to_outgoing(
+                                            mir,
+                                            &mut store_stack,
+                                            *addr,
+                                            0,
+                                            stack_off,
+                                            size,
+                                            &span,
+                                            group,
+                                        );
+                                    }
+                                    stack_off += step;
                                 }
-                                stack_off += ((size + 7) / 8) * 8;
                                 continue;
                             }
-                            for (k, class) in classes.iter().enumerate() {
+                            let mut k = 0usize;
+                            while k < classes.len() {
                                 let disp = (k as i64) * 8;
                                 let rem = (size - disp).clamp(0, 8) as u8;
                                 if rem == 0 {
+                                    k += 1;
                                     continue;
                                 }
-                                match class {
+                                match classes[k] {
                                     AbiClass::Integer if gp_i < gp_regs.len() => {
                                         let p = PhysReg::gp(gp_regs[gp_i]);
                                         gp_i += 1;
@@ -1506,28 +1825,29 @@ fn lower_calls(mir: &mut MirFunction) {
                                             .with_call_group(group),
                                         );
                                         arg_phys.push(p);
+                                        k += 1;
                                     },
                                     AbiClass::Sse if xmm_i < 8 => {
                                         let p = PhysReg::xmm(xmm_i as u8);
                                         xmm_i += 1;
-                                        let w = if rem <= 4 { 4u8 } else { 8u8 };
-                                        setup.push(
-                                            MirInst::new(
-                                                MirInstKind::Load {
-                                                    dst: Reg::Phys(p),
-                                                    base: *addr,
-                                                    index: None,
-                                                    disp,
-                                                    width: w,
-                                                    signed: false,
-                                                },
-                                                span.clone(),
-                                            )
-                                            .with_call_group(group),
+                                        let mut up = 0usize;
+                                        while k + 1 + up < classes.len()
+                                            && classes[k + 1 + up] == AbiClass::SseUp
+                                        {
+                                            up += 1;
+                                        }
+                                        let total =
+                                            (rem as i64 + (up as i64) * 8).min(size - disp).min(16)
+                                                as u8;
+                                        emit_call_load_xmm_bytes(
+                                            mir, &mut setup, p, *addr, disp, total, &span, group,
                                         );
                                         arg_phys.push(p);
+                                        k += 1 + up;
                                     },
-                                    _ => {},
+                                    _ => {
+                                        k += 1;
+                                    },
                                 }
                             }
                             continue;
@@ -1556,6 +1876,66 @@ fn lower_calls(mir: &mut MirFunction) {
                                 )
                                 .with_call_group(group),
                             );
+                        } else if is_variadic {
+                            let cur = match dyn_cursor {
+                                Some(c) => c,
+                                None => {
+                                    let c = mir.new_vreg(RegClass::Gp, 8, None);
+                                    setup.push(
+                                        MirInst::new(
+                                            MirInstKind::Lea {
+                                                dst: c,
+                                                base: Reg::Phys(PhysReg::gp(4)),
+                                                index: None,
+                                                disp: 0,
+                                                width: 8,
+                                            },
+                                            span.clone(),
+                                        )
+                                        .with_call_group(group),
+                                    );
+                                    c
+                                },
+                            };
+                            setup.push(
+                                MirInst::new(
+                                    MirInstKind::Store {
+                                        base: cur,
+                                        index: None,
+                                        disp: 0,
+                                        src: val.clone(),
+                                        width: if sc.is_float { sc.width } else { 8 },
+                                    },
+                                    span.clone(),
+                                )
+                                .with_call_group(group),
+                            );
+                            let next = mir.new_vreg(RegClass::Gp, 8, None);
+                            setup.push(
+                                MirInst::new(
+                                    MirInstKind::Mov {
+                                        dst: next,
+                                        src: Value::Reg(cur),
+                                        width: 8,
+                                    },
+                                    span.clone(),
+                                )
+                                .with_call_group(group),
+                            );
+                            setup.push(
+                                MirInst::new(
+                                    MirInstKind::Alu {
+                                        op: AluOp::Add,
+                                        dst: next,
+                                        src: Value::Imm(8),
+                                        width: 8,
+                                    },
+                                    span.clone(),
+                                )
+                                .with_call_group(group),
+                            );
+                            dyn_cursor = Some(next);
+                            dyn_reserve += 8;
                         } else {
                             store_stack.push(
                                 MirInst::new(
@@ -1572,6 +1952,11 @@ fn lower_calls(mir: &mut MirFunction) {
                             stack_off += 8;
                         }
                     }
+                    let stack_bytes = if dyn_cursor.is_some() {
+                        ((dyn_reserve + 15) / 16) * 16
+                    } else {
+                        stack_off
+                    };
                     out.extend(store_stack);
                     out.extend(setup);
                     let sse_vararg_count = if is_variadic {
@@ -1617,7 +2002,7 @@ fn lower_calls(mir: &mut MirFunction) {
                                 direct,
                                 indirect,
                                 args: arg_phys,
-                                stack_bytes: stack_off,
+                                stack_bytes,
                                 ret: ret_for_call,
                                 clobbers,
                                 sse_vararg_count,
@@ -1634,13 +2019,15 @@ fn lower_calls(mir: &mut MirFunction) {
                             let mut xmm_i = 0usize;
                             let gp_ret = [PhysReg::gp(0), PhysReg::gp(2)];
                             let xmm_ret = [PhysReg::xmm(0), PhysReg::xmm(1)];
-                            for (k, class) in classes.iter().enumerate() {
+                            let mut k = 0usize;
+                            while k < classes.len() {
                                 let disp = (k as i64) * 8;
                                 let rem = (size - disp).clamp(0, 8) as u8;
                                 if rem == 0 {
+                                    k += 1;
                                     continue;
                                 }
-                                match class {
+                                match classes[k] {
                                     AbiClass::Integer => {
                                         if let Some(&p) = gp_ret.get(gp_i) {
                                             gp_i += 1;
@@ -1655,16 +2042,33 @@ fn lower_calls(mir: &mut MirFunction) {
                                                 group,
                                             );
                                         }
+                                        k += 1;
                                     },
                                     AbiClass::Sse => {
                                         if let Some(&p) = xmm_ret.get(xmm_i) {
                                             xmm_i += 1;
+                                            let mut up = 0usize;
+                                            while k + 1 + up < classes.len()
+                                                && classes[k + 1 + up] == AbiClass::SseUp
+                                            {
+                                                up += 1;
+                                            }
+                                            let total = (rem as i64 + (up as i64) * 8)
+                                                .min(size - disp)
+                                                .min(16)
+                                                as u8;
                                             emit_call_store_xmm_bytes(
-                                                &mut out, p, dst_addr, disp, rem, &span, group,
+                                                mir, &mut out, p, dst_addr, disp, total, &span,
+                                                group,
                                             );
+                                            k += 1 + up;
+                                        } else {
+                                            k += 1;
                                         }
                                     },
-                                    _ => {},
+                                    _ => {
+                                        k += 1;
+                                    },
                                 }
                             }
                         }

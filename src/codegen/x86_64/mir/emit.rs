@@ -1953,22 +1953,41 @@ fn emit_function_body(
                         let gp_ret = [RAX, RDX];
                         let mut gp_i = 0usize;
                         let mut xmm_i = 0usize;
-                        for (k, class) in classes.iter().enumerate() {
+                        let mut k = 0usize;
+                        while k < classes.len() {
                             let off = (k as i64) * 8;
                             let rem = (size as i64 - off).clamp(0, 8) as u8;
                             if rem == 0 {
+                                k += 1;
                                 continue;
                             }
-                            match class {
+                            match classes[k] {
                                 AbiClass::Integer => {
                                     let dst = *gp_ret.get(gp_i).unwrap_or(&RAX);
                                     gp_i += 1;
                                     emit_load_gp_bytes(cg, dst, base, off, rem);
+                                    k += 1;
                                 },
                                 AbiClass::Sse => {
                                     let xnum = xmm_i.min(1) as u8;
                                     xmm_i += 1;
-                                    let w = if rem <= 4 { 4 } else { 8 };
+                                    let mut up = 0usize;
+                                    while k + 1 + up < classes.len()
+                                        && classes[k + 1 + up] == AbiClass::SseUp
+                                    {
+                                        up += 1;
+                                    }
+                                    let total = (rem as i64 + (up as i64) * 8)
+                                        .min(size as i64 - off)
+                                        .min(16)
+                                        as u8;
+                                    let w = if total > 8 {
+                                        16
+                                    } else if total <= 4 {
+                                        4
+                                    } else {
+                                        8
+                                    };
                                     emit_load(
                                         cg,
                                         Reg::Phys(PhysReg::xmm(xnum)),
@@ -1978,8 +1997,11 @@ fn emit_function_body(
                                         w,
                                         false,
                                     );
+                                    k += 1 + up;
                                 },
-                                _ => {},
+                                _ => {
+                                    k += 1;
+                                },
                             }
                         }
                     }

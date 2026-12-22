@@ -478,6 +478,14 @@ impl Graph {
                 }
                 let ok = if a_phys || b_phys {
                     let (pnode, vnode) = if a_phys { (a, b) } else { (b, a) };
+                    // Never coalesce a virtual value with the stack pointer:
+                    // %rsp is not an allocatable colour, and turning a copy of
+                    // it into the value itself would make subsequent arithmetic
+                    // clobber the live stack frame.
+                    if matches!(pnode, Reg::Phys(p) if p.class == RegClass::Gp && p.num == 4) {
+                        idx += 1;
+                        continue;
+                    }
                     // George: every neighbor of v is precoloured or low-degree
                     // or already adjacent to the precoloured node.
                     let mut ok = true;

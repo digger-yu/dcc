@@ -1147,6 +1147,7 @@ impl Builder {
                 ty,
                 Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
             )
+            && !(self.mir_mode && matches!(ty, Type::Vector(_, _)))
     }
 
     /// 为一个「不是局部的名字」发出取址指令, 返回它的地址操作数。
@@ -1215,7 +1216,8 @@ impl Builder {
         if matches!(
             obj_ty,
             Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
-        ) {
+        ) || (self.mir_mode && matches!(obj_ty, Type::Vector(_, _)))
+        {
             if !self.mir_mode {
                 self.unsupported("聚合对象的整体赋值无法在 IR 里表达");
             }
@@ -1598,7 +1600,10 @@ impl Builder {
             // `malloc(): invalid next size` 中止 (-O0/-O1 与 gcc 均正常)。
             // 结构体元素（`&db->aDb[0].pBt`）仍必须走 `IndexAddr`: 按值降级会把元素
             // 拷进帧临时, 写落进副本（sqlite3BtreeOpen 段错误, 见 `AddrOf` 分支注释）。
-            if matches!(row_ty, Type::Array(..) | Type::Struct(..) | Type::Union(..)) {
+            if matches!(
+                row_ty,
+                Type::Array(..) | Type::Struct(..) | Type::Union(..) | Type::Vector(..)
+            ) {
                 let base = self.lower_lvalue_base_addr(arr);
                 let i = self.lower_expr(idx);
                 let ptr_ty = Type::Ptr(TyBox::new(QualType::new(row_ty.clone())));
@@ -1630,7 +1635,8 @@ impl Builder {
             // 按 `MemberAddr` 降级就变成「结构体地址 + 字段偏移 + k」⇒ 整块字符串被
             // 写进 StrAccum 自己身上，实测 -O2 下 `sqlite3_mprintf` 必段错误。
             // `lower_expr` 的 `Member` 读分支发的正是 `MemberLoad`，与源码形态一致。
-            if matches!(ty, Type::Struct(..) | Type::Union(..) | Type::Array(..)) {
+            if matches!(ty, Type::Struct(..) | Type::Union(..) | Type::Array(..) | Type::Vector(..))
+            {
                 return self.lower_member_addr(expr, field, span, ty, *is_arrow, None);
             }
         }
@@ -1640,7 +1646,7 @@ impl Builder {
             // **整块拷贝**（帧临时），于是「地址」成了副本地址、写落进临时。实测夹具
             // `(*pq).o.in.a = 8` 在 -O2 被编成「从 `gtop` 的头 8 字节取指针再写」⇒ 段错误。
             // 数组类型的解引用不用管：`lower_expr` 的衰减分支本就交回指针值。
-            if matches!(ty, Type::Struct(..) | Type::Union(..)) {
+            if matches!(ty, Type::Struct(..) | Type::Union(..) | Type::Vector(..)) {
                 return self.lower_expr(inner);
             }
         }
@@ -1946,7 +1952,10 @@ impl Builder {
             return got;
         }
         if self.mir_mode
-            && matches!(target.ty, Type::Array(..) | Type::Struct(..) | Type::Union(..))
+            && matches!(
+                target.ty,
+                Type::Array(..) | Type::Struct(..) | Type::Union(..) | Type::Vector(..)
+            )
         {
             if !matches!(&got, Operand::Var(v) if v.name() == target.name()) {
                 let ptr_ty = Type::Ptr(TyBox::new(QualType::new(target.ty.clone())));
@@ -2320,6 +2329,7 @@ impl Builder {
                             Type::Array(_, _)
                                 | Type::Struct(_, _, _, _, _)
                                 | Type::Union(_, _, _, _, _)
+                                | Type::Vector(_, _)
                         );
                         if is_scalar {
                             let ro = self.lower_expr(r);
@@ -3182,7 +3192,10 @@ impl Builder {
                     return Operand::Int(0);
                 }
                 let var = self.fresh_named_local("cl", ty, span);
-                let scalar = !matches!(ty, Type::Array(..) | Type::Struct(..) | Type::Union(..));
+                let scalar = !matches!(
+                    ty,
+                    Type::Array(..) | Type::Struct(..) | Type::Union(..) | Type::Vector(..)
+                );
                 if scalar {
                     self.addr_taken.insert(var.base.clone());
                 }
@@ -4512,6 +4525,20 @@ impl Builder {
                 true
             },
             Type::Array(..) => false,
+            Type::Vector(elem, n) => {
+                if *n > 2048 {
+                    return false;
+                }
+                let ety = elem.base.clone();
+                for i in 0..*n {
+                    path.push(MirAggSeg::Index(i, ety.clone()));
+                    if !self.lower_agg_zero(name, base_ty, &ety, path, span) {
+                        return false;
+                    }
+                    path.pop();
+                }
+                true
+            },
             _ => {
                 let zero = Expr::Cast {
                     ty: ty.clone(),
@@ -4553,7 +4580,7 @@ impl Builder {
                     _ => return None,
                 };
                 let elem_ty = match ty {
-                    Type::Array(elem, _) => elem.base.clone(),
+                    Type::Array(elem, _) | Type::Vector(elem, _) => elem.base.clone(),
                     _ => return None,
                 };
                 Some((vec![MirAggSeg::Index(idx, elem_ty)], None))
@@ -4582,7 +4609,10 @@ impl Builder {
             Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
                 for f in fields.iter() {
                     if f.name.is_empty() {
-                        if matches!(f.ty, Type::Struct(..) | Type::Union(..) | Type::Array(..)) {
+                        if matches!(
+                            f.ty,
+                            Type::Struct(..) | Type::Union(..) | Type::Array(..) | Type::Vector(..)
+                        ) {
                             if let Some(found) = Self::first_agg_leaf(&f.ty) {
                                 return Some(found);
                             }
@@ -4590,7 +4620,10 @@ impl Builder {
                         continue;
                     }
                     let seg = MirAggSeg::Field(f.name.clone(), f.ty.clone());
-                    if matches!(f.ty, Type::Struct(..) | Type::Union(..) | Type::Array(..)) {
+                    if matches!(
+                        f.ty,
+                        Type::Struct(..) | Type::Union(..) | Type::Array(..) | Type::Vector(..)
+                    ) {
                         let (mut sub, leaf) = Self::first_agg_leaf(&f.ty)?;
                         let mut out = vec![seg];
                         out.append(&mut sub);
@@ -4603,7 +4636,24 @@ impl Builder {
             Type::Array(elem, crate::ast::ArraySize::Const(n)) if *n > 0 => {
                 let ety = elem.base.clone();
                 let seg = MirAggSeg::Index(0, ety.clone());
-                if matches!(ety, Type::Struct(..) | Type::Union(..) | Type::Array(..)) {
+                if matches!(
+                    ety,
+                    Type::Struct(..) | Type::Union(..) | Type::Array(..) | Type::Vector(..)
+                ) {
+                    let (mut sub, leaf) = Self::first_agg_leaf(&ety)?;
+                    let mut out = vec![seg];
+                    out.append(&mut sub);
+                    return Some((out, leaf));
+                }
+                Some((vec![seg], ety))
+            },
+            Type::Vector(elem, n) if *n > 0 => {
+                let ety = elem.base.clone();
+                let seg = MirAggSeg::Index(0, ety.clone());
+                if matches!(
+                    ety,
+                    Type::Struct(..) | Type::Union(..) | Type::Array(..) | Type::Vector(..)
+                ) {
                     let (mut sub, leaf) = Self::first_agg_leaf(&ety)?;
                     let mut out = vec![seg];
                     out.append(&mut sub);
@@ -4696,7 +4746,10 @@ impl Builder {
                             path.push(MirAggSeg::Field(f.name.clone(), f.ty.clone()));
                             let aggregate_field = matches!(
                                 f.ty,
-                                Type::Struct(..) | Type::Union(..) | Type::Array(..)
+                                Type::Struct(..)
+                                    | Type::Union(..)
+                                    | Type::Array(..)
+                                    | Type::Vector(..)
                             );
                             let braced = matches!(
                                 e,
@@ -4706,7 +4759,10 @@ impl Builder {
                             );
                             let aggregate_expr = matches!(
                                 e.ty(),
-                                Type::Struct(..) | Type::Union(..) | Type::Array(..)
+                                Type::Struct(..)
+                                    | Type::Union(..)
+                                    | Type::Array(..)
+                                    | Type::Vector(..)
                             );
                             let ok = if aggregate_field && !braced && !aggregate_expr {
                                 self.apply_agg_init_list_from(
@@ -4756,14 +4812,18 @@ impl Builder {
                             return false;
                         };
                         path.push(MirAggSeg::Field(f.name.clone(), f.ty.clone()));
-                        let aggregate_field =
-                            matches!(f.ty, Type::Struct(..) | Type::Union(..) | Type::Array(..));
+                        let aggregate_field = matches!(
+                            f.ty,
+                            Type::Struct(..) | Type::Union(..) | Type::Array(..) | Type::Vector(..)
+                        );
                         let braced = matches!(
                             e,
                             Expr::InitList { .. } | Expr::CompoundLit { .. } | Expr::String { .. }
                         );
-                        let aggregate_expr =
-                            matches!(e.ty(), Type::Struct(..) | Type::Union(..) | Type::Array(..));
+                        let aggregate_expr = matches!(
+                            e.ty(),
+                            Type::Struct(..) | Type::Union(..) | Type::Array(..) | Type::Vector(..)
+                        );
                         let ok = if aggregate_field && !braced && !aggregate_expr {
                             self.apply_agg_init_list_from(
                                 name, base_ty, &f.ty, path, inits, cur, span,
@@ -4776,6 +4836,86 @@ impl Builder {
                         ok
                     },
                 }
+            },
+            Type::Vector(elem, n) => {
+                let ety = elem.base.clone();
+                let n = *n;
+                let mut idx = 0usize;
+                while *cur < inits.len() {
+                    match &inits[*cur] {
+                        InitItem::Designated { designator, value } => {
+                            let Some((sub, _)) = Self::resolve_agg_designator(ty, designator, span)
+                            else {
+                                return false;
+                            };
+                            let target_ty = sub
+                                .last()
+                                .map(|s| s.ty().clone())
+                                .unwrap_or_else(|| ety.clone());
+                            let first_idx = match sub.first() {
+                                Some(MirAggSeg::Index(i, _)) => Some(*i),
+                                _ => None,
+                            };
+                            let old_len = path.len();
+                            path.extend(sub);
+                            let ok = self
+                                .lower_agg_init_value(name, base_ty, &target_ty, path, value, span);
+                            path.truncate(old_len);
+                            if !ok {
+                                return false;
+                            }
+                            *cur += 1;
+                            if let Some(i) = first_idx {
+                                idx = idx.max(i + 1);
+                            }
+                        },
+                        InitItem::Expr(e) => {
+                            if idx >= n {
+                                *cur = inits.len();
+                                return true;
+                            }
+                            let cur_idx = idx;
+                            let aggregate_elem = matches!(
+                                ety,
+                                Type::Struct(..)
+                                    | Type::Union(..)
+                                    | Type::Array(..)
+                                    | Type::Vector(..)
+                            );
+                            let braced = matches!(
+                                e,
+                                Expr::InitList { .. }
+                                    | Expr::CompoundLit { .. }
+                                    | Expr::String { .. }
+                            );
+                            let aggregate_expr = matches!(
+                                e.ty(),
+                                Type::Struct(..)
+                                    | Type::Union(..)
+                                    | Type::Array(..)
+                                    | Type::Vector(..)
+                            );
+                            let ok;
+                            if aggregate_elem && !braced && !aggregate_expr {
+                                path.push(MirAggSeg::Index(cur_idx, ety.clone()));
+                                ok = self.apply_agg_init_list_from(
+                                    name, base_ty, &ety, path, inits, cur, span,
+                                );
+                                path.pop();
+                            } else {
+                                idx += 1;
+                                path.push(MirAggSeg::Index(cur_idx, ety.clone()));
+                                *cur += 1;
+                                ok = self.lower_agg_init_value(name, base_ty, &ety, path, e, span);
+                                path.pop();
+                            }
+                            if !ok {
+                                return false;
+                            }
+                        },
+                    }
+                }
+                true
             },
             Type::Array(elem, ArraySize::Const(n)) => {
                 let ety = elem.base.clone();
@@ -4814,8 +4954,13 @@ impl Builder {
                                 return true;
                             }
                             let cur_idx = idx;
-                            let aggregate_elem =
-                                matches!(ety, Type::Struct(..) | Type::Union(..) | Type::Array(..));
+                            let aggregate_elem = matches!(
+                                ety,
+                                Type::Struct(..)
+                                    | Type::Union(..)
+                                    | Type::Array(..)
+                                    | Type::Vector(..)
+                            );
                             let braced = matches!(
                                 e,
                                 Expr::InitList { .. }
@@ -4824,7 +4969,10 @@ impl Builder {
                             );
                             let aggregate_expr = matches!(
                                 e.ty(),
-                                Type::Struct(..) | Type::Union(..) | Type::Array(..)
+                                Type::Struct(..)
+                                    | Type::Union(..)
+                                    | Type::Array(..)
+                                    | Type::Vector(..)
                             );
                             let ok;
                             if aggregate_elem && !braced && !aggregate_expr {
@@ -4921,6 +5069,22 @@ impl Builder {
                 true
             },
             Type::Array(..) => false,
+            Type::Vector(elem, n) => {
+                if *n > 2048 {
+                    return false;
+                }
+                let ety = elem.base.clone();
+                for i in 0..*n {
+                    path.push(MirAggSeg::Index(i, ety.clone()));
+                    let ok =
+                        self.lower_agg_copy(dst_name, base_ty, &ety, src_expr, _src_ty, path, span);
+                    path.pop();
+                    if !ok {
+                        return false;
+                    }
+                }
+                true
+            },
             _ => {
                 let lhs_base = Self::agg_base_ident(dst_name, base_ty, span);
                 let lhs = Self::agg_path_expr(lhs_base, path, span);
@@ -4947,7 +5111,7 @@ impl Builder {
         init: &Expr,
         span: &Span,
     ) -> bool {
-        if matches!(ty, Type::Struct(..) | Type::Union(..) | Type::Array(..)) {
+        if matches!(ty, Type::Struct(..) | Type::Union(..) | Type::Array(..) | Type::Vector(..)) {
             match init {
                 Expr::InitList { inits, .. } | Expr::CompoundLit { inits, .. } => {
                     self.apply_agg_init_list(name, base_ty, ty, path, inits, span)
@@ -4986,12 +5150,13 @@ impl Builder {
                 },
                 _ => {
                     if self.mir_mode {
-                        if matches!(ty, Type::Struct(..) | Type::Union(..) | Type::Array(..))
-                            && !matches!(
-                                init.ty(),
-                                Type::Struct(..) | Type::Union(..) | Type::Array(..)
-                            )
-                        {
+                        if matches!(
+                            ty,
+                            Type::Struct(..) | Type::Union(..) | Type::Array(..) | Type::Vector(..)
+                        ) && !matches!(
+                            init.ty(),
+                            Type::Struct(..) | Type::Union(..) | Type::Array(..) | Type::Vector(..)
+                        ) {
                             if let Some((sub, leaf)) = Self::first_agg_leaf(ty) {
                                 let old_len = path.len();
                                 path.extend(sub);
@@ -5046,8 +5211,10 @@ impl Builder {
                     if cleanup_entry.is_some() {
                         self.addr_taken.insert(v.name.name.to_string());
                     }
-                    let is_agg =
-                        matches!(v.ty, Type::Array(..) | Type::Struct(..) | Type::Union(..));
+                    let is_agg = matches!(
+                        v.ty,
+                        Type::Array(..) | Type::Struct(..) | Type::Union(..) | Type::Vector(..)
+                    );
                     let scalar_brace_init = if self.mir_mode && !is_agg {
                         match v.init.as_ref() {
                             Some(Expr::InitList { inits, .. }) => {
