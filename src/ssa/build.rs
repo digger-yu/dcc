@@ -238,6 +238,10 @@ pub(super) struct Builder {
     analysis_only: bool,
     /// MIR 专用：允许用显式标量初始化降级聚合局部声明（不生成 PreservedDecl）。
     mir_mode: bool,
+    /// Active `__attribute__((cleanup))` variables, grouped by lexical scope.
+    cleanup_scopes: Vec<Vec<(String, String, Type)>>,
+    break_cleanup_depth: Vec<usize>,
+    continue_cleanup_depth: Vec<usize>,
 }
 
 impl Builder {
@@ -271,6 +275,9 @@ impl Builder {
             bail_cond: false,
             analysis_only,
             mir_mode: false,
+            cleanup_scopes: Vec::new(),
+            break_cleanup_depth: Vec::new(),
+            continue_cleanup_depth: Vec::new(),
         };
         b.func.blocks.get_mut(&b.cur).unwrap().term = Terminator::Unreachable;
         b
@@ -3352,6 +3359,9 @@ impl Builder {
             // `ssa::lower::collect_local_decls` 统一在函数顶部声明，遮蔽语义由
             // SSA 的名字版本与 `is_mem_only_object` 承担 —— 与普通嵌套块同一通路）。
             Expr::StmtExpr { block, .. } => {
+                if self.mir_mode {
+                    self.cleanup_scopes.push(Vec::new());
+                }
                 let (last, rest) = match block.items.split_last() {
                     Some((last, rest)) => (Some(last), rest),
                     None => (None, &block.items[..]),
@@ -3368,6 +3378,10 @@ impl Builder {
                     },
                     None => Operand::Int(0),
                 };
+                if self.mir_mode {
+                    let entries = self.cleanup_scopes.pop().unwrap_or_default();
+                    self.emit_cleanup_entries(entries, &block.span);
+                }
                 if let Some(t) = target {
                     // 值位置（`x = ({…})` / 实参）：把结果写进目标，与 `Expr::Ident`
                     // 「常量也要落地」同一口径。
@@ -3501,8 +3515,11 @@ impl Builder {
             Stmt::Expr { e, .. } => {
                 let _ = self.lower_expr(e);
             },
-            Stmt::Return { val, span: _ } => {
+            Stmt::Return { val, span } => {
                 let v = val.as_ref().map(|e| self.lower_expr(e));
+                if self.mir_mode {
+                    self.emit_cleanup_scopes_since(0, span);
+                }
                 self.set_term(Terminator::Ret { val: v });
                 // 返回后所有后续代码在 unreachable BB
                 let dead = self.new_dead_bb();
@@ -3698,11 +3715,16 @@ impl Builder {
                     }
                 }
                 self.cur = body_bb.clone();
+                let cleanup_depth = self.cleanup_scopes.len();
                 self.break_stack.push(end_bb.clone());
                 self.continue_stack.push(cond_bb.clone());
+                self.break_cleanup_depth.push(cleanup_depth);
+                self.continue_cleanup_depth.push(cleanup_depth);
                 self.lower_stmt(body);
                 self.break_stack.pop();
                 self.continue_stack.pop();
+                self.break_cleanup_depth.pop();
+                self.continue_cleanup_depth.pop();
                 let body_cur = self.cur.clone();
                 self.note_edge(&body_cur, &cond_bb);
                 if let Some(b) = self.func.blocks.get_mut(&body_cur) {
@@ -3739,11 +3761,16 @@ impl Builder {
                     bb.preds.push(self.cur.clone());
                 }
                 self.cur = body_bb.clone();
+                let cleanup_depth = self.cleanup_scopes.len();
                 self.break_stack.push(end_bb.clone());
                 self.continue_stack.push(cond_bb.clone());
+                self.break_cleanup_depth.push(cleanup_depth);
+                self.continue_cleanup_depth.push(cleanup_depth);
                 self.lower_stmt(body);
                 self.break_stack.pop();
                 self.continue_stack.pop();
+                self.break_cleanup_depth.pop();
+                self.continue_cleanup_depth.pop();
                 let body_cur = self.cur.clone();
                 self.note_edge(&body_cur, &cond_bb);
                 if let Some(b) = self.func.blocks.get_mut(&body_cur) {
@@ -3778,13 +3805,25 @@ impl Builder {
                 cond,
                 step,
                 body,
-                span: _,
+                span,
             } => {
                 // 在 init 之前取快照：`for (int i=...)` 的 `i` 出循环即超出作用域，
                 // 不应参与出口合并；`pre` 只含循环外已可见的变量。
                 let pre = self.current.clone();
+                let cleanup_base = self.cleanup_scopes.len();
+                if self.mir_mode {
+                    self.cleanup_scopes.push(Vec::new());
+                }
                 if let Some(i) = init {
-                    self.lower_stmt(i);
+                    if self.mir_mode {
+                        if let Stmt::Block { b, .. } = i.as_ref() {
+                            self.lower_items(&b.items);
+                        } else {
+                            self.lower_stmt(i);
+                        }
+                    } else {
+                        self.lower_stmt(i);
+                    }
                 }
                 let cond_bb = self.func.unique_bb("for.cond");
                 let body_bb = self.func.unique_bb("for.body");
@@ -3826,9 +3865,18 @@ impl Builder {
                 self.cur = body_bb.clone();
                 self.break_stack.push(end_bb.clone());
                 self.continue_stack.push(step_bb.clone());
+                let cleanup_depth = if self.mir_mode {
+                    cleanup_base + 1
+                } else {
+                    self.cleanup_scopes.len()
+                };
+                self.break_cleanup_depth.push(cleanup_depth);
+                self.continue_cleanup_depth.push(cleanup_depth);
                 self.lower_stmt(body);
                 self.break_stack.pop();
                 self.continue_stack.pop();
+                self.break_cleanup_depth.pop();
+                self.continue_cleanup_depth.pop();
                 let body_cur = self.cur.clone();
                 self.note_edge(&body_cur, &step_bb);
                 if let Some(b) = self.func.blocks.get_mut(&body_cur) {
@@ -3880,13 +3928,25 @@ impl Builder {
                 // 保留顶部 Branch 后: 入口由 `for.cond` 判定, 后续各轮由 `for.step`
                 // 判定 (它拿到的已是体内自增后的现行版本), 两者不重复也不漏。
                 self.cur = end_bb.clone();
+                if self.mir_mode {
+                    let entries = self.cleanup_scopes.pop().unwrap_or_default();
+                    self.emit_cleanup_entries(entries, span);
+                }
                 self.finish_join(&end_bb, &pre);
             },
             Stmt::Block { b, .. } => {
                 self.lower_block(b);
             },
-            Stmt::Break { .. } => {
+            Stmt::Break { span } => {
                 if let Some(t) = self.break_stack.last().cloned() {
+                    let depth = self
+                        .break_cleanup_depth
+                        .last()
+                        .copied()
+                        .unwrap_or(self.cleanup_scopes.len());
+                    if self.mir_mode {
+                        self.emit_cleanup_scopes_since(depth, span);
+                    }
                     self.set_term(Terminator::Jump(t.clone()));
                     if let Some(b) = self.func.blocks.get_mut(&self.cur) {
                         b.succs.push(t);
@@ -3895,8 +3955,16 @@ impl Builder {
                     self.cur = dead;
                 }
             },
-            Stmt::Continue { .. } => {
+            Stmt::Continue { span } => {
                 if let Some(t) = self.continue_stack.last().cloned() {
+                    let depth = self
+                        .continue_cleanup_depth
+                        .last()
+                        .copied()
+                        .unwrap_or(self.cleanup_scopes.len());
+                    if self.mir_mode {
+                        self.emit_cleanup_scopes_since(depth, span);
+                    }
                     self.set_term(Terminator::Jump(t.clone()));
                     if let Some(b) = self.func.blocks.get_mut(&self.cur) {
                         b.succs.push(t);
@@ -4040,7 +4108,9 @@ impl Builder {
             b.succs = all_succs;
         }
         // 设置 break 栈以便 case 内的 break 能跳出 switch
+        let cleanup_depth = self.cleanup_scopes.len();
         self.break_stack.push(exit_bb.clone());
+        self.break_cleanup_depth.push(cleanup_depth);
         // 生成每个 case BB, 顺序取**源码顺序**而不是「普通 case 在前、default 在后」。
         //
         // C 的空体标签 (`case A: case B: body`) 是一个共享分支: 没有终结语句的 A
@@ -4123,6 +4193,7 @@ impl Builder {
             }
         }
         self.break_stack.pop();
+        self.break_cleanup_depth.pop();
         self.cur = exit_bb.clone();
         self.finish_join(&exit_bb, &pre);
     }
@@ -4157,8 +4228,79 @@ impl Builder {
         }
     }
 
+    fn emit_cleanup_entry(&mut self, entry: &(String, String, Type), span: &Span) {
+        if !self.mir_mode {
+            return;
+        }
+        let (name, fn_name, ty) = entry;
+        let ptr_ty = Type::Ptr(TyBox::new(QualType::new(ty.clone())));
+        let arg = Expr::AddrOf {
+            e: Box::new(Expr::Ident {
+                name: crate::ast::Ident {
+                    name: crate::symbol::Sym::intern(name),
+                    span: span.clone(),
+                },
+                span: span.clone(),
+                ty: ty.clone(),
+            }),
+            span: span.clone(),
+            ty: ptr_ty.clone(),
+        };
+        let callee_ty =
+            Type::Func(TyBox::new(QualType::new(Type::Void)), vec![QualType::new(ptr_ty)]);
+        let callee = Expr::Ident {
+            name: crate::ast::Ident {
+                name: crate::symbol::Sym::intern(fn_name),
+                span: span.clone(),
+            },
+            span: span.clone(),
+            ty: callee_ty,
+        };
+        let call = Expr::Call {
+            callee: Box::new(callee),
+            args: vec![arg],
+            span: span.clone(),
+            ty: Type::Void,
+        };
+        let _ = self.lower_expr(&call);
+    }
+
+    fn emit_cleanup_entries(&mut self, entries: Vec<(String, String, Type)>, span: &Span) {
+        for entry in entries.iter().rev() {
+            self.emit_cleanup_entry(entry, span);
+        }
+    }
+
+    fn emit_cleanup_scopes_since(&mut self, depth: usize, span: &Span) {
+        if !self.mir_mode {
+            return;
+        }
+        let depth = depth.min(self.cleanup_scopes.len());
+        let scopes: Vec<Vec<(String, String, Type)>> = self.cleanup_scopes[depth..].to_vec();
+        for scope in scopes.iter().rev() {
+            for entry in scope.iter().rev() {
+                self.emit_cleanup_entry(entry, span);
+            }
+        }
+    }
+
+    fn push_cleanup_entry(&mut self, entry: Option<(String, String, Type)>) {
+        if let Some(entry) = entry {
+            if let Some(scope) = self.cleanup_scopes.last_mut() {
+                scope.push(entry);
+            }
+        }
+    }
+
     fn lower_block(&mut self, b: &Block) {
+        if !self.mir_mode {
+            self.lower_items(&b.items);
+            return;
+        }
+        self.cleanup_scopes.push(Vec::new());
         self.lower_items(&b.items);
+        let entries = self.cleanup_scopes.pop().unwrap_or_default();
+        self.emit_cleanup_entries(entries, &b.span);
     }
 
     /// 块内项目列表的降级（`lower_block` 与 `Expr::StmtExpr` 共用）。
@@ -4397,29 +4539,40 @@ impl Builder {
         inits: &[crate::ast::InitItem],
         span: &Span,
     ) -> bool {
+        use crate::ast::InitItem;
+        if let Type::Array(..) = ty {
+            if inits.len() == 1 {
+                if let InitItem::Expr(e) = &inits[0] {
+                    if matches!(e, Expr::String { .. }) {
+                        return self.lower_agg_init_value(name, base_ty, ty, path, e, span);
+                    }
+                }
+            }
+        }
+        let mut cur = 0usize;
+        if !self.apply_agg_init_list_from(name, base_ty, ty, path, inits, &mut cur, span) {
+            return false;
+        }
+        cur == inits.len()
+    }
+
+    fn apply_agg_init_list_from(
+        &mut self,
+        name: &str,
+        base_ty: &Type,
+        ty: &Type,
+        path: &mut Vec<MirAggSeg>,
+        inits: &[crate::ast::InitItem],
+        cur: &mut usize,
+        span: &Span,
+    ) -> bool {
         use crate::ast::{ArraySize, InitItem};
         match ty {
             Type::Struct(_, fields, _, _, _) => {
                 let fields = fields.clone();
-                let mut cur = 0usize;
-                for it in inits {
-                    match it {
-                        InitItem::Expr(e) => {
-                            while cur < fields.len() && fields[cur].name.is_empty() {
-                                cur += 1;
-                            }
-                            if cur >= fields.len() {
-                                return false;
-                            }
-                            let f = fields[cur].clone();
-                            path.push(MirAggSeg::Field(f.name.clone(), f.ty.clone()));
-                            let ok = self.lower_agg_init_value(name, base_ty, &f.ty, path, e, span);
-                            path.pop();
-                            if !ok {
-                                return false;
-                            }
-                            cur += 1;
-                        },
+                let mut fi = 0usize;
+                while *cur < inits.len() {
+                    match &inits[*cur] {
                         InitItem::Designated { designator, value } => {
                             let Some((sub, pos)) =
                                 Self::resolve_agg_designator(ty, designator, span)
@@ -4438,8 +4591,49 @@ impl Builder {
                             if !ok {
                                 return false;
                             }
+                            *cur += 1;
                             if let Some(p) = pos {
-                                cur = cur.max(p + 1);
+                                fi = fi.max(p + 1);
+                            }
+                        },
+                        InitItem::Expr(e) => {
+                            while fi < fields.len() && fields[fi].name.is_empty() {
+                                fi += 1;
+                            }
+                            if fi >= fields.len() {
+                                // GCC accepts excess initializers with a
+                                // warning; the excess entries are ignored.
+                                *cur = inits.len();
+                                return true;
+                            }
+                            let f = fields[fi].clone();
+                            fi += 1;
+                            path.push(MirAggSeg::Field(f.name.clone(), f.ty.clone()));
+                            let aggregate_field = matches!(
+                                f.ty,
+                                Type::Struct(..) | Type::Union(..) | Type::Array(..)
+                            );
+                            let braced = matches!(
+                                e,
+                                Expr::InitList { .. }
+                                    | Expr::CompoundLit { .. }
+                                    | Expr::String { .. }
+                            );
+                            let aggregate_expr = matches!(
+                                e.ty(),
+                                Type::Struct(..) | Type::Union(..) | Type::Array(..)
+                            );
+                            let ok = if aggregate_field && !braced && !aggregate_expr {
+                                self.apply_agg_init_list_from(
+                                    name, base_ty, &f.ty, path, inits, cur, span,
+                                )
+                            } else {
+                                *cur += 1;
+                                self.lower_agg_init_value(name, base_ty, &f.ty, path, e, span)
+                            };
+                            path.pop();
+                            if !ok {
+                                return false;
                             }
                         },
                     }
@@ -4448,19 +4642,10 @@ impl Builder {
             },
             Type::Union(_, fields, _, _, _) => {
                 let fields = fields.clone();
-                if inits.is_empty() {
+                if *cur >= inits.len() {
                     return true;
                 }
-                match &inits[0] {
-                    InitItem::Expr(e) => {
-                        let Some(f) = fields.iter().find(|f| !f.name.is_empty()) else {
-                            return false;
-                        };
-                        path.push(MirAggSeg::Field(f.name.clone(), f.ty.clone()));
-                        let ok = self.lower_agg_init_value(name, base_ty, &f.ty, path, e, span);
-                        path.pop();
-                        ok
-                    },
+                match &inits[*cur] {
                     InitItem::Designated { designator, value } => {
                         let Some((sub, _)) = Self::resolve_agg_designator(ty, designator, span)
                         else {
@@ -4475,34 +4660,43 @@ impl Builder {
                         let ok =
                             self.lower_agg_init_value(name, base_ty, &target_ty, path, value, span);
                         path.truncate(old_len);
+                        if !ok {
+                            return false;
+                        }
+                        *cur = inits.len();
+                        true
+                    },
+                    InitItem::Expr(e) => {
+                        let Some(f) = fields.iter().find(|f| !f.name.is_empty()) else {
+                            return false;
+                        };
+                        path.push(MirAggSeg::Field(f.name.clone(), f.ty.clone()));
+                        let aggregate_field =
+                            matches!(f.ty, Type::Struct(..) | Type::Union(..) | Type::Array(..));
+                        let braced = matches!(
+                            e,
+                            Expr::InitList { .. } | Expr::CompoundLit { .. } | Expr::String { .. }
+                        );
+                        let aggregate_expr =
+                            matches!(e.ty(), Type::Struct(..) | Type::Union(..) | Type::Array(..));
+                        let ok = if aggregate_field && !braced && !aggregate_expr {
+                            self.apply_agg_init_list_from(
+                                name, base_ty, &f.ty, path, inits, cur, span,
+                            )
+                        } else {
+                            *cur = inits.len();
+                            self.lower_agg_init_value(name, base_ty, &f.ty, path, e, span)
+                        };
+                        path.pop();
                         ok
                     },
                 }
             },
             Type::Array(elem, ArraySize::Const(n)) => {
-                if inits.len() == 1 {
-                    if let InitItem::Expr(e) = &inits[0] {
-                        if matches!(e, Expr::String { .. }) {
-                            return self.lower_agg_init_value(name, base_ty, ty, path, e, span);
-                        }
-                    }
-                }
                 let ety = elem.base.clone();
-                let mut cur = 0usize;
-                for it in inits {
-                    match it {
-                        InitItem::Expr(e) => {
-                            if cur >= *n {
-                                return false;
-                            }
-                            path.push(MirAggSeg::Index(cur, ety.clone()));
-                            let ok = self.lower_agg_init_value(name, base_ty, &ety, path, e, span);
-                            path.pop();
-                            if !ok {
-                                return false;
-                            }
-                            cur += 1;
-                        },
+                let mut idx = 0usize;
+                while *cur < inits.len() {
+                    match &inits[*cur] {
                         InitItem::Designated { designator, value } => {
                             let Some((sub, _)) = Self::resolve_agg_designator(ty, designator, span)
                             else {
@@ -4524,8 +4718,45 @@ impl Builder {
                             if !ok {
                                 return false;
                             }
+                            *cur += 1;
                             if let Some(i) = first_idx {
-                                cur = cur.max(i + 1);
+                                idx = idx.max(i + 1);
+                            }
+                        },
+                        InitItem::Expr(e) => {
+                            if idx >= *n {
+                                *cur = inits.len();
+                                return true;
+                            }
+                            let cur_idx = idx;
+                            let aggregate_elem =
+                                matches!(ety, Type::Struct(..) | Type::Union(..) | Type::Array(..));
+                            let braced = matches!(
+                                e,
+                                Expr::InitList { .. }
+                                    | Expr::CompoundLit { .. }
+                                    | Expr::String { .. }
+                            );
+                            let aggregate_expr = matches!(
+                                e.ty(),
+                                Type::Struct(..) | Type::Union(..) | Type::Array(..)
+                            );
+                            let ok;
+                            if aggregate_elem && !braced && !aggregate_expr {
+                                path.push(MirAggSeg::Index(cur_idx, ety.clone()));
+                                ok = self.apply_agg_init_list_from(
+                                    name, base_ty, &ety, path, inits, cur, span,
+                                );
+                                path.pop();
+                            } else {
+                                idx += 1;
+                                path.push(MirAggSeg::Index(cur_idx, ety.clone()));
+                                *cur += 1;
+                                ok = self.lower_agg_init_value(name, base_ty, &ety, path, e, span);
+                                path.pop();
+                            }
+                            if !ok {
+                                return false;
                             }
                         },
                     }
@@ -4533,14 +4764,15 @@ impl Builder {
                 true
             },
             _ => {
-                if inits.len() != 1 {
-                    return false;
+                if *cur >= inits.len() {
+                    return true;
                 }
-                match &inits[0] {
+                match &inits[*cur] {
                     InitItem::Expr(e) => {
+                        *cur += 1;
                         self.lower_synthetic_assign(name, base_ty, path, e.clone(), span)
                     },
-                    _ => false,
+                    InitItem::Designated { .. } => false,
                 }
             },
         }
@@ -4719,10 +4951,44 @@ impl Builder {
                     if v.is_extern {
                         continue;
                     }
+                    let cleanup_entry = if self.mir_mode {
+                        v.cleanup_fn
+                            .as_ref()
+                            .map(|f| (v.name.name.to_string(), f.clone(), v.ty.clone()))
+                    } else {
+                        None
+                    };
+                    if cleanup_entry.is_some() {
+                        self.addr_taken.insert(v.name.name.to_string());
+                    }
                     let is_agg =
                         matches!(v.ty, Type::Array(..) | Type::Struct(..) | Type::Union(..));
+                    let scalar_brace_init = if self.mir_mode && !is_agg {
+                        match v.init.as_ref() {
+                            Some(Expr::InitList { inits, .. }) => {
+                                if inits.is_empty() {
+                                    Some(Expr::Int {
+                                        v: 0,
+                                        span: v.span.clone(),
+                                        ty: v.ty.clone(),
+                                    })
+                                } else if inits.len() == 1 {
+                                    match &inits[0] {
+                                        crate::ast::InitItem::Expr(e) => Some(e.clone()),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                }
+                            },
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let init_ref = scalar_brace_init.as_ref().or(v.init.as_ref());
                     if self.mir_mode && is_agg {
-                        if let Some(init) = v.init.as_ref() {
+                        if let Some(init) = init_ref {
                             let v_0 = SsaVar {
                                 base: v.name.name.to_string(),
                                 version: self.next_version(&v.name.name),
@@ -4733,13 +4999,15 @@ impl Builder {
                             if !self.lower_agg_decl_init(&v.name.name, &v.ty, init, &v.span) {
                                 self.unsupported("聚合局部初始化无法在 MIR 模式下降级");
                             }
+                            self.push_cleanup_entry(cleanup_entry.clone());
                             continue;
                         }
                     }
                     // 检查初始化式是否包含 SSA 无法表示的模式 (复合字面量/初始化列表)
-                    let has_complex_init = v.init.as_ref().is_some_and(|init| {
-                        matches!(init, Expr::CompoundLit { .. } | Expr::InitList { .. })
-                    });
+                    let has_complex_init = !self.mir_mode
+                        && init_ref.is_some_and(|init| {
+                            matches!(init, Expr::CompoundLit { .. } | Expr::InitList { .. })
+                        });
                     if has_complex_init {
                         // 保留原始声明,不做 SSA 化
                         self.emit(Inst {
@@ -4759,7 +5027,7 @@ impl Builder {
                         // 被取址的标量局部: 声明处的初始化也必须落到内存, 否则
                         // `int acc = 0; int *p = &acc;` 里 `*p` 读到未初始化槽位。
                         // 不开 SSA 版本 (后续读写均走内存路径)。
-                        if let Some(init) = &v.init {
+                        if let Some(init) = init_ref {
                             let ro = self.lower_expr(init);
                             self.store_to_named_object(
                                 &v.name.name,
@@ -4769,7 +5037,7 @@ impl Builder {
                                 v.quals.is_volatile(),
                             );
                         }
-                    } else if let Some(init) = &v.init {
+                    } else if let Some(init) = init_ref {
                         let v_0 = SsaVar {
                             base: v.name.name.to_string(),
                             version: self.next_version(&v.name.name),
@@ -4789,6 +5057,7 @@ impl Builder {
                         };
                         self.define(v_0);
                     }
+                    self.push_cleanup_entry(cleanup_entry);
                 },
                 _ => {},
             }

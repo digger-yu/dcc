@@ -341,6 +341,14 @@ fn operand_type(op: &Operand) -> Option<Type> {
     }
 }
 
+fn operand_needs_128(op: &Operand) -> bool {
+    match op {
+        Operand::Int(v) => *v < i64::MIN as i128 || *v > u64::MAX as i128,
+        Operand::IntTy(_, t) => is_128_ty(t),
+        _ => false,
+    }
+}
+
 fn operand_is_untyped_int(op: &Operand) -> bool {
     matches!(op, Operand::Int(_) | Operand::Call(_) | Operand::Void)
 }
@@ -4639,7 +4647,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn emit_u128_truth(&mut self, op: &Operand, span: &Span) -> Option<Reg> {
-        if operand_type(op).is_some_and(|t| is_128_ty(&t)) {
+        if operand_type(op).is_some_and(|t| is_128_ty(&t)) || operand_needs_128(op) {
             let (lo, hi) = self.read_u128_operand(op, span)?;
             let tmp = self.tmp_reg(RegClass::Gp, 8);
             self.emit(
@@ -5262,6 +5270,87 @@ impl<'a> Lowerer<'a> {
             rq_hi = shi;
         }
         self.write_u128_result(dest, rq_lo, rq_hi, span)
+    }
+
+    fn lower_u128_un(&mut self, dest: &SsaVar, op: UnOp, e: &Operand, span: &Span) -> Option<()> {
+        match op {
+            UnOp::Not => {
+                let truth = self.emit_u128_truth(e, span)?;
+                let dst = self.dest_vreg(dest)?;
+                let sc = scalar_of(&dest.ty)?;
+                let inv = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::CmpSet {
+                        dst: inv,
+                        lhs: Value::Reg(truth),
+                        rhs: Value::Imm(0),
+                        width: 8,
+                        signed: false,
+                        is_float: false,
+                        cc: Cc::E,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: Value::Reg(inv),
+                        width: sc.width,
+                    },
+                    span,
+                );
+                Some(())
+            },
+            UnOp::Plus => {
+                let (lo, hi) = self.read_u128_operand(e, span)?;
+                self.write_u128_result(dest, lo, hi, span)
+            },
+            UnOp::Neg => {
+                let (lo, hi) = self.read_u128_operand(e, span)?;
+                let (nlo, nhi) = self.u128_negate_pair(lo, hi, span);
+                self.write_u128_result(dest, nlo, nhi, span)
+            },
+            UnOp::BitNot => {
+                let (lo, hi) = self.read_u128_operand(e, span)?;
+                let nlo = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: nlo,
+                        src: Value::Reg(lo),
+                        width: 8,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::Xor,
+                        dst: nlo,
+                        src: Value::Imm(-1),
+                        width: 8,
+                    },
+                    span,
+                );
+                let nhi = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: nhi,
+                        src: Value::Reg(hi),
+                        width: 8,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::Xor,
+                        dst: nhi,
+                        src: Value::Imm(-1),
+                        width: 8,
+                    },
+                    span,
+                );
+                self.write_u128_result(dest, nlo, nhi, span)
+            },
+        }
     }
 
     fn lower_u128_bin(
@@ -5971,10 +6060,19 @@ impl<'a> Lowerer<'a> {
         self.lower_cast(dst, ty, e, span)
     }
 
-    fn lower_va_arg(&mut self, dst: Reg, ap: &Operand, ty: &Type, span: &Span) -> Option<()> {
-        let sc = scalar_of(ty)?;
+    fn va_arg_source(
+        &mut self,
+        ap: &Operand,
+        is_float: bool,
+        words: i64,
+        span: &Span,
+    ) -> Option<Reg> {
         let ap_addr = self.operand_as_address(ap, span)?;
-        let (off_disp, limit, step) = if sc.is_float { (4i64, 160i64, 16i64) } else { (0, 40, 8) };
+        let (off_disp, limit, reg_step, ovf_step) = if is_float {
+            (4i64, 176 - 16 * words, 16 * words, 8)
+        } else {
+            (0i64, 48 - 8 * words, 8 * words, 8 * words)
+        };
         let off32 = self.tmp_reg(RegClass::Gp, 4);
         self.emit(
             MirInstKind::Load {
@@ -6047,13 +6145,37 @@ impl<'a> Lowerer<'a> {
             },
             span,
         );
+        let ovf_use = if !is_float && words > 1 {
+            let raw = self.add_reg_values(ovf, Value::Imm(15), span);
+            let aligned = self.tmp_reg(RegClass::Gp, 8);
+            self.emit(
+                MirInstKind::Mov {
+                    dst: aligned,
+                    src: Value::Reg(raw),
+                    width: 8,
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Alu {
+                    op: AluOp::And,
+                    dst: aligned,
+                    src: Value::Imm(-16),
+                    width: 8,
+                },
+                span,
+            );
+            aligned
+        } else {
+            ovf
+        };
         let src = self.tmp_reg(RegClass::Gp, 8);
         self.emit(
             MirInstKind::Select {
                 dst: src,
                 cond,
                 then_: Value::Reg(reg_src),
-                else_: Value::Reg(ovf),
+                else_: Value::Reg(ovf_use),
             },
             span,
         );
@@ -6070,7 +6192,7 @@ impl<'a> Lowerer<'a> {
             MirInstKind::Alu {
                 op: AluOp::Add,
                 dst: inc_off,
-                src: Value::Imm(step),
+                src: Value::Imm(reg_step),
                 width: 4,
             },
             span,
@@ -6095,7 +6217,7 @@ impl<'a> Lowerer<'a> {
             },
             span,
         );
-        let ovf_next = self.add_reg_values(ovf, Value::Imm(8), span);
+        let ovf_next = self.add_reg_values(ovf_use, Value::Imm(ovf_step), span);
         let new_ovf = self.tmp_reg(RegClass::Gp, 8);
         self.emit(
             MirInstKind::Select {
@@ -6116,6 +6238,12 @@ impl<'a> Lowerer<'a> {
             },
             span,
         );
+        Some(src)
+    }
+
+    fn lower_va_arg(&mut self, dst: Reg, ap: &Operand, ty: &Type, span: &Span) -> Option<()> {
+        let sc = scalar_of(ty)?;
+        let src = self.va_arg_source(ap, sc.is_float, 1, span)?;
         self.emit(
             MirInstKind::Load {
                 dst,
@@ -6127,6 +6255,36 @@ impl<'a> Lowerer<'a> {
             },
             span,
         );
+        Some(())
+    }
+
+    fn lower_va_arg_128(&mut self, dst_addr: Reg, ap: &Operand, span: &Span) -> Option<()> {
+        let src = self.va_arg_source(ap, false, 2, span)?;
+        let lo = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Load {
+                dst: lo,
+                base: src,
+                index: None,
+                disp: 0,
+                width: 8,
+                signed: false,
+            },
+            span,
+        );
+        let hi = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Load {
+                dst: hi,
+                base: src,
+                index: None,
+                disp: 8,
+                width: 8,
+                signed: false,
+            },
+            span,
+        );
+        self.store_u128_to_addr(dst_addr, 0, lo, hi, span);
         Some(())
     }
 
@@ -6520,20 +6678,24 @@ impl<'a> Lowerer<'a> {
                     }
                     return None;
                 }
-                if is_128_ty(&dest.ty)
-                    || operand_type(l).is_some_and(|t| is_128_ty(&t))
-                    || operand_type(r).is_some_and(|t| is_128_ty(&t))
-                {
-                    return self.lower_u128_bin(dest, *op, l, r, span);
-                }
-                let dst = self.dest_vreg(dest)?;
-                let dest_sc = scalar_of(&dest.ty)?;
                 let mut hint_l = self.operand_type_hint(l);
                 let mut hint_r = self.operand_type_hint(r);
                 if let Some((lt, rt)) = self.ssa.bin_operand_ty_var(dest) {
                     hint_l = Some(lt.clone());
                     hint_r = Some(rt.clone());
                 }
+                if is_128_ty(&dest.ty)
+                    || operand_type(l).is_some_and(|t| is_128_ty(&t))
+                    || operand_type(r).is_some_and(|t| is_128_ty(&t))
+                    || operand_needs_128(l)
+                    || operand_needs_128(r)
+                    || hint_l.as_ref().is_some_and(is_128_ty)
+                    || hint_r.as_ref().is_some_and(is_128_ty)
+                {
+                    return self.lower_u128_bin(dest, *op, l, r, span);
+                }
+                let dst = self.dest_vreg(dest)?;
+                let dest_sc = scalar_of(&dest.ty)?;
                 let res_sc =
                     self.bin_result_scalar(*op, l, r, &dest.ty, hint_l.as_ref(), hint_r.as_ref())?;
                 let same_bits = res_sc.is_float == dest_sc.is_float
@@ -6581,6 +6743,12 @@ impl<'a> Lowerer<'a> {
             },
             InstKind::Un { op, e } => {
                 let dest = inst.dest.as_ref()?;
+                if is_128_ty(&dest.ty)
+                    || operand_type(e).is_some_and(|t| is_128_ty(&t))
+                    || operand_needs_128(e)
+                {
+                    return self.lower_u128_un(dest, *op, e, span);
+                }
                 let dst = self.dest_vreg(dest)?;
                 let ety = operand_type(e).unwrap_or_else(|| dest.ty.clone());
                 let sc = scalar_of(&ety)?;
@@ -7518,7 +7686,13 @@ impl<'a> Lowerer<'a> {
                 self.lower_call(dst, callee, args, ret_ty, span, ssa_arg_tys.as_deref())
             },
             InstKind::VaArg { ap, ty } => {
-                let dst = self.dest_vreg(inst.dest.as_ref()?)?;
+                let dest = inst.dest.as_ref()?;
+                if is_128_ty(ty) {
+                    let slot = self.local_slot_for_ty(&dest.base, &dest.ty)?;
+                    let dst_addr = self.frame_addr(slot, span);
+                    return self.lower_va_arg_128(dst_addr, ap, span);
+                }
+                let dst = self.dest_vreg(dest)?;
                 self.lower_va_arg(dst, ap, ty, span)
             },
             InstKind::InlineAsm { .. }
@@ -7944,10 +8118,11 @@ impl<'a> Lowerer<'a> {
         };
         let mut out = Vec::new();
         for phi in &bb.phis {
-            if aggregate_ty(&phi.dest.ty) {
-                // Aggregate SSA versions of one local share the base-name
-                // stack slot, so a same-base phi needs no copy.  Different
-                // bases are emitted as memory copies by `emit_phi_copies`.
+            if aggregate_ty(&phi.dest.ty) || is_128_ty(&phi.dest.ty) {
+                // Aggregate/128-bit SSA versions of one local share the
+                // base-name stack slot, so a same-base phi needs no copy.
+                // Different bases are emitted as memory copies by
+                // `emit_phi_copies`.
                 continue;
             }
             let dst = match self.vreg_for_var(&phi.dest) {
@@ -9325,9 +9500,6 @@ pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
                 if type_unsupported_leaf(ty) {
                     return Some("unsupported-comma-type");
                 }
-                if type_aggregate_value(ty) {
-                    return Some("aggregate-comma");
-                }
                 expr_bad(l).or_else(|| expr_bad(r))
             },
             Expr::Index { arr, idx, ty, .. } => {
@@ -9411,9 +9583,6 @@ pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
                 }
                 if v.register_name.is_some() && v.home.is_none() {
                     return Some("register-asm");
-                }
-                if v.cleanup_fn.is_some() {
-                    return Some("cleanup-local");
                 }
                 if v.is_static {
                     return None;
