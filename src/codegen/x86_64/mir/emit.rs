@@ -227,6 +227,150 @@ fn emit_x87_mem_op(cg: &mut Codegen, op: X87Op, m: &MemOperand) {
     emit_x87_mem_at(cg, op, base, m.disp);
 }
 
+fn emit_gs_mem(
+    cg: &mut Codegen,
+    op: GsMemOp,
+    dst: Option<Reg>,
+    addr: Reg,
+    src: Option<&Value>,
+    width: u8,
+    signed: bool,
+) {
+    emit(cg, &[0x65]);
+    match op {
+        GsMemOp::Load => {
+            if let Some(d) = dst {
+                emit_load(cg, d, addr, None, 0, width, signed);
+            }
+        },
+        GsMemOp::Store => {
+            if let Some(sv) = src {
+                emit_store_mem(cg, &MemOperand::new(addr, None, 0, width, signed), sv);
+            }
+        },
+        GsMemOp::Add => {
+            let Some(a) = gp_of(addr) else { return };
+            let Some(sv) = src else { return };
+            let src_n = match sv {
+                Value::Reg(r) => gp_of(*r).unwrap_or(0),
+                Value::Imm(_) => 0,
+            };
+            let mut out = Vec::new();
+            if width == 2 {
+                out.push(0x66);
+            }
+            push_rex(&mut out, width == 8, src_n, 0, a, width == 1 && src_n >= 4);
+            out.push(0x01);
+            push_modrm_mem(&mut out, src_n, a, None, 0);
+            emit(cg, &out);
+        },
+    }
+}
+
+fn emit_lock_cmpxchg(cg: &mut Codegen, addr: u8, src: u8, width: u8) {
+    let mut out = Vec::new();
+    out.push(0xF0);
+    if width == 2 {
+        out.push(0x66);
+    }
+    push_rex(&mut out, width == 8, src, 0, addr, width == 1 && src >= 4);
+    out.extend_from_slice(&[0x0F, 0xB1]);
+    push_modrm_mem(&mut out, src, addr, None, 0);
+    emit(cg, &out);
+}
+
+fn emit_atomic_rmw(
+    cg: &mut Codegen,
+    layout: &FrameLayout,
+    op: AtomicRmwOp,
+    dst: Reg,
+    addr_slot: u32,
+    rhs_slot: u32,
+    width: u8,
+) {
+    let base = Reg::Phys(layout.base);
+    let addr_off = layout
+        .slot_offsets
+        .get(addr_slot as usize)
+        .copied()
+        .unwrap_or(0);
+    let rhs_off = layout
+        .slot_offsets
+        .get(rhs_slot as usize)
+        .copied()
+        .unwrap_or(0);
+    emit_load(cg, Reg::Phys(PhysReg::gp(2)), base, None, addr_off, 8, false);
+    emit_load(cg, Reg::Phys(PhysReg::gp(0)), Reg::Phys(PhysReg::gp(2)), None, 0, width, false);
+    if op != AtomicRmwOp::Xchg {
+        emit_load(cg, Reg::Phys(PhysReg::gp(6)), base, None, rhs_off, width, false);
+    } else {
+        emit_load(cg, Reg::Phys(PhysReg::gp(1)), base, None, rhs_off, width, false);
+    }
+    let loop_lbl = cg.fresh_label();
+    cg.label(&loop_lbl);
+    if op != AtomicRmwOp::Xchg {
+        emit_mov_rr(cg, 1, 0, width);
+        match op {
+            AtomicRmwOp::Add => emit_alu_reg(cg, AluOp::Add, 1, 6, width),
+            AtomicRmwOp::Sub => emit_alu_reg(cg, AluOp::Sub, 1, 6, width),
+            AtomicRmwOp::And => emit_alu_reg(cg, AluOp::And, 1, 6, width),
+            AtomicRmwOp::Or => emit_alu_reg(cg, AluOp::Or, 1, 6, width),
+            AtomicRmwOp::Xor => emit_alu_reg(cg, AluOp::Xor, 1, 6, width),
+            AtomicRmwOp::Nand => {
+                emit_alu_reg(cg, AluOp::And, 1, 6, width);
+                emit_unary(cg, UnaryOp::Not, Reg::Phys(PhysReg::gp(1)), width);
+            },
+            AtomicRmwOp::Xchg => {},
+        }
+    }
+    emit_lock_cmpxchg(cg, 2, 1, width);
+    emit_jcc(cg, Cc::Ne, &loop_lbl);
+    if let Some(d) = gp_of(dst) {
+        if d != 0 {
+            emit_mov_rr(cg, d, 0, width);
+        }
+    }
+}
+
+fn emit_atomic_cas(
+    cg: &mut Codegen,
+    layout: &FrameLayout,
+    dst: Reg,
+    addr_slot: u32,
+    expected_slot: u32,
+    desired_slot: u32,
+    width: u8,
+    bool_result: bool,
+) {
+    let base = Reg::Phys(layout.base);
+    let addr_off = layout
+        .slot_offsets
+        .get(addr_slot as usize)
+        .copied()
+        .unwrap_or(0);
+    let exp_off = layout
+        .slot_offsets
+        .get(expected_slot as usize)
+        .copied()
+        .unwrap_or(0);
+    let des_off = layout
+        .slot_offsets
+        .get(desired_slot as usize)
+        .copied()
+        .unwrap_or(0);
+    emit_load(cg, Reg::Phys(PhysReg::gp(2)), base, None, addr_off, 8, false);
+    emit_load(cg, Reg::Phys(PhysReg::gp(0)), base, None, exp_off, width, false);
+    emit_load(cg, Reg::Phys(PhysReg::gp(1)), base, None, des_off, width, false);
+    emit_lock_cmpxchg(cg, 2, 1, width);
+    if bool_result {
+        emit_setcc(cg, Cc::E, dst);
+    } else if let Some(d) = gp_of(dst) {
+        if d != 0 {
+            emit_mov_rr(cg, d, 0, width);
+        }
+    }
+}
+
 fn emit_x87_env(cg: &mut Codegen, op: X87EnvOp, dst: &Option<Reg>, mem: Option<&MemOperand>) {
     match op {
         X87EnvOp::StMxcsr => {
@@ -2534,6 +2678,38 @@ fn emit_inst(
         } => emit_x87_cvt(cg, *kind, dst, src, scratch.as_ref()),
         X87StoreSt0 { dst } => emit_x87_fstp_ld(cg, dst),
         X87Env { op, dst, mem } => emit_x87_env(cg, *op, dst, mem.as_ref()),
+        AtomicRmw {
+            op,
+            dst,
+            addr_slot,
+            rhs_slot,
+            width,
+        } => emit_atomic_rmw(cg, layout, *op, *dst, *addr_slot, *rhs_slot, *width),
+        AtomicCas {
+            dst,
+            addr_slot,
+            expected_slot,
+            desired_slot,
+            width,
+            bool_result,
+        } => emit_atomic_cas(
+            cg,
+            layout,
+            *dst,
+            *addr_slot,
+            *expected_slot,
+            *desired_slot,
+            *width,
+            *bool_result,
+        ),
+        GsMem {
+            op,
+            dst,
+            addr,
+            src,
+            width,
+            signed,
+        } => emit_gs_mem(cg, *op, *dst, *addr, src.as_ref(), *width, *signed),
         Cmov {
             dst,
             cond,

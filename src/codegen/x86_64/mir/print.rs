@@ -402,6 +402,53 @@ fn fmt_kind(k: &MirInstKind, locs: Option<&[AllocLoc]>) -> String {
         MirInstKind::X87StoreSt0 { dst } => {
             format!("x87store_st0({})", mem(dst.base, dst.index, dst.disp, locs))
         },
+        MirInstKind::AtomicRmw {
+            op,
+            dst,
+            addr_slot,
+            rhs_slot,
+            width,
+        } => format!(
+            "atomicrmw.{:?}{}({}, addr{}, rhs{} -> {})",
+            op,
+            width * 8,
+            reg(*dst, locs),
+            addr_slot,
+            rhs_slot,
+            reg(*dst, locs)
+        ),
+        MirInstKind::AtomicCas {
+            dst,
+            addr_slot,
+            expected_slot,
+            desired_slot,
+            width,
+            bool_result,
+        } => format!(
+            "atomiccas{}{}({}, addr{}, exp{}, des{} -> {})",
+            width * 8,
+            if *bool_result { ".bool" } else { "" },
+            reg(*dst, locs),
+            addr_slot,
+            expected_slot,
+            desired_slot,
+            reg(*dst, locs)
+        ),
+        MirInstKind::GsMem {
+            op,
+            dst,
+            addr,
+            src,
+            width,
+            ..
+        } => format!(
+            "gsmem.{:?}{}({}[{}], {})",
+            op,
+            width * 8,
+            dst.map(|d| reg(d, locs)).unwrap_or("_".into()),
+            reg(*addr, locs),
+            src.as_ref().map(|v| val(v, locs)).unwrap_or("_".into())
+        ),
         MirInstKind::X87Env { op, dst, mem: mopt } => format!(
             "x87env.{:?}({}, {})",
             op,

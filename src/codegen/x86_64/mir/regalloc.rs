@@ -339,6 +339,31 @@ pub(crate) fn inst_uses_defs_kind(kind: &MirInstKind) -> (Vec<Reg>, Vec<Reg>) {
                 }
             }
         },
+        AtomicRmw { dst, .. } => {
+            defs.push(*dst);
+            for n in [0u8, 1, 2, 6] {
+                defs.push(Reg::Phys(PhysReg::gp(n)));
+            }
+        },
+        AtomicCas { dst, .. } => {
+            defs.push(*dst);
+            for n in [0u8, 1, 2] {
+                defs.push(Reg::Phys(PhysReg::gp(n)));
+            }
+        },
+        GsMem {
+            op, dst, addr, src, ..
+        } => {
+            uses.push(*addr);
+            if let Some(v) = src {
+                push_value_reg(v, &mut uses);
+            }
+            if matches!(op, GsMemOp::Load) {
+                if let Some(d) = dst {
+                    defs.push(*d);
+                }
+            }
+        },
         SpillLoad { dst, .. } => defs.push(*dst),
         SpillStore { src, .. } => push_value_reg(src, &mut uses),
         Nop => {},

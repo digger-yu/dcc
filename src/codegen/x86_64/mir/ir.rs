@@ -414,6 +414,24 @@ pub enum X87CmpKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GsMemOp {
+    Load,
+    Store,
+    Add,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomicRmwOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Nand,
+    Xchg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum X87EnvOp {
     StMxcsr,
     LdMxcsr,
@@ -659,6 +677,34 @@ pub enum MirInstKind {
         op: X87EnvOp,
         dst: Option<Reg>,
         mem: Option<MemOperand>,
+    },
+    /// Atomic read-modify-write through a pointer stored in `addr_slot` using
+    /// the rhs value in `rhs_slot`; `dst` receives the old value.
+    AtomicRmw {
+        op: AtomicRmwOp,
+        dst: Reg,
+        addr_slot: u32,
+        rhs_slot: u32,
+        width: u8,
+    },
+    /// Atomic compare-and-swap through `addr_slot` with expected/desired
+    /// values in stack slots.  `dst` receives the old value or success bool.
+    AtomicCas {
+        dst: Reg,
+        addr_slot: u32,
+        expected_slot: u32,
+        desired_slot: u32,
+        width: u8,
+        bool_result: bool,
+    },
+    /// Segment-prefixed per-CPU memory access (`%gs:[addr]`).
+    GsMem {
+        op: GsMemOp,
+        dst: Option<Reg>,
+        addr: Reg,
+        src: Option<Value>,
+        width: u8,
+        signed: bool,
     },
     /// Conditional move with an explicit truthiness condition (0 = else).
     Cmov {
@@ -1127,6 +1173,9 @@ impl MirInstKind {
                 | X87Cvt { .. }
                 | X87StoreSt0 { .. }
                 | X87Env { .. }
+                | AtomicRmw { .. }
+                | AtomicCas { .. }
+                | GsMem { .. }
         );
         let pure = matches!(
             self,
@@ -1397,6 +1446,16 @@ pub(crate) fn map_regs_in_kind(kind: &mut MirInstKind, map: &mut dyn FnMut(&mut 
                 m.map_regs(map);
             }
         },
+        AtomicRmw { dst, .. } | AtomicCas { dst, .. } => r(dst, map),
+        GsMem { dst, addr, src, .. } => {
+            if let Some(d) = dst.as_mut() {
+                r(d, map);
+            }
+            r(addr, map);
+            if let Some(sv) = src.as_mut() {
+                v(sv, map);
+            }
+        },
         StoreOutgoing { src, .. } => v(src, map),
         SpillLoad { dst, .. } => r(dst, map),
         SpillStore { src, .. } => v(src, map),
@@ -1619,6 +1678,17 @@ pub(crate) fn map_use_regs_in_kind(
                 addr(&mut m.base, &mut m.index, max_width, map);
             }
         },
+        AtomicRmw { .. } | AtomicCas { .. } => {},
+        GsMem {
+            addr, src, width, ..
+        } => {
+            if *width <= max_width {
+                r(addr, map);
+                if let Some(sv) = src.as_mut() {
+                    v(sv, map);
+                }
+            }
+        },
         StoreOutgoing { src, width, .. } | SpillStore { src, width, .. } => {
             if *width <= max_width {
                 v(src, map);
@@ -1702,6 +1772,23 @@ pub(crate) fn visit_def_regs(kind: &MirInstKind, f: &mut dyn FnMut(Reg)) {
                 if matches!(op, X87EnvOp::FnstswAx) {
                     f(Reg::Phys(PhysReg::gp(0)));
                 }
+            }
+        },
+        AtomicRmw { dst, .. } => {
+            f(*dst);
+            for n in [0u8, 1, 2, 6] {
+                f(Reg::Phys(PhysReg::gp(n)));
+            }
+        },
+        AtomicCas { dst, .. } => {
+            f(*dst);
+            for n in [0u8, 1, 2] {
+                f(Reg::Phys(PhysReg::gp(n)));
+            }
+        },
+        GsMem { dst, .. } => {
+            if let Some(d) = dst {
+                f(*d);
             }
         },
     }

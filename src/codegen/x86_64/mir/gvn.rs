@@ -817,6 +817,13 @@ fn rename_uses_in_kind(kind: &mut MirInstKind, map: &mut dyn FnMut(&mut Reg)) {
                 addr_core(&mut m.base, &mut m.index, map);
             }
         },
+        AtomicRmw { .. } | AtomicCas { .. } => {},
+        GsMem { addr, src, .. } => {
+            r(addr, map);
+            if let Some(sv) = src {
+                v(sv, map);
+            }
+        },
     }
 }
 

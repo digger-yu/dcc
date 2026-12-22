@@ -1215,6 +1215,18 @@ fn rewrite_spills(
                         m.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
                     }
                 },
+                AtomicRmw { dst, .. } | AtomicCas { dst, .. } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                },
+                GsMem { dst, addr, src, .. } => {
+                    *addr = remap_reg(*addr, &alloc.locs, &use_scratch);
+                    if let Some(d) = dst.as_mut() {
+                        *d = remap_def(*d, &alloc.locs, &def_scratch, &use_scratch);
+                    }
+                    if let Some(sv) = src.as_mut() {
+                        *sv = remap_value(sv, &alloc.locs, &use_scratch);
+                    }
+                },
                 Nop => {},
             }
             new_insts.extend(pre);
@@ -3273,7 +3285,11 @@ fn forward_frame_store_loads(mir: &mut MirFunction, slot_offsets: &[i64], frame_
         for mut inst in old {
             let mut handled_store = false;
             match &inst.kind {
-                MirInstKind::Call { .. } | MirInstKind::CallRaw { .. } => {
+                MirInstKind::Call { .. }
+                | MirInstKind::CallRaw { .. }
+                | MirInstKind::AtomicRmw { .. }
+                | MirInstKind::AtomicCas { .. }
+                | MirInstKind::GsMem { .. } => {
                     pending.clear();
                 },
                 MirInstKind::SpillStore { .. } => {
@@ -3473,6 +3489,29 @@ fn forward_frame_store_loads(mir: &mut MirFunction, slot_offsets: &[i64], frame_
                             if lo < b && a < hi {
                                 escaped[i] = true;
                             }
+                        }
+                    }
+                },
+                MirInstKind::AtomicRmw {
+                    addr_slot,
+                    rhs_slot,
+                    ..
+                } => {
+                    for &sl in &[*addr_slot, *rhs_slot] {
+                        if (sl as usize) < nslots {
+                            read[sl as usize] = true;
+                        }
+                    }
+                },
+                MirInstKind::AtomicCas {
+                    addr_slot,
+                    expected_slot,
+                    desired_slot,
+                    ..
+                } => {
+                    for &sl in &[*addr_slot, *expected_slot, *desired_slot] {
+                        if (sl as usize) < nslots {
+                            read[sl as usize] = true;
                         }
                     }
                 },

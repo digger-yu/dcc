@@ -3796,6 +3796,443 @@ impl<'a> Lowerer<'a> {
         Some(out)
     }
 
+    fn sync_slot_store(&mut self, val: Value, width: u8, span: &Span) -> Option<u32> {
+        let slot = self.mir.new_stack_slot(16, 8, None);
+        let addr = self.frame_addr(slot, span);
+        self.emit(
+            MirInstKind::Store {
+                base: addr,
+                index: None,
+                disp: 0,
+                src: val,
+                width,
+            },
+            span,
+        );
+        Some(slot)
+    }
+
+    fn lower_sync_builtin(
+        &mut self,
+        dst: Option<Reg>,
+        name: &str,
+        args: &[Operand],
+        ret_ty: &Type,
+        span: &Span,
+    ) -> Option<()> {
+        let ptr_sc = Scalar {
+            is_bool: false,
+            is_float: false,
+            width: 8,
+            signed: false,
+        };
+        let pv = self.lower_operand_value(args.first()?, Some(ptr_sc), span)?;
+        let pv = self.coerce_value(pv, &args[0], ptr_sc, span);
+        let pv = match pv {
+            Value::Reg(r) => Value::Reg(r),
+            Value::Imm(x) => Value::Reg(self.materialize_imm(x, ptr_sc, span)),
+        };
+        let ptr_ty = operand_type(&args[0]).or_else(|| self.operand_type_hint(&args[0]));
+        let pointee = match ptr_ty {
+            Some(Type::Ptr(q)) => q.base.clone(),
+            Some(Type::Array(e, _)) => e.base.clone(),
+            _ => ret_ty.clone(),
+        };
+        let sc = scalar_of(&pointee).unwrap_or(Scalar {
+            is_bool: false,
+            is_float: false,
+            width: 4,
+            signed: true,
+        });
+        let width = sc.width.max(1);
+        let addr_slot = self.sync_slot_store(pv, 8, span)?;
+        let ret_sc = scalar_of(ret_ty).unwrap_or(sc);
+        let ret_w = ret_sc.width.max(4);
+        let is_cas_bool = name == "__sync_bool_compare_and_swap";
+        if matches!(name, "__sync_bool_compare_and_swap" | "__sync_val_compare_and_swap") {
+            let expected = self.lower_operand_value(&args[1], Some(sc), span)?;
+            let expected = self.coerce_value(expected, &args[1], sc, span);
+            let desired = self.lower_operand_value(&args[2], Some(sc), span)?;
+            let desired = self.coerce_value(desired, &args[2], sc, span);
+            let expected_slot = self.sync_slot_store(expected, width, span)?;
+            let desired_slot = self.sync_slot_store(desired, width, span)?;
+            let target = dst.unwrap_or_else(|| self.tmp_reg(RegClass::Gp, ret_w));
+            self.emit(
+                MirInstKind::AtomicCas {
+                    dst: target,
+                    addr_slot,
+                    expected_slot,
+                    desired_slot,
+                    width,
+                    bool_result: is_cas_bool,
+                },
+                span,
+            );
+            if let Some(d) = dst {
+                if d != target && !is_cas_bool {
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: d,
+                            src: Value::Reg(target),
+                            width: ret_w,
+                        },
+                        span,
+                    );
+                }
+            }
+            return Some(());
+        }
+        let (op, rhs_operand, return_new) = match name {
+            "__sync_fetch_and_add" => (AtomicRmwOp::Add, args.get(1), false),
+            "__sync_fetch_and_sub" => (AtomicRmwOp::Sub, args.get(1), false),
+            "__sync_fetch_and_or" => (AtomicRmwOp::Or, args.get(1), false),
+            "__sync_fetch_and_and" => (AtomicRmwOp::And, args.get(1), false),
+            "__sync_fetch_and_xor" => (AtomicRmwOp::Xor, args.get(1), false),
+            "__sync_fetch_and_nand" => (AtomicRmwOp::Nand, args.get(1), false),
+            "__sync_add_and_fetch" => (AtomicRmwOp::Add, args.get(1), true),
+            "__sync_sub_and_fetch" => (AtomicRmwOp::Sub, args.get(1), true),
+            "__sync_or_and_fetch" => (AtomicRmwOp::Or, args.get(1), true),
+            "__sync_and_and_fetch" => (AtomicRmwOp::And, args.get(1), true),
+            "__sync_xor_and_fetch" => (AtomicRmwOp::Xor, args.get(1), true),
+            "__sync_nand_and_fetch" => (AtomicRmwOp::Nand, args.get(1), true),
+            "__sync_lock_test_and_set" => (AtomicRmwOp::Xchg, args.get(1), false),
+            "__sync_lock_release" => (AtomicRmwOp::Xchg, None, false),
+            _ => return None,
+        };
+        let rhs = if let Some(arg) = rhs_operand {
+            let v = self.lower_operand_value(arg, Some(sc), span)?;
+            self.coerce_value(v, arg, sc, span)
+        } else {
+            Value::Imm(0)
+        };
+        let rhs_slot = self.sync_slot_store(rhs.clone(), width, span)?;
+        let old = self.tmp_reg(RegClass::Gp, width.max(4));
+        self.emit(
+            MirInstKind::AtomicRmw {
+                op,
+                dst: old,
+                addr_slot,
+                rhs_slot,
+                width,
+            },
+            span,
+        );
+        if let Some(d) = dst {
+            let result = if return_new {
+                let newv = self.tmp_reg(RegClass::Gp, width.max(4));
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: newv,
+                        src: Value::Reg(old),
+                        width: width.max(4),
+                    },
+                    span,
+                );
+                if op == AtomicRmwOp::Nand {
+                    self.emit(
+                        MirInstKind::Alu {
+                            op: AluOp::And,
+                            dst: newv,
+                            src: rhs,
+                            width: width.max(4),
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Unary {
+                            op: UnaryOp::Not,
+                            dst: newv,
+                            width: width.max(4),
+                        },
+                        span,
+                    );
+                } else {
+                    let aop = match op {
+                        AtomicRmwOp::Add => AluOp::Add,
+                        AtomicRmwOp::Sub => AluOp::Sub,
+                        AtomicRmwOp::And => AluOp::And,
+                        AtomicRmwOp::Or => AluOp::Or,
+                        AtomicRmwOp::Xor => AluOp::Xor,
+                        _ => AluOp::Add,
+                    };
+                    self.emit(
+                        MirInstKind::Alu {
+                            op: aop,
+                            dst: newv,
+                            src: rhs,
+                            width: width.max(4),
+                        },
+                        span,
+                    );
+                }
+                newv
+            } else {
+                old
+            };
+            self.emit(
+                MirInstKind::Mov {
+                    dst: d,
+                    src: Value::Reg(result),
+                    width: ret_w,
+                },
+                span,
+            );
+        }
+        Some(())
+    }
+
+    fn lower_percpu_builtin(
+        &mut self,
+        dst: Option<Reg>,
+        name: &str,
+        args: &[Operand],
+        ret_ty: &Type,
+        span: &Span,
+    ) -> Option<()> {
+        let first = args.first()?;
+        let var_ty = operand_type(first)
+            .or_else(|| self.operand_type_hint(first))
+            .unwrap_or_else(|| ret_ty.clone());
+        let sc = scalar_of(&var_ty).unwrap_or(Scalar {
+            is_bool: false,
+            is_float: false,
+            width: 4,
+            signed: true,
+        });
+        if sc.is_float {
+            return None;
+        }
+        let width = sc.width.max(1);
+        let addr = match first {
+            Operand::SymAddr(n, _) | Operand::FnAddr(n, _) => self.sym_addr(n, false, span),
+            Operand::Var(v) => {
+                let base = v.base.clone();
+                let ty = v.ty.clone();
+                self.object_addr_for_base(&base, &ty, span)?
+            },
+            _ => return None,
+        };
+        if name == "__builtin_dcc_this_cpu_read" {
+            let target = dst.unwrap_or_else(|| self.tmp_reg(RegClass::Gp, width.max(4)));
+            self.emit(
+                MirInstKind::GsMem {
+                    op: GsMemOp::Load,
+                    dst: Some(target),
+                    addr,
+                    src: None,
+                    width,
+                    signed: sc.signed,
+                },
+                span,
+            );
+            return Some(());
+        }
+        let v = self.lower_operand_value(args.get(1)?, Some(sc), span)?;
+        let v = self.coerce_value(v, args.get(1)?, sc, span);
+        let src_reg = match v {
+            Value::Reg(r) => r,
+            Value::Imm(x) => self.materialize_imm(x, sc, span),
+        };
+        let op = if name == "__builtin_dcc_this_cpu_add" {
+            GsMemOp::Add
+        } else {
+            GsMemOp::Store
+        };
+        self.emit(
+            MirInstKind::GsMem {
+                op,
+                dst: None,
+                addr,
+                src: Some(Value::Reg(src_reg)),
+                width,
+                signed: sc.signed,
+            },
+            span,
+        );
+        if let Some(d) = dst {
+            self.emit(
+                MirInstKind::Mov {
+                    dst: d,
+                    src: Value::Imm(0),
+                    width: 4,
+                },
+                span,
+            );
+        }
+        Some(())
+    }
+
+    fn lower_shuffle_builtin(
+        &mut self,
+        dst: Option<Reg>,
+        args: &[Operand],
+        _ret_ty: &Type,
+        span: &Span,
+    ) -> Option<()> {
+        if args.len() < 2 {
+            return None;
+        }
+        let dst_addr = dst?;
+        let nsrc = (args.len() - 1).clamp(1, 2);
+        let mut src_infos: Vec<(Reg, usize)> = Vec::with_capacity(nsrc);
+        let mut elem_ty: Option<Type> = None;
+        let mut src_total = 0usize;
+        for si in 0..nsrc {
+            let ty = operand_type(&args[si]).or_else(|| self.operand_type_hint(&args[si]))?;
+            let (q, n) = match &ty {
+                Type::Vector(q, n) => (q.base.clone(), *n),
+                _ => return None,
+            };
+            if let Some(et) = elem_ty.as_ref() {
+                if *et != q {
+                    return None;
+                }
+            } else {
+                elem_ty = Some(q);
+            }
+            let addr = self.aggregate_operand_addr(&args[si], &ty, span)?;
+            src_infos.push((addr, n));
+            src_total += n;
+        }
+        let elem_ty = elem_ty?;
+        let mask_ty = operand_type(&args[nsrc]).or_else(|| self.operand_type_hint(&args[nsrc]))?;
+        let (mask_elem_ty, out_count) = match &mask_ty {
+            Type::Vector(q, n) => (q.base.clone(), *n),
+            _ => return None,
+        };
+        let mask_sc = scalar_of(&mask_elem_ty)?;
+        let mask_const = matches!(&args[nsrc], Operand::Var(v) if v.base.starts_with("__dcc_cl"));
+        let mask_addr = self.aggregate_operand_addr(&args[nsrc], &mask_ty, span)?;
+        let elem_size = elem_ty.size().max(1);
+        let mask_elsz = mask_elem_ty.size().clamp(1, 8);
+        if src_total == 0 || out_count == 0 || elem_size == 0 {
+            return None;
+        }
+        let concat = self.new_temp_slot_addr((src_total * elem_size) as i64, 16, span);
+        let mut acc = 0i64;
+        for (addr, n) in src_infos {
+            let bytes = (elem_size * n) as i64;
+            self.copy_aggregate_between(concat, acc, addr, 0, bytes, span);
+            acc += bytes;
+        }
+        for i in 0..out_count {
+            let mut idx = self.tmp_reg(RegClass::Gp, 8);
+            self.emit(
+                MirInstKind::Load {
+                    dst: idx,
+                    base: mask_addr,
+                    index: None,
+                    disp: (i * mask_elsz) as i64,
+                    width: mask_elsz as u8,
+                    signed: !mask_const && mask_sc.signed,
+                },
+                span,
+            );
+            if src_total.is_power_of_two() {
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::And,
+                        dst: idx,
+                        src: Value::Imm((src_total - 1) as i64),
+                        width: 8,
+                    },
+                    span,
+                );
+            } else {
+                let in_range = self.tmp_reg(RegClass::Gp, 4);
+                self.emit(
+                    MirInstKind::CmpSet {
+                        dst: in_range,
+                        lhs: Value::Reg(idx),
+                        rhs: Value::Imm(src_total as i64),
+                        width: 8,
+                        signed: false,
+                        is_float: false,
+                        cc: Cc::B,
+                    },
+                    span,
+                );
+                let clamped = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::Select {
+                        dst: clamped,
+                        cond: in_range,
+                        then_: Value::Reg(idx),
+                        else_: Value::Imm(src_total as i64 - 1),
+                    },
+                    span,
+                );
+                idx = clamped;
+            }
+            if elem_size > 1 {
+                if elem_size.is_power_of_two() {
+                    self.emit(
+                        MirInstKind::Shift {
+                            op: ShiftOp::Shl,
+                            dst: idx,
+                            count: Value::Imm(elem_size.trailing_zeros() as i64),
+                            width: 8,
+                        },
+                        span,
+                    );
+                } else {
+                    self.emit(
+                        MirInstKind::Imul {
+                            dst: idx,
+                            src: Value::Imm(elem_size as i64),
+                            width: 8,
+                        },
+                        span,
+                    );
+                }
+            }
+            let src_ptr = self.tmp_reg(RegClass::Gp, 8);
+            self.emit(
+                MirInstKind::Lea {
+                    dst: src_ptr,
+                    base: concat,
+                    index: Some((idx, 1)),
+                    disp: 0,
+                    width: 8,
+                },
+                span,
+            );
+            let disp = (i * elem_size) as i64;
+            match elem_size {
+                1 | 2 | 4 | 8 => {
+                    let tmp = self.tmp_reg(RegClass::Gp, elem_size as u8);
+                    self.emit(
+                        MirInstKind::Load {
+                            dst: tmp,
+                            base: src_ptr,
+                            index: None,
+                            disp: 0,
+                            width: elem_size as u8,
+                            signed: false,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Store {
+                            base: dst_addr,
+                            index: None,
+                            disp,
+                            src: Value::Reg(tmp),
+                            width: elem_size as u8,
+                        },
+                        span,
+                    );
+                },
+                16 => {
+                    let (lo, hi) = self.load_u128_from_addr(src_ptr, 0, span);
+                    self.store_u128_to_addr(dst_addr, disp, lo, hi, span);
+                },
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
     fn lower_builtin_call(
         &mut self,
         dst: Option<Reg>,
@@ -4410,6 +4847,12 @@ impl<'a> Lowerer<'a> {
                 self.copy_aggregate_between(dst, 0, src, 0, 16, span);
                 Some(())
             },
+            "__builtin_dcc_this_cpu_read"
+            | "__builtin_dcc_this_cpu_write"
+            | "__builtin_dcc_this_cpu_add" => {
+                self.lower_percpu_builtin(dst, name, args, ret_ty, span)
+            },
+            "__builtin_shuffle" => self.lower_shuffle_builtin(dst, args, ret_ty, span),
             "__builtin_isinf"
             | "__builtin_isinff"
             | "__builtin_isinfl"
@@ -4553,6 +4996,22 @@ impl<'a> Lowerer<'a> {
                 self.emit(MirInstKind::FloatConst { dst, bits, width }, span);
                 Some(())
             },
+            "__sync_fetch_and_add"
+            | "__sync_fetch_and_sub"
+            | "__sync_fetch_and_or"
+            | "__sync_fetch_and_and"
+            | "__sync_fetch_and_xor"
+            | "__sync_fetch_and_nand"
+            | "__sync_add_and_fetch"
+            | "__sync_sub_and_fetch"
+            | "__sync_or_and_fetch"
+            | "__sync_and_and_fetch"
+            | "__sync_xor_and_fetch"
+            | "__sync_nand_and_fetch"
+            | "__sync_bool_compare_and_swap"
+            | "__sync_val_compare_and_swap"
+            | "__sync_lock_test_and_set"
+            | "__sync_lock_release" => self.lower_sync_builtin(dst, name, args, ret_ty, span),
             "fegetround" => {
                 let slot = self.new_temp_slot_addr(8, 4, span);
                 let mem = MemOperand::new(slot, None, 0, 4, false);
@@ -14443,6 +14902,26 @@ fn mir_builtin_supported(name: &str) -> bool {
             | "feclearexcept"
             | "feraiseexcept"
             | "fetestexcept"
+            | "__sync_fetch_and_add"
+            | "__sync_fetch_and_sub"
+            | "__sync_fetch_and_or"
+            | "__sync_fetch_and_and"
+            | "__sync_fetch_and_xor"
+            | "__sync_fetch_and_nand"
+            | "__sync_add_and_fetch"
+            | "__sync_sub_and_fetch"
+            | "__sync_or_and_fetch"
+            | "__sync_and_and_fetch"
+            | "__sync_xor_and_fetch"
+            | "__sync_nand_and_fetch"
+            | "__sync_bool_compare_and_swap"
+            | "__sync_val_compare_and_swap"
+            | "__sync_lock_test_and_set"
+            | "__sync_lock_release"
+            | "__builtin_dcc_this_cpu_read"
+            | "__builtin_dcc_this_cpu_write"
+            | "__builtin_dcc_this_cpu_add"
+            | "__builtin_shuffle"
     ) || mir_forward_builtin(name).is_some()
         || mir_mem_builtin(name)
 }
