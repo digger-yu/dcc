@@ -7,46 +7,24 @@ add $0x18,%rsp
 ret
 <nop padding>
 sum_ptf:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-movsd %xmm0,-0x18(%r13)
-lea -0x18(%r13),%rax
-movss (%rax),%xmm0
-sub $0x8,%rsp
-movss %xmm0,(%rsp)
-lea -0x18(%r13),%rax
-add $0x4,%rax
-movss (%rax),%xmm0
-movapd %xmm0,%xmm1
-movss (%rsp),%xmm0
-add $0x8,%rsp
-addss %xmm1,%xmm0
-add $0x20,%rsp
-pop %r13
+sub $0x18,%rsp
+movsd %xmm0,0x8(%rsp)
+movss 0x8(%rsp),%xmm1
+movss 0xc(%rsp),%xmm0
+addss %xmm0,%xmm1
+movsd %xmm1,%xmm0
+add $0x18,%rsp
 ret
 <nop padding>
 make_pair:
-push %r13
-mov %rsp,%r13
-sub $0x50,%rsp
-mov %rbx,-0x8(%r13)
-mov %r12,-0x10(%r13)
-mov %rdi,%rbx
-mov %rsi,%r12
-lea -0x20(%r13),%rax
-mov %rax,%rcx
-mov %rbx,%rax
-mov %rax,(%rcx)
-lea -0x20(%r13),%rax
-add $0x8,%rax
-mov %rax,%rcx
-mov %r12,%rax
-mov %rax,(%rcx)
-mov -0x20(%r13),%rax
-mov -0x18(%r13),%rdx
-mov -0x8(%r13),%rbx
-mov -0x10(%r13),%r12
-add $0x50,%rsp
-pop %r13
+sub $0x18,%rsp
+lea (%rsp),%rcx
+mov %rdi,(%rcx)
+mov (%rcx),%rax
+mov %rsi,0x8(%rcx)
+mov 0x8(%rcx),%rax
+mov %rcx,%r10
+mov (%r10),%rax
+mov 0x8(%r10),%rdx
+add $0x18,%rsp
 ret

@@ -1,29 +1,15 @@
 bar:
-push %r13
-mov %rsp,%r13
-sub $0x40010,%rsp
-push %rcx
-push %rsi
-push %rdi
-mov $0x40000,%ecx
-lea 0x10(%r13),%rsi
-lea -0x40008(%r13),%rdi
-rep movsb (%rsi),(%rdi)
-pop %rdi
-pop %rsi
-pop %rcx
-lea 0x0(%rip),%rax
-push %rax
-lea 0x0(%rip),%rax
-mov (%rax),%eax
-mov %rax,-0x8(%r13)
-mov -0x40008(%r13),%r8d
-add %r8d,%eax
-pop %rcx
+sub $0x40008,%rsp
+lea (%rsp),%rdi
+lea 0x40010(%rsp),%rsi
+mov $0x40000,%rdx
+call <bar>
+movslq (%rsp),%rdx
+lea 0x0(%rip),%rcx
+movslq (%rcx),%rax
+lea (%rax,%rdx,1),%eax
 mov %eax,(%rcx)
-xor %eax,%eax
-add $0x40010,%rsp
-pop %r13
+add $0x40008,%rsp
 ret
 <nop padding>
 foo:

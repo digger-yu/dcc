@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{ArraySize, BinOp, Expr, FuncDecl, Program, QualType, TyBox, Type, UnOp};
+use crate::codegen::x86_64::codegen::AbiClass;
 use crate::diagnostics::Span;
 use crate::ssa::ir::{
     BasicBlock, Function as SsaFunction, Inst, InstKind, Operand, Phi, SsaVar, Terminator,
@@ -142,11 +143,11 @@ fn deref_ty(ty: &Type) -> &Type {
     }
 }
 
-fn aggregate_ty(ty: &Type) -> bool {
+pub(super) fn aggregate_ty(ty: &Type) -> bool {
     matches!(ty, Type::Array(..) | Type::Struct(..) | Type::Union(..))
 }
 
-fn is_128_ty(ty: &Type) -> bool {
+pub(super) fn is_128_ty(ty: &Type) -> bool {
     matches!(ty, Type::Int128 | Type::UInt128)
 }
 
@@ -371,11 +372,8 @@ fn field_layout(
     };
     let is_union = looked_up.map(|(_, u)| *u).unwrap_or(declared_union);
     let (f, extra) = crate::ast::find_field(fields, field)?;
-    let off = if is_union {
-        extra as i64
-    } else {
-        (f.offset + extra) as i64
-    };
+    let _ = is_union;
+    let off = (f.offset + extra) as i64;
     let bits = f
         .bit_width
         .map(|w| (f.bit_offset, w, f.bitfield_unit_size_in(fields) as u32));
@@ -417,6 +415,7 @@ struct Lowerer<'a> {
     va_named_xmm: u32,
     va_overflow_disp: i64,
     frame_base: u8,
+    sret_ptr: Option<Reg>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -531,7 +530,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn object_addr_for_base(&mut self, base: &str, ty: &Type, span: &Span) -> Option<Reg> {
-        let aggregate_temp = aggregate_ty(ty)
+        let aggregate_temp = (aggregate_ty(ty) || is_128_ty(ty))
             && !self.global_names.contains(base)
             && !self.func_names.contains(base);
         if self.is_local_name(base) || aggregate_temp {
@@ -553,6 +552,44 @@ impl<'a> Lowerer<'a> {
         size: i64,
         span: &Span,
     ) {
+        if size > 128 {
+            let ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
+            let adjust = |lw: &mut Self, base: Reg, disp: i64| -> Reg {
+                if disp == 0 {
+                    return base;
+                }
+                let r = lw.tmp_reg(RegClass::Gp, 8);
+                lw.emit(
+                    MirInstKind::Lea {
+                        dst: r,
+                        base,
+                        index: None,
+                        disp,
+                        width: 8,
+                    },
+                    span,
+                );
+                r
+            };
+            let dst = adjust(self, dst_base, dst_disp);
+            let src = adjust(self, src_base, src_disp);
+            self.emit(
+                MirInstKind::CallRaw {
+                    dst: None,
+                    direct: Some("memcpy".to_string()),
+                    indirect: None,
+                    args: vec![
+                        (Value::Reg(dst), ptr_ty.clone()),
+                        (Value::Reg(src), ptr_ty),
+                        (Value::Imm(size), Type::ULong),
+                    ],
+                    ret_ty: Type::Void,
+                    is_variadic: false,
+                },
+                span,
+            );
+            return;
+        }
         let mut off = 0i64;
         for (w, _) in [(8i64, ()), (4, ()), (2, ()), (1, ())] {
             while off + w <= size {
@@ -581,6 +618,73 @@ impl<'a> Lowerer<'a> {
                 off += w;
             }
         }
+    }
+
+    /// Store the low `len` bytes of a GP register into memory at `[base+disp]`.
+    /// Handles the odd object sizes emitted by SysV register classes.
+    fn store_gp_reg_to_mem(
+        &mut self,
+        src: Reg,
+        base: Reg,
+        disp: i64,
+        len: u8,
+        span: &Span,
+    ) -> Option<()> {
+        if matches!(len, 1 | 2 | 4 | 8) {
+            self.emit(
+                MirInstKind::Store {
+                    base,
+                    index: None,
+                    disp,
+                    src: Value::Reg(src),
+                    width: len,
+                },
+                span,
+            );
+            return Some(());
+        }
+        if len == 0 || len > 8 {
+            return None;
+        }
+        let tmp = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Mov {
+                dst: tmp,
+                src: Value::Reg(src),
+                width: 8,
+            },
+            span,
+        );
+        let mut off = 0i64;
+        let mut rem = len;
+        for w in [4u8, 2, 1] {
+            if rem >= w {
+                self.emit(
+                    MirInstKind::Store {
+                        base,
+                        index: None,
+                        disp: disp + off,
+                        src: Value::Reg(tmp),
+                        width: w,
+                    },
+                    span,
+                );
+                off += w as i64;
+                rem -= w;
+                if rem > 0 {
+                    self.emit(
+                        MirInstKind::Shift {
+                            op: ShiftOp::Shr,
+                            dst: tmp,
+                            count: Value::Imm((w as i64) * 8),
+                            width: 8,
+                        },
+                        span,
+                    );
+                }
+            }
+        }
+        Some(())
     }
 
     fn aggregate_operand_addr(&mut self, op: &Operand, ty: &Type, span: &Span) -> Option<Reg> {
@@ -871,11 +975,23 @@ impl<'a> Lowerer<'a> {
                         width: 8,
                         signed: false,
                     });
-                    if sc.is_float {
-                        return None;
-                    }
                     let slot = self.local_slot_for_ty(name, ty)?;
                     let addr = self.frame_addr(slot, span);
+                    if sc.is_float {
+                        let dst = self.tmp_reg(RegClass::Xmm, sc.width);
+                        self.emit(
+                            MirInstKind::Load {
+                                dst,
+                                base: addr,
+                                index: None,
+                                disp: 0,
+                                width: sc.width,
+                                signed: false,
+                            },
+                            span,
+                        );
+                        return Some(Value::Reg(dst));
+                    }
                     let dst = self.tmp_reg(RegClass::Gp, sc.width);
                     self.emit(
                         MirInstKind::Load {
@@ -905,7 +1021,19 @@ impl<'a> Lowerer<'a> {
                     });
                     let addr = self.sym_addr(name, false, span);
                     if sc.is_float {
-                        return None;
+                        let dst = self.tmp_reg(RegClass::Xmm, sc.width);
+                        self.emit(
+                            MirInstKind::Load {
+                                dst,
+                                base: addr,
+                                index: None,
+                                disp: 0,
+                                width: sc.width,
+                                signed: false,
+                            },
+                            span,
+                        );
+                        return Some(Value::Reg(dst));
                     }
                     let dst = self.tmp_reg(RegClass::Gp, sc.width);
                     self.emit(
@@ -1074,6 +1202,15 @@ impl<'a> Lowerer<'a> {
         if from.is_float == to.is_float && from.width == to.width && from.signed == to.signed {
             return v;
         }
+        if let Value::Reg(r) = &v {
+            let target_class = if to.is_float { RegClass::Xmm } else { RegClass::Gp };
+            if self.mir.vreg_class(*r) == target_class
+                && self.mir.vreg_width(*r) == to.width
+                && (from.is_float != to.is_float || from.width != to.width)
+            {
+                return v;
+            }
+        }
         // Constants can be normalised directly without instructions.
         if let Value::Imm(x) = v {
             if !to.is_float {
@@ -1095,10 +1232,44 @@ impl<'a> Lowerer<'a> {
             return Some(v);
         }
         if from.is_float && !to.is_float && !to.signed && to.width == 8 {
-            return None;
+            let src = match v {
+                Value::Reg(r) => r,
+                Value::Imm(x) => {
+                    let t = self.tmp_reg(RegClass::Gp, 8);
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: t,
+                            src: Value::Imm(x),
+                            width: 8,
+                        },
+                        span,
+                    );
+                    t
+                },
+            };
+            let dst = self.tmp_reg(RegClass::Gp, 8);
+            self.emit_float_to_u64(dst, src, from.width, span);
+            return Some(Value::Reg(dst));
         }
         if !from.is_float && !from.signed && from.width == 8 && to.is_float {
-            return None;
+            let src = match v {
+                Value::Reg(r) => r,
+                Value::Imm(x) => {
+                    let t = self.tmp_reg(RegClass::Gp, 8);
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: t,
+                            src: Value::Imm(norm_imm(x as i128, from)),
+                            width: 8,
+                        },
+                        span,
+                    );
+                    t
+                },
+            };
+            let dst = self.tmp_reg(RegClass::Xmm, to.width);
+            self.emit_u64_to_float(dst, src, to.width, span);
+            return Some(Value::Reg(dst));
         }
         if !from.is_float && !from.signed && from.width <= 4 && to.is_float {
             // Zero-extend to a signed 64-bit value first so cvtsi2sd sees a
@@ -1272,7 +1443,11 @@ impl<'a> Lowerer<'a> {
                 Type::Array(q, _) => Some(q.base.clone()),
                 _ => Some(v.ty.clone()),
             },
-            Operand::SymAddr(_, ty) => Some(ty.clone()),
+            Operand::SymAddr(_, ty) => match ty {
+                Type::Ptr(q) => Some(q.base.clone()),
+                Type::Array(q, _) => Some(q.base.clone()),
+                other => Some(other.clone()),
+            },
             Operand::FnAddr(_, ty) => Some(Type::Ptr(TyBox::new(QualType::new(ty.clone())))),
             _ => None,
         }
@@ -1651,6 +1826,180 @@ impl<'a> Lowerer<'a> {
             span,
         );
         Some(())
+    }
+
+    fn truth_mem_addr(&mut self, op: &Operand, ty: &Type, span: &Span) -> Option<Reg> {
+        match op {
+            Operand::SymAddr(name, _) => {
+                if self.is_local_name(name) {
+                    let slot = self.local_slot_for_ty(name, ty)?;
+                    Some(self.frame_addr(slot, span))
+                } else {
+                    Some(self.sym_addr(name, false, span))
+                }
+            },
+            Operand::Var(v) => {
+                let vty = if matches!(v.ty, Type::LongDouble | Type::Complex(_)) {
+                    v.ty.clone()
+                } else {
+                    ty.clone()
+                };
+                if !self.is_local_name(&v.base) {
+                    let slot = self.local_slot_for_ty(&v.base, &vty)?;
+                    return Some(self.frame_addr(slot, span));
+                }
+                let slot = self.local_slot_for_ty(&v.base, &vty)?;
+                Some(self.frame_addr(slot, span))
+            },
+            _ => None,
+        }
+    }
+
+    fn component_truth_at(
+        &mut self,
+        base: Reg,
+        disp: i64,
+        elem: &Type,
+        span: &Span,
+    ) -> Option<Reg> {
+        match elem {
+            Type::Float | Type::Double => {
+                let width = if matches!(elem, Type::Float) { 4u8 } else { 8u8 };
+                let raw = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::Load {
+                        dst: raw,
+                        base,
+                        index: None,
+                        disp,
+                        width,
+                        signed: false,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Shift {
+                        op: ShiftOp::Shl,
+                        dst: raw,
+                        count: Value::Imm(1),
+                        width: 8,
+                    },
+                    span,
+                );
+                let out = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::CmpSet {
+                        dst: out,
+                        lhs: Value::Reg(raw),
+                        rhs: Value::Imm(0),
+                        width: 8,
+                        signed: false,
+                        is_float: false,
+                        cc: Cc::Ne,
+                    },
+                    span,
+                );
+                Some(out)
+            },
+            Type::LongDouble => {
+                let lo = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::Load {
+                        dst: lo,
+                        base,
+                        index: None,
+                        disp,
+                        width: 8,
+                        signed: false,
+                    },
+                    span,
+                );
+                let hi = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::Load {
+                        dst: hi,
+                        base,
+                        index: None,
+                        disp: disp + 8,
+                        width: 2,
+                        signed: false,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::And,
+                        dst: hi,
+                        src: Value::Imm(0x7fff),
+                        width: 8,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::Or,
+                        dst: lo,
+                        src: Value::Reg(hi),
+                        width: 8,
+                    },
+                    span,
+                );
+                let out = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::CmpSet {
+                        dst: out,
+                        lhs: Value::Reg(lo),
+                        rhs: Value::Imm(0),
+                        width: 8,
+                        signed: false,
+                        is_float: false,
+                        cc: Cc::Ne,
+                    },
+                    span,
+                );
+                Some(out)
+            },
+            _ => None,
+        }
+    }
+
+    fn emit_ld_complex_truth(&mut self, op: &Operand, ty: &Type, span: &Span) -> Option<Reg> {
+        let addr = self.truth_mem_addr(op, ty, span)?;
+        match ty {
+            Type::LongDouble => self.component_truth_at(addr, 0, ty, span),
+            Type::Complex(elem) => {
+                let ety = &elem.base;
+                if !matches!(ety, Type::Float | Type::Double | Type::LongDouble) {
+                    return None;
+                }
+                let stride = ety.size() as i64;
+                let real = self.component_truth_at(addr, 0, ety, span)?;
+                let imag = self.component_truth_at(addr, stride, ety, span)?;
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::Or,
+                        dst: real,
+                        src: Value::Reg(imag),
+                        width: 8,
+                    },
+                    span,
+                );
+                Some(real)
+            },
+            _ => None,
+        }
+    }
+
+    fn special_condition_reg(&mut self, op: &Operand, ty: &Type, span: &Span) -> Option<(Reg, u8)> {
+        if is_128_ty(ty) {
+            let r = self.emit_u128_truth(op, span)?;
+            return Some((r, 8));
+        }
+        if matches!(ty, Type::LongDouble | Type::Complex(_)) {
+            let r = self.emit_ld_complex_truth(op, ty, span)?;
+            return Some((r, 8));
+        }
+        None
     }
 
     fn condition_reg(&mut self, v: Value, sc: Scalar, span: &Span) -> Option<Reg> {
@@ -2459,30 +2808,52 @@ impl<'a> Lowerer<'a> {
                 let rv = self.lower_operand_value(r, Some(common), span)?;
                 let lt = self.tmp_reg(RegClass::Gp, 4);
                 let rt = self.tmp_reg(RegClass::Gp, 4);
-                self.emit(
-                    MirInstKind::CmpSet {
-                        dst: lt,
-                        lhs: lv,
-                        rhs: Value::Imm(0),
-                        width: common.width,
-                        signed: common.signed,
-                        is_float: common.is_float,
-                        cc: Cc::Ne,
-                    },
-                    span,
-                );
-                self.emit(
-                    MirInstKind::CmpSet {
-                        dst: rt,
-                        lhs: rv,
-                        rhs: Value::Imm(0),
-                        width: common.width,
-                        signed: common.signed,
-                        is_float: common.is_float,
-                        cc: Cc::Ne,
-                    },
-                    span,
-                );
+                if let Value::Imm(x) = lv {
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: lt,
+                            src: Value::Imm(if x != 0 { 1 } else { 0 }),
+                            width: 4,
+                        },
+                        span,
+                    );
+                } else {
+                    self.emit(
+                        MirInstKind::CmpSet {
+                            dst: lt,
+                            lhs: lv,
+                            rhs: Value::Imm(0),
+                            width: common.width,
+                            signed: common.signed,
+                            is_float: common.is_float,
+                            cc: Cc::Ne,
+                        },
+                        span,
+                    );
+                }
+                if let Value::Imm(x) = rv {
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: rt,
+                            src: Value::Imm(if x != 0 { 1 } else { 0 }),
+                            width: 4,
+                        },
+                        span,
+                    );
+                } else {
+                    self.emit(
+                        MirInstKind::CmpSet {
+                            dst: rt,
+                            lhs: rv,
+                            rhs: Value::Imm(0),
+                            width: common.width,
+                            signed: common.signed,
+                            is_float: common.is_float,
+                            cc: Cc::Ne,
+                        },
+                        span,
+                    );
+                }
                 self.emit(
                     MirInstKind::Mov {
                         dst,
@@ -3670,39 +4041,83 @@ impl<'a> Lowerer<'a> {
         !matches!(v, 0 | 3 | 4)
     }
 
+    fn load_u128_from_addr(&mut self, addr: Reg, disp: i64, span: &Span) -> (Reg, Reg) {
+        let lo = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Load {
+                dst: lo,
+                base: addr,
+                index: None,
+                disp,
+                width: 8,
+                signed: false,
+            },
+            span,
+        );
+        let hi = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Load {
+                dst: hi,
+                base: addr,
+                index: None,
+                disp: disp + 8,
+                width: 8,
+                signed: false,
+            },
+            span,
+        );
+        (lo, hi)
+    }
+
+    fn store_u128_to_addr(&mut self, addr: Reg, disp: i64, lo: Reg, hi: Reg, span: &Span) {
+        self.emit(
+            MirInstKind::Store {
+                base: addr,
+                index: None,
+                disp,
+                src: Value::Reg(lo),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Store {
+                base: addr,
+                index: None,
+                disp: disp + 8,
+                src: Value::Reg(hi),
+                width: 8,
+            },
+            span,
+        );
+    }
+
     fn read_u128_operand(&mut self, op: &Operand, span: &Span) -> Option<(Reg, Reg)> {
         match op {
             Operand::Var(v) if is_128_ty(&v.ty) => {
                 let slot = self.local_slot_for_ty(&v.base, &v.ty)?;
                 let addr = self.frame_addr(slot, span);
-                let lo = self.tmp_reg(RegClass::Gp, 8);
-                self.emit(
-                    MirInstKind::Load {
-                        dst: lo,
-                        base: addr,
-                        index: None,
-                        disp: 0,
-                        width: 8,
-                        signed: false,
-                    },
-                    span,
-                );
-                let hi = self.tmp_reg(RegClass::Gp, 8);
-                self.emit(
-                    MirInstKind::Load {
-                        dst: hi,
-                        base: addr,
-                        index: None,
-                        disp: 8,
-                        width: 8,
-                        signed: false,
-                    },
-                    span,
-                );
-                Some((lo, hi))
+                Some(self.load_u128_from_addr(addr, 0, span))
             },
             Operand::Var(v) => {
                 let sc = scalar_of(&v.ty)?;
+                if sc.is_float {
+                    return None;
+                }
+                let val = self.lower_operand_value(op, Some(sc), span)?;
+                self.scalar_value_to_u128(val, sc, span)
+            },
+            Operand::SymAddr(name, ty) if is_128_ty(ty) => {
+                let addr = if self.is_local_name(name) {
+                    let slot = self.local_slot_for_ty(name, ty)?;
+                    self.frame_addr(slot, span)
+                } else {
+                    self.sym_addr(name, false, span)
+                };
+                Some(self.load_u128_from_addr(addr, 0, span))
+            },
+            Operand::SymAddr(_, ty) => {
+                let sc = scalar_of(ty)?;
                 if sc.is_float {
                     return None;
                 }
@@ -4223,6 +4638,632 @@ impl<'a> Lowerer<'a> {
         hi
     }
 
+    fn emit_u128_truth(&mut self, op: &Operand, span: &Span) -> Option<Reg> {
+        if operand_type(op).is_some_and(|t| is_128_ty(&t)) {
+            let (lo, hi) = self.read_u128_operand(op, span)?;
+            let tmp = self.tmp_reg(RegClass::Gp, 8);
+            self.emit(
+                MirInstKind::Mov {
+                    dst: tmp,
+                    src: Value::Reg(lo),
+                    width: 8,
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Alu {
+                    op: AluOp::Or,
+                    dst: tmp,
+                    src: Value::Reg(hi),
+                    width: 8,
+                },
+                span,
+            );
+            let out = self.tmp_reg(RegClass::Gp, 8);
+            self.emit(
+                MirInstKind::CmpSet {
+                    dst: out,
+                    lhs: Value::Reg(tmp),
+                    rhs: Value::Imm(0),
+                    width: 8,
+                    signed: false,
+                    is_float: false,
+                    cc: Cc::Ne,
+                },
+                span,
+            );
+            return Some(out);
+        }
+        let sc = operand_type(op)
+            .and_then(|t| scalar_of(&t))
+            .unwrap_or(Scalar {
+                is_bool: false,
+                is_float: false,
+                width: 4,
+                signed: true,
+            });
+        let v = self.lower_operand_value(op, Some(sc), span)?;
+        let v = self.coerce_value(v, op, sc, span);
+        let rhs = if sc.is_float {
+            Value::Reg(self.materialize_imm(0, sc, span))
+        } else {
+            Value::Imm(0)
+        };
+        let out = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::CmpSet {
+                dst: out,
+                lhs: v,
+                rhs,
+                width: sc.width,
+                signed: sc.signed,
+                is_float: sc.is_float,
+                cc: Cc::Ne,
+            },
+            span,
+        );
+        Some(out)
+    }
+
+    fn u128_negate_pair(&mut self, lo: Reg, hi: Reg, span: &Span) -> (Reg, Reg) {
+        let nlo = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Mov {
+                dst: nlo,
+                src: Value::Imm(0),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::Sub,
+                dst: nlo,
+                src: Value::Reg(lo),
+                width: 8,
+            },
+            span,
+        );
+        let borrow = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::CmpSet {
+                dst: borrow,
+                lhs: Value::Reg(lo),
+                rhs: Value::Imm(0),
+                width: 8,
+                signed: false,
+                is_float: false,
+                cc: Cc::Ne,
+            },
+            span,
+        );
+        let nhi = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Mov {
+                dst: nhi,
+                src: Value::Imm(0),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::Sub,
+                dst: nhi,
+                src: Value::Reg(hi),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::Sub,
+                dst: nhi,
+                src: Value::Reg(borrow),
+                width: 8,
+            },
+            span,
+        );
+        (nlo, nhi)
+    }
+
+    fn u128_select(
+        &mut self,
+        cond: Reg,
+        orig_lo: Reg,
+        orig_hi: Reg,
+        alt_lo: Reg,
+        alt_hi: Reg,
+        span: &Span,
+    ) -> (Reg, Reg) {
+        let out_lo = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Cmov {
+                dst: out_lo,
+                cond: Value::Reg(cond),
+                cond_width: 8,
+                then_: Value::Reg(alt_lo),
+                else_: Value::Reg(orig_lo),
+                width: 8,
+            },
+            span,
+        );
+        let out_hi = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Cmov {
+                dst: out_hi,
+                cond: Value::Reg(cond),
+                cond_width: 8,
+                then_: Value::Reg(alt_hi),
+                else_: Value::Reg(orig_hi),
+                width: 8,
+            },
+            span,
+        );
+        (out_lo, out_hi)
+    }
+
+    fn lower_u128_divmod(
+        &mut self,
+        dest: &SsaVar,
+        op: BinOp,
+        l: &Operand,
+        r: &Operand,
+        span: &Span,
+    ) -> Option<()> {
+        let (lo1, hi1) = self.read_u128_operand(l, span)?;
+        let (lo2, hi2) = self.read_u128_operand(r, span)?;
+        let signed = operand_type(l).is_some_and(|t| matches!(t, Type::Int128))
+            || operand_type(r).is_some_and(|t| matches!(t, Type::Int128))
+            || matches!(dest.ty, Type::Int128);
+        let mut sign_a_opt = None;
+        let mut sign_b_opt = None;
+        let (a_lo, a_hi, b_lo, b_hi) = if signed {
+            let sa = self.tmp_reg(RegClass::Gp, 8);
+            self.emit(
+                MirInstKind::CmpSet {
+                    dst: sa,
+                    lhs: Value::Reg(hi1),
+                    rhs: Value::Imm(0),
+                    width: 8,
+                    signed: true,
+                    is_float: false,
+                    cc: Cc::L,
+                },
+                span,
+            );
+            let sb = self.tmp_reg(RegClass::Gp, 8);
+            self.emit(
+                MirInstKind::CmpSet {
+                    dst: sb,
+                    lhs: Value::Reg(hi2),
+                    rhs: Value::Imm(0),
+                    width: 8,
+                    signed: true,
+                    is_float: false,
+                    cc: Cc::L,
+                },
+                span,
+            );
+            let (na_lo, na_hi) = self.u128_negate_pair(lo1, hi1, span);
+            let (alo, ahi) = self.u128_select(sa, lo1, hi1, na_lo, na_hi, span);
+            let (nb_lo, nb_hi) = self.u128_negate_pair(lo2, hi2, span);
+            let (blo, bhi) = self.u128_select(sb, lo2, hi2, nb_lo, nb_hi, span);
+            sign_a_opt = Some(sa);
+            sign_b_opt = Some(sb);
+            (alo, ahi, blo, bhi)
+        } else {
+            (lo1, hi1, lo2, hi2)
+        };
+        let x_lo = self.tmp_reg(RegClass::Gp, 8);
+        let x_hi = self.tmp_reg(RegClass::Gp, 8);
+        let d_lo = self.tmp_reg(RegClass::Gp, 8);
+        let d_hi = self.tmp_reg(RegClass::Gp, 8);
+        let q_lo = self.tmp_reg(RegClass::Gp, 8);
+        let q_hi = self.tmp_reg(RegClass::Gp, 8);
+        let r_lo = self.tmp_reg(RegClass::Gp, 8);
+        let r_hi = self.tmp_reg(RegClass::Gp, 8);
+        let count = self.tmp_reg(RegClass::Gp, 8);
+        for (dst, src) in [
+            (x_lo, Value::Reg(a_lo)),
+            (x_hi, Value::Reg(a_hi)),
+            (d_lo, Value::Reg(b_lo)),
+            (d_hi, Value::Reg(b_hi)),
+            (q_lo, Value::Imm(0)),
+            (q_hi, Value::Imm(0)),
+            (r_lo, Value::Imm(0)),
+            (r_hi, Value::Imm(0)),
+            (count, Value::Imm(128)),
+        ] {
+            self.emit(MirInstKind::Mov { dst, src, width: 8 }, span);
+        }
+        let orig_id = self.cur_block;
+        let orig_name = self.mir.blocks[orig_id as usize].name.clone();
+        let new_block = |lw: &mut Self, name: String| -> u32 {
+            let id = lw.mir.blocks.len() as u32;
+            let label = lw.new_label();
+            lw.mir.blocks.push(MirBlock::new(id, name, label));
+            id
+        };
+        let body_id = new_block(self, format!("__u128div_body_{}", orig_name));
+        let sub_id = new_block(self, format!("__u128div_sub_{}", orig_name));
+        let after_id = new_block(self, format!("__u128div_after_{}", orig_name));
+        let cont_id = new_block(self, orig_name.clone());
+        self.mir.blocks[orig_id as usize].name = format!("{}__u128div_pre", orig_name);
+        self.mir.blocks[orig_id as usize].term = MirTerm::Jmp(body_id);
+        // Body: shift in the next dividend bit, compare remainder >= divisor.
+        self.cur_block = body_id;
+        let in_bit = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Mov {
+                dst: in_bit,
+                src: Value::Reg(x_hi),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Shift {
+                op: ShiftOp::Shr,
+                dst: in_bit,
+                count: Value::Imm(63),
+                width: 8,
+            },
+            span,
+        );
+        let x_carry = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Mov {
+                dst: x_carry,
+                src: Value::Reg(x_lo),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Shift {
+                op: ShiftOp::Shr,
+                dst: x_carry,
+                count: Value::Imm(63),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Shift {
+                op: ShiftOp::Shl,
+                dst: x_hi,
+                count: Value::Imm(1),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::Or,
+                dst: x_hi,
+                src: Value::Reg(x_carry),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Shift {
+                op: ShiftOp::Shl,
+                dst: x_lo,
+                count: Value::Imm(1),
+                width: 8,
+            },
+            span,
+        );
+        let r_carry = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Mov {
+                dst: r_carry,
+                src: Value::Reg(r_hi),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Shift {
+                op: ShiftOp::Shr,
+                dst: r_carry,
+                count: Value::Imm(63),
+                width: 8,
+            },
+            span,
+        );
+        let r_carry_lo = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Mov {
+                dst: r_carry_lo,
+                src: Value::Reg(r_lo),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Shift {
+                op: ShiftOp::Shr,
+                dst: r_carry_lo,
+                count: Value::Imm(63),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Shift {
+                op: ShiftOp::Shl,
+                dst: r_hi,
+                count: Value::Imm(1),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::Or,
+                dst: r_hi,
+                src: Value::Reg(r_carry_lo),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Shift {
+                op: ShiftOp::Shl,
+                dst: r_lo,
+                count: Value::Imm(1),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::Or,
+                dst: r_lo,
+                src: Value::Reg(in_bit),
+                width: 8,
+            },
+            span,
+        );
+        let hi_gt = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::CmpSet {
+                dst: hi_gt,
+                lhs: Value::Reg(r_hi),
+                rhs: Value::Reg(d_hi),
+                width: 8,
+                signed: false,
+                is_float: false,
+                cc: Cc::A,
+            },
+            span,
+        );
+        let hi_eq = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::CmpSet {
+                dst: hi_eq,
+                lhs: Value::Reg(r_hi),
+                rhs: Value::Reg(d_hi),
+                width: 8,
+                signed: false,
+                is_float: false,
+                cc: Cc::E,
+            },
+            span,
+        );
+        let lo_ge = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::CmpSet {
+                dst: lo_ge,
+                lhs: Value::Reg(r_lo),
+                rhs: Value::Reg(d_lo),
+                width: 8,
+                signed: false,
+                is_float: false,
+                cc: Cc::Ae,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::And,
+                dst: hi_eq,
+                src: Value::Reg(lo_ge),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::Or,
+                dst: hi_gt,
+                src: Value::Reg(hi_eq),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::Or,
+                dst: hi_gt,
+                src: Value::Reg(r_carry),
+                width: 8,
+            },
+            span,
+        );
+        let cond_ge = hi_gt;
+        self.mir.blocks[body_id as usize].term = MirTerm::Branch {
+            cond: cond_ge,
+            width: 8,
+            t: sub_id,
+            f: after_id,
+        };
+        // Subtract divisor when remainder >= divisor.
+        self.cur_block = sub_id;
+        let borrow = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::CmpSet {
+                dst: borrow,
+                lhs: Value::Reg(r_lo),
+                rhs: Value::Reg(d_lo),
+                width: 8,
+                signed: false,
+                is_float: false,
+                cc: Cc::B,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::Sub,
+                dst: r_lo,
+                src: Value::Reg(d_lo),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::Sub,
+                dst: r_hi,
+                src: Value::Reg(d_hi),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::Sub,
+                dst: r_hi,
+                src: Value::Reg(borrow),
+                width: 8,
+            },
+            span,
+        );
+        self.mir.blocks[sub_id as usize].term = MirTerm::Jmp(after_id);
+        // Shift in quotient bit, decrement iteration counter, branch back.
+        self.cur_block = after_id;
+        let q_carry = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Mov {
+                dst: q_carry,
+                src: Value::Reg(q_lo),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Shift {
+                op: ShiftOp::Shr,
+                dst: q_carry,
+                count: Value::Imm(63),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Shift {
+                op: ShiftOp::Shl,
+                dst: q_hi,
+                count: Value::Imm(1),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::Or,
+                dst: q_hi,
+                src: Value::Reg(q_carry),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Shift {
+                op: ShiftOp::Shl,
+                dst: q_lo,
+                count: Value::Imm(1),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::Or,
+                dst: q_lo,
+                src: Value::Reg(cond_ge),
+                width: 8,
+            },
+            span,
+        );
+        self.emit(
+            MirInstKind::Alu {
+                op: AluOp::Sub,
+                dst: count,
+                src: Value::Imm(1),
+                width: 8,
+            },
+            span,
+        );
+        let cond_loop = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::CmpSet {
+                dst: cond_loop,
+                lhs: Value::Reg(count),
+                rhs: Value::Imm(0),
+                width: 8,
+                signed: false,
+                is_float: false,
+                cc: Cc::Ne,
+            },
+            span,
+        );
+        self.mir.blocks[after_id as usize].term = MirTerm::Branch {
+            cond: cond_loop,
+            width: 8,
+            t: body_id,
+            f: cont_id,
+        };
+        self.cur_block = cont_id;
+        let (mut rq_lo, mut rq_hi) = if op == BinOp::Mod { (r_lo, r_hi) } else { (q_lo, q_hi) };
+        if signed {
+            let sa = sign_a_opt?;
+            let sb = sign_b_opt?;
+            let neg_flag = if op == BinOp::Mod {
+                sa
+            } else {
+                let f = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: f,
+                        src: Value::Reg(sa),
+                        width: 8,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::Xor,
+                        dst: f,
+                        src: Value::Reg(sb),
+                        width: 8,
+                    },
+                    span,
+                );
+                f
+            };
+            let (nlo, nhi) = self.u128_negate_pair(rq_lo, rq_hi, span);
+            let (slo, shi) = self.u128_select(neg_flag, rq_lo, rq_hi, nlo, nhi, span);
+            rq_lo = slo;
+            rq_hi = shi;
+        }
+        self.write_u128_result(dest, rq_lo, rq_hi, span)
+    }
+
     fn lower_u128_bin(
         &mut self,
         dest: &SsaVar,
@@ -4231,6 +5272,32 @@ impl<'a> Lowerer<'a> {
         r: &Operand,
         span: &Span,
     ) -> Option<()> {
+        if matches!(op, BinOp::AndAnd | BinOp::OrOr) {
+            let lb = self.emit_u128_truth(l, span)?;
+            let rb = self.emit_u128_truth(r, span)?;
+            let res = self.tmp_reg(RegClass::Gp, 8);
+            self.emit(
+                MirInstKind::Mov {
+                    dst: res,
+                    src: Value::Reg(lb),
+                    width: 8,
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Alu {
+                    op: if op == BinOp::AndAnd { AluOp::And } else { AluOp::Or },
+                    dst: res,
+                    src: Value::Reg(rb),
+                    width: 8,
+                },
+                span,
+            );
+            return self.write_u128_result(dest, res, res, span);
+        }
+        if matches!(op, BinOp::Div | BinOp::Mod) {
+            return self.lower_u128_divmod(dest, op, l, r, span);
+        }
         if matches!(op, BinOp::Shl | BinOp::Shr) {
             let count = match r {
                 Operand::Int(v) => *v as i64,
@@ -4500,6 +5567,120 @@ impl<'a> Lowerer<'a> {
         let (lo1, hi1) = self.read_u128_operand(l, span)?;
         let (lo2, hi2) = self.read_u128_operand(r, span)?;
         let (res_lo, res_hi) = match op {
+            BinOp::EqEq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let signed = operand_type(l)
+                    .or_else(|| operand_type(r))
+                    .is_some_and(|t| matches!(t, Type::Int128));
+                let res = self.tmp_reg(RegClass::Gp, 8);
+                if matches!(op, BinOp::EqEq | BinOp::Ne) {
+                    let tmp = self.tmp_reg(RegClass::Gp, 8);
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: tmp,
+                            src: Value::Reg(lo1),
+                            width: 8,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Alu {
+                            op: AluOp::Xor,
+                            dst: tmp,
+                            src: Value::Reg(lo2),
+                            width: 8,
+                        },
+                        span,
+                    );
+                    let tmp2 = self.tmp_reg(RegClass::Gp, 8);
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: tmp2,
+                            src: Value::Reg(hi1),
+                            width: 8,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Alu {
+                            op: AluOp::Xor,
+                            dst: tmp2,
+                            src: Value::Reg(hi2),
+                            width: 8,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Alu {
+                            op: AluOp::Or,
+                            dst: tmp,
+                            src: Value::Reg(tmp2),
+                            width: 8,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::CmpSet {
+                            dst: res,
+                            lhs: Value::Reg(tmp),
+                            rhs: Value::Imm(0),
+                            width: 8,
+                            signed: false,
+                            is_float: false,
+                            cc: if op == BinOp::EqEq { Cc::E } else { Cc::Ne },
+                        },
+                        span,
+                    );
+                } else {
+                    let cc = match op {
+                        BinOp::Lt => Cc::L,
+                        BinOp::Le => Cc::Le,
+                        BinOp::Gt => Cc::G,
+                        BinOp::Ge => Cc::Ge,
+                        _ => unreachable!(),
+                    };
+                    let hi_res = self.tmp_reg(RegClass::Gp, 8);
+                    self.emit(
+                        MirInstKind::CmpSet {
+                            dst: hi_res,
+                            lhs: Value::Reg(hi1),
+                            rhs: Value::Reg(hi2),
+                            width: 8,
+                            signed,
+                            is_float: false,
+                            cc,
+                        },
+                        span,
+                    );
+                    let lo_res = self.tmp_reg(RegClass::Gp, 8);
+                    self.emit(
+                        MirInstKind::CmpSet {
+                            dst: lo_res,
+                            lhs: Value::Reg(lo1),
+                            rhs: Value::Reg(lo2),
+                            width: 8,
+                            signed,
+                            is_float: false,
+                            cc,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::CmovCmp {
+                            dst: res,
+                            lhs: Value::Reg(hi1),
+                            rhs: Value::Reg(hi2),
+                            cmp_width: 8,
+                            signed,
+                            cc: Cc::E,
+                            then_: Value::Reg(lo_res),
+                            else_: Value::Reg(hi_res),
+                            width: 8,
+                        },
+                        span,
+                    );
+                }
+                return self.write_u128_result(dest, res, res, span);
+            },
             BinOp::Add => {
                 let res_lo = self.tmp_reg(RegClass::Gp, 8);
                 self.emit(
@@ -5094,20 +6275,24 @@ impl<'a> Lowerer<'a> {
                         // i32, promote it to long/ulong so it is neither truncated
                         // nor stored as a 4-byte stack argument.
                         let recorded = ssa_arg_tys.and_then(|tys| tys.get(i)).cloned();
-                        let mut t = recorded
-                            .or_else(|| self.operand_type_hint(a))
-                            .unwrap_or(Type::Int);
-                        if let Operand::Int(v) = a {
-                            if *v < i64::MIN as i128 || *v > u64::MAX as i128 {
-                                t = if *v < 0 { Type::Int128 } else { Type::UInt128 };
-                            } else if *v < i32::MIN as i128 || *v > i32::MAX as i128 {
-                                t = if *v >= i64::MIN as i128 && *v <= i64::MAX as i128 {
-                                    Type::Long
-                                } else {
-                                    Type::ULong
-                                };
-                            }
-                        }
+                        let mut t = match recorded {
+                            Some(t) => t,
+                            None => {
+                                let mut t = self.operand_type_hint(a).unwrap_or(Type::Int);
+                                if let Operand::Int(v) = a {
+                                    if *v < i64::MIN as i128 || *v > u64::MAX as i128 {
+                                        t = if *v < 0 { Type::Int128 } else { Type::UInt128 };
+                                    } else if *v < i32::MIN as i128 || *v > i32::MAX as i128 {
+                                        t = if *v >= i64::MIN as i128 && *v <= i64::MAX as i128 {
+                                            Type::Long
+                                        } else {
+                                            Type::ULong
+                                        };
+                                    }
+                                }
+                                t
+                            },
+                        };
                         // Array-typed expressions (string literals, array
                         // temporaries from ?: or compound literals) decay to a
                         // pointer in variadic argument context.
@@ -5136,25 +6321,34 @@ impl<'a> Lowerer<'a> {
                 Type::Array(elem, _) => Type::Ptr(elem),
                 other => other,
             };
+            if is_128_ty(&ty) {
+                let (lo, hi) = self.read_u128_operand(a, span)?;
+                let slot = self.mir.new_stack_slot(16, 16, None);
+                let addr = self.frame_addr(slot, span);
+                self.store_u128_to_addr(addr, 0, lo, hi, span);
+                lowered.push((Value::Reg(addr), ty.clone()));
+                continue;
+            }
             if aggregate_ty(&ty) {
-                let n8 = mir_small_int_aggregate(&ty)?;
-                if abi_gp + n8 > 6 {
-                    return None;
-                }
                 // Scalar argument passed to an aggregate parameter is the
                 // transparent_union ABI shape: pass the member value in the
                 // aggregate's first GP slot (zero-extended to 8 bytes) instead
                 // of loading bytes from the operand's address (which for a
                 // pointer value would dereference that pointer).
                 let arg_ty = self.operand_type_hint(a);
-                let scalar_arg = match &arg_ty {
-                    Some(Type::Struct(..) | Type::Union(..)) => false,
-                    Some(_) => true,
-                    None => {
-                        !matches!(a, Operand::Var(v) if matches!(v.ty, Type::Struct(..) | Type::Union(..)))
-                    },
-                };
+                let scalar_arg = aggregate_ty(&ty)
+                    && match &arg_ty {
+                        Some(Type::Struct(..) | Type::Union(..)) => false,
+                        Some(_) => true,
+                        None => {
+                            !matches!(a, Operand::Var(v) if matches!(v.ty, Type::Struct(..) | Type::Union(..)))
+                        },
+                    };
                 if scalar_arg {
+                    let n8 = mir_small_int_aggregate(&ty)?;
+                    if abi_gp + n8 > 6 {
+                        return None;
+                    }
                     let sc = arg_ty.as_ref().and_then(scalar_of).unwrap_or(Scalar {
                         is_bool: false,
                         is_float: false,
@@ -5184,25 +6378,7 @@ impl<'a> Lowerer<'a> {
                     continue;
                 }
                 let addr = self.aggregate_operand_addr(a, &ty, span)?;
-                let size = ty.size().max(1) as i64;
-                for k in 0..n8 {
-                    let rem = (size - (k as i64) * 8).min(8);
-                    let w = rem as u8;
-                    let tmp = self.tmp_reg(RegClass::Gp, 8);
-                    self.emit(
-                        MirInstKind::Load {
-                            dst: tmp,
-                            base: addr,
-                            index: None,
-                            disp: (k as i64) * 8,
-                            width: w,
-                            signed: false,
-                        },
-                        span,
-                    );
-                    lowered.push((Value::Reg(tmp), Type::ULongLong));
-                }
-                abi_gp += n8;
+                lowered.push((Value::Reg(addr), ty.clone()));
                 continue;
             }
             let sc = scalar_of(&ty)?;
@@ -5231,6 +6407,20 @@ impl<'a> Lowerer<'a> {
         // in a correctly typed temporary and convert into the destination
         // after the call; feeding the raw return register to a narrower float
         // would keep the wrong lane.
+        if aggregate_ty(ret_ty) || is_128_ty(ret_ty) {
+            self.emit(
+                MirInstKind::CallRaw {
+                    dst,
+                    direct,
+                    indirect,
+                    args: lowered,
+                    ret_ty: ret_ty.clone(),
+                    is_variadic,
+                },
+                span,
+            );
+            return Some(());
+        }
         let ret_sc = scalar_of(ret_ty);
         let dst_sc = match dst {
             Some(Reg::Virt(v)) => self
@@ -5317,6 +6507,19 @@ impl<'a> Lowerer<'a> {
         match &inst.kind {
             InstKind::Bin { op, l, r } => {
                 let dest = inst.dest.as_ref()?;
+                if aggregate_ty(&dest.ty) {
+                    // SSA materialisation copy for aggregate targets (`x + 0`).
+                    if *op == BinOp::Add && matches!(r, Operand::Int(0)) {
+                        let dst_addr = self.aggregate_dest_addr(dest, &dest.ty, span)?;
+                        let src_addr = self.aggregate_operand_addr(l, &dest.ty, span)?;
+                        let size = dest.ty.size() as i64;
+                        if size > 0 {
+                            self.copy_aggregate_between(dst_addr, 0, src_addr, 0, size, span);
+                        }
+                        return Some(());
+                    }
+                    return None;
+                }
                 if is_128_ty(&dest.ty)
                     || operand_type(l).is_some_and(|t| is_128_ty(&t))
                     || operand_type(r).is_some_and(|t| is_128_ty(&t))
@@ -5560,6 +6763,13 @@ impl<'a> Lowerer<'a> {
                     self.copy_aggregate_between(dst_addr, 0, src_addr, 0, size, span);
                     return Some(());
                 }
+                if is_128_ty(ty) {
+                    let dest = inst.dest.as_ref()?;
+                    let base = self.operand_as_address(e, span)?;
+                    let (lo, hi) = self.load_u128_from_addr(base, 0, span);
+                    self.write_u128_slot(dest, ty, lo, hi, span)?;
+                    return Some(());
+                }
                 let dest = inst.dest.as_ref()?;
                 let dst = self.dest_vreg(dest)?;
                 if matches!(ty, Type::Func(..)) {
@@ -5702,6 +6912,29 @@ impl<'a> Lowerer<'a> {
                     self.copy_aggregate_between(dst_addr, 0, src_addr, 0, size, span);
                     return Some(());
                 }
+                if is_128_ty(ty) {
+                    let addr = if let Some((idxr, scale)) = index {
+                        let addr = self.tmp_reg(RegClass::Gp, 8);
+                        self.emit(
+                            MirInstKind::Lea {
+                                dst: addr,
+                                base,
+                                index: Some((idxr, scale)),
+                                disp,
+                                width: 8,
+                            },
+                            span,
+                        );
+                        addr
+                    } else if disp != 0 {
+                        self.add_reg_values(base, Value::Imm(disp), span)
+                    } else {
+                        base
+                    };
+                    let (lo, hi) = self.load_u128_from_addr(addr, 0, span);
+                    self.write_u128_slot(dest, ty, lo, hi, span)?;
+                    return Some(());
+                }
                 let dst = self.dest_vreg(dest)?;
                 let sc = scalar_of(ty)?;
                 self.emit(
@@ -5754,6 +6987,29 @@ impl<'a> Lowerer<'a> {
                     };
                     let src_addr = self.aggregate_operand_addr(src, ty, span)?;
                     self.copy_aggregate_between(dst_addr, 0, src_addr, 0, elem, span);
+                    return Some(());
+                }
+                if is_128_ty(ty) {
+                    let addr = if let Some((idxr, scale)) = index {
+                        let addr = self.tmp_reg(RegClass::Gp, 8);
+                        self.emit(
+                            MirInstKind::Lea {
+                                dst: addr,
+                                base,
+                                index: Some((idxr, scale)),
+                                disp,
+                                width: 8,
+                            },
+                            span,
+                        );
+                        addr
+                    } else if disp != 0 {
+                        self.add_reg_values(base, Value::Imm(disp), span)
+                    } else {
+                        base
+                    };
+                    let (lo, hi) = self.read_u128_operand(src, span)?;
+                    self.store_u128_to_addr(addr, 0, lo, hi, span);
                     return Some(());
                 }
                 let sc = scalar_of(ty)?;
@@ -5814,7 +7070,11 @@ impl<'a> Lowerer<'a> {
                 let base = self.member_base_addr(obj, obj_ty, *is_arrow, span)?;
                 let sty = struct_of_member_ty(obj_ty, *is_arrow)?;
                 let (fty, off, bits) = field_layout(&sty, field, self.struct_defs)?;
-                if fty != Type::Void && scalar_of(&fty).is_none() && !aggregate_ty(&fty) {
+                if fty != Type::Void
+                    && scalar_of(&fty).is_none()
+                    && !aggregate_ty(&fty)
+                    && !is_128_ty(&fty)
+                {
                     return None;
                 }
                 let (base, disp) = if Self::disp_fits_i32(off) {
@@ -5829,6 +7089,14 @@ impl<'a> Lowerer<'a> {
                     let dst_addr = self.aggregate_dest_addr(dest, ty, span)?;
                     let size = ty.size().max(1) as i64;
                     self.copy_aggregate_between(dst_addr, 0, base, disp, size, span);
+                    return Some(());
+                }
+                if is_128_ty(ty) {
+                    if bits.is_some() {
+                        return None;
+                    }
+                    let (lo, hi) = self.load_u128_from_addr(base, disp, span);
+                    self.write_u128_slot(dest, ty, lo, hi, span)?;
                     return Some(());
                 }
                 let dst = self.dest_vreg(dest)?;
@@ -5940,6 +7208,14 @@ impl<'a> Lowerer<'a> {
                     let src_addr = self.aggregate_operand_addr(src, ty, span)?;
                     let size = ty.size().max(1) as i64;
                     self.copy_aggregate_between(base, disp, src_addr, 0, size, span);
+                    return Some(());
+                }
+                if is_128_ty(ty) {
+                    if bits.is_some() {
+                        return None;
+                    }
+                    let (lo, hi) = self.read_u128_operand(src, span)?;
+                    self.store_u128_to_addr(base, disp, lo, hi, span);
                     return Some(());
                 }
                 let sc = scalar_of(ty)?;
@@ -6073,16 +7349,24 @@ impl<'a> Lowerer<'a> {
                 let dest = inst.dest.as_ref()?;
                 if aggregate_ty(&dest.ty) {
                     let dst_addr = self.aggregate_dest_addr(dest, &dest.ty, span)?;
-                    let c_sc = operand_type(cond)
-                        .and_then(|t| scalar_of(&t))
-                        .unwrap_or(Scalar {
+                    let cr = if let Some(cty) = operand_type(cond) {
+                        if let Some((r, _)) = self.special_condition_reg(cond, &cty, span) {
+                            r
+                        } else {
+                            let c_sc = scalar_of(&cty)?;
+                            let c = self.lower_operand_value(cond, Some(c_sc), span)?;
+                            self.condition_reg(c, c_sc, span)?
+                        }
+                    } else {
+                        let c_sc = Scalar {
                             is_bool: false,
                             is_float: false,
                             width: 4,
                             signed: true,
-                        });
-                    let c = self.lower_operand_value(cond, Some(c_sc), span)?;
-                    let cr = self.condition_reg(c, c_sc, span)?;
+                        };
+                        let c = self.lower_operand_value(cond, Some(c_sc), span)?;
+                        self.condition_reg(c, c_sc, span)?
+                    };
                     let taddr = self.aggregate_operand_addr(then_, &dest.ty, span)?;
                     let eaddr = self.aggregate_operand_addr(else_, &dest.ty, span)?;
                     let sel = self.tmp_reg(RegClass::Gp, 8);
@@ -6183,8 +7467,18 @@ impl<'a> Lowerer<'a> {
                     }
                     return Some(());
                 }
-                let c = self.lower_operand_value(cond, Some(c_sc), span)?;
-                let cr = self.condition_reg(c, c_sc, span)?;
+                let cr = if let Some(cty) = operand_type(cond) {
+                    if let Some((r, _)) = self.special_condition_reg(cond, &cty, span) {
+                        r
+                    } else {
+                        let sc2 = scalar_of(&cty)?;
+                        let c = self.lower_operand_value(cond, Some(sc2), span)?;
+                        self.condition_reg(c, sc2, span)?
+                    }
+                } else {
+                    let c = self.lower_operand_value(cond, Some(c_sc), span)?;
+                    self.condition_reg(c, c_sc, span)?
+                };
                 let tv = self.lower_operand_value(then_, Some(sc), span)?;
                 let ev = self.lower_operand_value(else_, Some(sc), span)?;
                 self.emit(
@@ -6204,7 +7498,16 @@ impl<'a> Lowerer<'a> {
                 ret_ty,
             } => {
                 let dst = match inst.dest.as_ref() {
-                    Some(d) => Some(self.dest_vreg(d)?),
+                    Some(d) => {
+                        if is_128_ty(&d.ty) {
+                            let slot = self.local_slot_for_ty(&d.base, &d.ty)?;
+                            Some(self.frame_addr(slot, span))
+                        } else if aggregate_ty(&d.ty) {
+                            Some(self.aggregate_dest_addr(d, ret_ty, span)?)
+                        } else {
+                            Some(self.dest_vreg(d)?)
+                        }
+                    },
                     None => None,
                 };
                 let ssa_arg_tys = inst
@@ -6303,7 +7606,10 @@ impl<'a> Lowerer<'a> {
         for name in &order {
             let bb = self.ssa.blocks.get(name)?;
             for phi in &bb.phis {
-                if scalar_of(&phi.dest.ty).is_none() && !aggregate_ty(&phi.dest.ty) {
+                if scalar_of(&phi.dest.ty).is_none()
+                    && !aggregate_ty(&phi.dest.ty)
+                    && !is_128_ty(&phi.dest.ty)
+                {
                     if std::env::var_os("DCC_MIR_DIAG").is_some() {
                         eprintln!(
                             "MIRDIAG phi dest unsupported fn={} ty={:?}",
@@ -6322,7 +7628,7 @@ impl<'a> Lowerer<'a> {
                         }
                         return None;
                     }
-                } else if aggregate_ty(&phi.dest.ty) {
+                } else if aggregate_ty(&phi.dest.ty) || is_128_ty(&phi.dest.ty) {
                     self.local_slot_for_ty(&phi.dest.base, &phi.dest.ty)?;
                 }
                 for (src, _) in &phi.incoming {
@@ -6336,7 +7642,7 @@ impl<'a> Lowerer<'a> {
                             }
                             return None;
                         }
-                    } else if aggregate_ty(&src.ty) {
+                    } else if aggregate_ty(&src.ty) || is_128_ty(&src.ty) {
                         self.local_slot_for_ty(&src.base, &src.ty)?;
                     } else {
                         if std::env::var_os("DCC_MIR_DIAG").is_some() {
@@ -6366,17 +7672,41 @@ impl<'a> Lowerer<'a> {
             let term = bb.term.clone();
             match term {
                 Terminator::Ret { val } => {
-                    let val = match val {
-                        Some(v) => Some(self.lower_value_for_type(
-                            &v,
-                            &self.ssa.ret_ty.clone(),
-                            &bb_span,
-                        )?),
-                        None => None,
-                    };
+                    let ret_ty = self.ssa.ret_ty.clone();
+                    let mut out_val = None;
+                    if is_128_ty(&ret_ty) {
+                        if let Some(src) = val.as_ref() {
+                            let (lo, hi) = self.read_u128_operand(src, &bb_span)?;
+                            let slot =
+                                self.mir
+                                    .new_stack_slot(16, 16, Some("__ret128".to_string()));
+                            let addr = self.frame_addr(slot, &bb_span);
+                            self.store_u128_to_addr(addr, 0, lo, hi, &bb_span);
+                            out_val = Some(Value::Reg(addr));
+                        }
+                    } else {
+                        out_val = match val.as_ref() {
+                            Some(v) => Some(self.lower_value_for_type(v, &ret_ty, &bb_span)?),
+                            None => None,
+                        };
+                        if aggregate_ty(&ret_ty) {
+                            if let Some(Value::Reg(src_addr)) = out_val {
+                                if crate::codegen::x86_64::Codegen::needs_memory_return(&ret_ty) {
+                                    let sret = self.sret_ptr?;
+                                    let size = ret_ty.size() as i64;
+                                    if size > 0 {
+                                        self.copy_aggregate_between(
+                                            sret, 0, src_addr, 0, size, &bb_span,
+                                        );
+                                    }
+                                    out_val = Some(Value::Reg(sret));
+                                }
+                            }
+                        }
+                    }
                     self.mir.blocks[cur_id as usize].term = MirTerm::Ret {
-                        val,
-                        ret_ty: self.ssa.ret_ty.clone(),
+                        val: out_val,
+                        ret_ty,
                     };
                 },
                 Terminator::Unreachable => {
@@ -6388,19 +7718,35 @@ impl<'a> Lowerer<'a> {
                     self.mir.blocks[cur_id as usize].term = MirTerm::Jmp(tid);
                 },
                 Terminator::Branch { cond, t, f } => {
-                    let sc = operand_type(&cond)
-                        .and_then(|ty| scalar_of(&ty))
-                        .unwrap_or(Scalar {
+                    let cond_ty = operand_type(&cond);
+                    let (cond_reg, cond_width) = if let Some(ty) = cond_ty.as_ref() {
+                        if let Some(rw) = self.special_condition_reg(&cond, ty, &bb_name_span(bb)) {
+                            rw
+                        } else {
+                            let sc = scalar_of(ty)?;
+                            let cv =
+                                self.lower_operand_value(&cond, Some(sc), &bb_name_span(bb))?;
+                            if sc.is_float {
+                                let b = self.condition_reg(cv, sc, &bb_name_span(bb))?;
+                                (b, 4)
+                            } else {
+                                match cv {
+                                    Value::Reg(r) => (r, sc.width.max(1)),
+                                    other => {
+                                        let b = self.condition_reg(other, sc, &bb_name_span(bb))?;
+                                        (b, 4)
+                                    },
+                                }
+                            }
+                        }
+                    } else {
+                        let sc = Scalar {
                             is_bool: false,
                             is_float: false,
                             width: 4,
                             signed: true,
-                        });
-                    let cv = self.lower_operand_value(&cond, Some(sc), &bb_name_span(bb))?;
-                    let (cond_reg, cond_width) = if sc.is_float {
-                        let b = self.condition_reg(cv, sc, &bb_name_span(bb))?;
-                        (b, 4)
-                    } else {
+                        };
+                        let cv = self.lower_operand_value(&cond, Some(sc), &bb_name_span(bb))?;
                         match cv {
                             Value::Reg(r) => (r, sc.width.max(1)),
                             other => {
@@ -6673,7 +8019,7 @@ impl<'a> Lowerer<'a> {
         let phis: Vec<(SsaVar, Option<SsaVar>)> = bb
             .phis
             .iter()
-            .filter(|p| aggregate_ty(&p.dest.ty))
+            .filter(|p| aggregate_ty(&p.dest.ty) || is_128_ty(&p.dest.ty))
             .map(|p| {
                 (
                     p.dest.clone(),
@@ -6716,7 +8062,7 @@ impl<'a> Lowerer<'a> {
             return Some(false);
         };
         for p in &bb.phis {
-            if !aggregate_ty(&p.dest.ty) {
+            if !aggregate_ty(&p.dest.ty) && !is_128_ty(&p.dest.ty) {
                 continue;
             }
             let Some(src) = p
@@ -7856,7 +9202,6 @@ pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
                 }
                 Some("asm-expr")
             },
-            Expr::CompoundLit { .. } => Some("compound-lit"),
             Expr::Call {
                 callee, args, ty, ..
             } => {
@@ -7865,9 +9210,6 @@ pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
                 }
                 if type_unsupported_leaf(ty) {
                     return Some("unsupported-call-type");
-                }
-                if type_aggregate_value(ty) {
-                    return Some("aggregate-call");
                 }
                 if let Expr::Ident { name, .. } = callee.as_ref() {
                     let n = name.name.as_str();
@@ -7880,9 +9222,6 @@ pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
                         let at = a.ty();
                         if type_unsupported_leaf(&at) {
                             return Some("unsupported-arg-type");
-                        }
-                        if type_aggregate_value(&at) && mir_small_int_aggregate(&at).is_none() {
-                            return Some("aggregate-arg");
                         }
                         expr_bad(a)
                     })
@@ -7903,26 +9242,51 @@ pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
                 // here: `p = "text"` alone was excluded by the old array check.
                 expr_bad(l).or_else(|| expr_bad(r))
             },
-            Expr::Binop { l, r, ty, .. } => {
+            Expr::Binop { op, l, r, ty, .. } => {
                 if type_unsupported_leaf(&l.ty())
                     || type_unsupported_leaf(&r.ty())
                     || type_unsupported_leaf(ty)
                 {
                     return Some("unsupported-binop-type");
                 }
-                if type_aggregate_value(&l.ty()) || type_aggregate_value(&r.ty()) {
+                let agg_copy_shape = *op == BinOp::Add
+                    && type_aggregate_value(&l.ty())
+                    && matches!(r.as_ref(), Expr::Int { v: 0, .. });
+                if (type_aggregate_value(&l.ty()) || type_aggregate_value(&r.ty()))
+                    && !agg_copy_shape
+                {
                     return Some("aggregate-binop");
                 }
                 expr_bad(l).or_else(|| expr_bad(r))
             },
-            Expr::Unary { e, ty, .. } | Expr::Cast { e, ty, .. } => {
+            Expr::Unary { e, ty, .. } => {
                 if type_unsupported_leaf(&e.ty()) || type_unsupported_leaf(ty) {
                     return Some("unsupported-unary-type");
                 }
                 if type_aggregate_value(&e.ty()) || type_aggregate_value(ty) {
-                    // `(void)struct_expr` is just a discarded value; the MIR
-                    // cast lowering already handles the void target.
-                    if matches!(ty, Type::Void) {
+                    if std::env::var_os("DCC_MIR_DIAG").is_some() {
+                        eprintln!(
+                            "MIRDIAG reject aggregate-unary op_ty={:?} operand_ty={:?}",
+                            ty,
+                            e.ty()
+                        );
+                    }
+                    return Some("aggregate-unary");
+                }
+                expr_bad(e)
+            },
+            Expr::Cast { e, ty, .. } => {
+                if type_unsupported_leaf(&e.ty()) || type_unsupported_leaf(ty) {
+                    return Some("unsupported-unary-type");
+                }
+                if type_aggregate_value(&e.ty()) || type_aggregate_value(ty) {
+                    // `(void)struct_expr` is just a discarded value; a no-op
+                    // cast between identical aggregate types is a copy.
+                    if matches!(ty, Type::Void)
+                        || (type_aggregate_value(&e.ty())
+                            && type_aggregate_value(ty)
+                            && e.ty() == *ty)
+                    {
                         return expr_bad(e);
                     }
                     if std::env::var_os("DCC_MIR_DIAG").is_some() {
@@ -7991,9 +9355,6 @@ pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
             Stmt::Return { val, .. } => val.as_ref().and_then(|e| {
                 if type_unsupported_leaf(&e.ty()) {
                     return Some("unsupported-return-type");
-                }
-                if type_aggregate_value(&e.ty()) {
-                    return Some("aggregate-return");
                 }
                 expr_bad(e)
             }),
@@ -8100,7 +9461,7 @@ pub(crate) fn function_early_reject(f: &FuncDecl) -> Option<&'static str> {
     if f.returns_twice {
         return Some("returns-twice");
     }
-    if type_unsupported_leaf(&f.ret_ty) || type_aggregate_value(&f.ret_ty) {
+    if type_unsupported_leaf(&f.ret_ty) {
         if std::env::var_os("DCC_MIR_DIAG").is_some() {
             eprintln!("MIRDIAG reject ret-type fn={} ty={:?}", f.name.name, f.ret_ty);
         }
@@ -8108,10 +9469,7 @@ pub(crate) fn function_early_reject(f: &FuncDecl) -> Option<&'static str> {
     }
     for p in &f.params {
         let pt = &p.ty;
-        if type_unsupported_leaf(pt)
-            || (type_aggregate_value(pt) && mir_small_int_aggregate(pt).is_none())
-            || matches!(pt, Type::Array(..))
-        {
+        if type_unsupported_leaf(pt) || matches!(pt, Type::Array(..)) {
             if std::env::var_os("DCC_MIR_DIAG").is_some() {
                 eprintln!("MIRDIAG reject param-type fn={} ty={:?}", f.name.name, pt);
             }
@@ -8340,6 +9698,7 @@ pub(crate) fn lower_function(
         va_named_xmm: 0,
         va_overflow_disp: 0,
         frame_base: frame_base_gp_num(frame_pointer),
+        sret_ptr: None,
     };
 
     // Pre-allocate stack slots for aggregate locals and address-taken objects
@@ -8461,6 +9820,19 @@ pub(crate) fn lower_function(
     let mut xmm_idx = 0usize;
     let mut stack_off = if frame_pointer { 24i64 } else { 16i64 };
     let arg_gp = gp_arg_regs();
+    if crate::codegen::x86_64::Codegen::needs_memory_return(&f.ret_ty) {
+        let sret = lw.tmp_reg(RegClass::Gp, 8);
+        lw.emit(
+            MirInstKind::Mov {
+                dst: sret,
+                src: Value::Reg(Reg::Phys(PhysReg::gp(arg_gp[0]))),
+                width: 8,
+            },
+            &Span::point("<mir>", 0, 0),
+        );
+        lw.sret_ptr = Some(sret);
+        gp_idx = 1;
+    }
     if f.is_variadic {
         let va_span = Span::point("<mir>", 0, 0);
         let slot = lw
@@ -8495,36 +9867,67 @@ pub(crate) fn lower_function(
     }
     let params_clone: Vec<SsaVar> = lw.ssa.params.clone();
     for p in &params_clone {
-        if let Some(n8) = mir_small_int_aggregate(&p.ty) {
-            let size = p.ty.size().max(1) as i64;
+        if aggregate_ty(&p.ty) || is_128_ty(&p.ty) {
+            let size = p.ty.size() as i64;
+            let classes = crate::codegen::x86_64::Codegen::abi_classes(&p.ty);
+            let force_mem = crate::codegen::x86_64::Codegen::aggregate_forces_memory(
+                &classes,
+                arg_gp.len().saturating_sub(gp_idx),
+                8usize.saturating_sub(xmm_idx),
+            );
             let slot = lw.local_slot_for_ty(&p.base, &p.ty)?;
             let dst_addr = lw.frame_addr(slot, &p.span);
-            if gp_idx + n8 <= arg_gp.len() {
-                for k in 0..n8 {
-                    let rem = (size - (k as i64) * 8).min(8);
-                    let w = rem as u8;
-                    lw.emit(
-                        MirInstKind::Store {
-                            base: dst_addr,
-                            index: None,
-                            disp: (k as i64) * 8,
-                            src: Value::Reg(Reg::Phys(PhysReg::gp(arg_gp[gp_idx + k]))),
-                            width: w,
-                        },
+            if force_mem {
+                let align = p.ty.align().max(8) as i64;
+                stack_off = ((stack_off + align - 1) / align) * align;
+                if size > 0 {
+                    lw.copy_aggregate_between(
+                        dst_addr,
+                        0,
+                        Reg::Phys(PhysReg::gp(lw.frame_base)),
+                        stack_off,
+                        size,
                         &p.span,
                     );
                 }
-                gp_idx += n8;
-            } else {
-                lw.copy_aggregate_between(
-                    dst_addr,
-                    0,
-                    Reg::Phys(PhysReg::gp(lw.frame_base)),
-                    stack_off,
-                    size,
-                    &p.span,
-                );
-                stack_off += (size + 7) & !7;
+                stack_off += ((size + 7) / 8) * 8;
+                continue;
+            }
+            for (k, class) in classes.iter().enumerate() {
+                let disp = (k as i64) * 8;
+                let rem = (size - disp).clamp(0, 8) as u8;
+                if rem == 0 {
+                    continue;
+                }
+                match class {
+                    AbiClass::Integer => {
+                        if gp_idx >= arg_gp.len() {
+                            return None;
+                        }
+                        let greg = Reg::Phys(PhysReg::gp(arg_gp[gp_idx]));
+                        gp_idx += 1;
+                        lw.store_gp_reg_to_mem(greg, dst_addr, disp, rem, &p.span)?;
+                    },
+                    AbiClass::Sse => {
+                        if xmm_idx >= 8 {
+                            return None;
+                        }
+                        let xreg = Reg::Phys(PhysReg::xmm(xmm_idx as u8));
+                        xmm_idx += 1;
+                        let w = if rem <= 4 { 4u8 } else { 8u8 };
+                        lw.emit(
+                            MirInstKind::Store {
+                                base: dst_addr,
+                                index: None,
+                                disp,
+                                src: Value::Reg(xreg),
+                                width: w,
+                            },
+                            &p.span,
+                        );
+                    },
+                    _ => return None,
+                }
             }
             continue;
         }

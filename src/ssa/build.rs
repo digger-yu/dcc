@@ -322,6 +322,33 @@ impl Builder {
     ///     而重建按基名塌缩，汇合点会读到 phi 重写后的值（实测 SQLite 除零）；
     ///   * `__` 是 C 保留给实现的命名空间；
     ///   * 同时避开源码里已有的同名对象。
+    fn fresh_named_local(&mut self, prefix: &str, ty: &Type, span: &Span) -> SsaVar {
+        loop {
+            self.tmp_count += 1;
+            let base = format!("__dcc_{}{}", prefix, self.tmp_count);
+            if self.func.original_locals.contains(&base)
+                || self.func.local_types.contains_key(&base)
+                || self.func.globals.contains_key(base.as_str())
+                || self.func.params.iter().any(|p| p.base == base)
+                || self.current.contains_key(&base)
+                || self.versions.contains_key(&base)
+            {
+                continue;
+            }
+            let v = SsaVar {
+                base: base.clone(),
+                version: 0,
+                ty: ty.clone(),
+                span: span.clone(),
+            };
+            self.func.original_locals.insert(base.clone());
+            self.func.local_types.insert(base.clone(), ty.clone());
+            self.versions.insert(base.clone(), 0);
+            self.current.insert(base, v.clone());
+            return v;
+        }
+    }
+
     fn fresh_sc_result(&mut self, ty: &Type, span: &Span) -> SsaVar {
         loop {
             self.tmp_count += 1;
@@ -1182,7 +1209,9 @@ impl Builder {
             obj_ty,
             Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
         ) {
-            self.unsupported("聚合对象的整体赋值无法在 IR 里表达");
+            if !self.mir_mode {
+                self.unsupported("聚合对象的整体赋值无法在 IR 里表达");
+            }
             return value;
         }
         // 赋值表达式的值是**存入之后**的对象值（C11 6.5.16p3）：必须先按左值类型截断
@@ -1826,6 +1855,33 @@ impl Builder {
             self.unsupported("表达式整体被丢弃, 初始化目标补不出值");
             return got;
         }
+        if self.mir_mode
+            && matches!(target.ty, Type::Array(..) | Type::Struct(..) | Type::Union(..))
+        {
+            if !matches!(&got, Operand::Var(v) if v.name() == target.name()) {
+                let ptr_ty = Type::Ptr(TyBox::new(QualType::new(target.ty.clone())));
+                let addr = self.fresh("aggcopy", ptr_ty, &target.span);
+                self.emit(Inst {
+                    dest: Some(addr.clone()),
+                    kind: InstKind::AddrOf {
+                        base: target.base.clone(),
+                    },
+                    span: target.span.clone(),
+                });
+                self.define(addr.clone());
+                self.emit(Inst {
+                    dest: None,
+                    kind: InstKind::Store {
+                        e: Operand::Var(addr),
+                        src: got,
+                        is_volatile: false,
+                    },
+                    span: target.span.clone(),
+                });
+            }
+            self.define(target.clone());
+            return Operand::Var(target);
+        }
         // 其余情形补一次物化, 用与上面 `Expr::Int` / `Expr::Float` 分支同一份
         // 「copy 形态」(`x + 0`): 重建端的 `infer_binop_type` 已保留 `ptr ± int`
         // (含函数名衰减) 的指针类型, 不会把 64 位地址按 `Int` 截断。
@@ -1974,6 +2030,19 @@ impl Builder {
             },
             Expr::Binop { op, l, r, span, ty } => {
                 let lo = self.lower_expr(l);
+                let result_ty = if matches!(op, BinOp::Add | BinOp::Sub) {
+                    let lt = l.ty();
+                    let rt = r.ty();
+                    match (&lt, &rt) {
+                        (Type::Array(elem, _), _) if rt.is_int() => Type::Ptr(elem.clone()),
+                        (_, Type::Array(elem, _)) if *op == BinOp::Add && lt.is_int() => {
+                            Type::Ptr(elem.clone())
+                        },
+                        _ => ty.clone(),
+                    }
+                } else {
+                    ty.clone()
+                };
                 // 短路重试档：直接为 `&&`/`||` 造「前提块 + 右操作数块 + 汇合块」。
                 // 这是 P0 的本体；只有在严格通道第一次因右操作数副作用/可陷获而
                 // bail 后才会进入（`Builder::if_cond_cfg`）。
@@ -2058,7 +2127,7 @@ impl Builder {
                     self.define(out.clone());
                     out
                 } else {
-                    target.unwrap_or_else(|| self.fresh("bin", ty.clone(), span))
+                    target.unwrap_or_else(|| self.fresh("bin", result_ty, span))
                 };
                 // 操作数的 AST 类型只能在这里记下：`Operand::Int` 不带类型，SCCP/拷贝
                 // 传播会把 `Var(y.1: UInt)` 换成 `Int(1)`，`Expr::Cast{u64, 常量}` 也会
@@ -2319,6 +2388,11 @@ impl Builder {
                 // setcc/movzx（`if_cond_cfg` 只该救「急切求值会改变语义」的形态）。
                 // 条件本身无论走不走 CFG 都先求值；只有两臂含内存读/副作用/可陷获
                 // 时才必须用显式分支保护（Select 会两边都算）。
+                let result_ty = match ty {
+                    Type::Array(elem, _) => Type::Ptr(elem.clone()),
+                    Type::Func(..) => Type::Ptr(TyBox::new(QualType::new(ty.clone()))),
+                    other => other.clone(),
+                };
                 let arms_pure =
                     self.expr_is_pure_for_cfg(then_) && self.expr_is_pure_for_cfg(else_);
                 if self.if_cond_cfg && !self.analysis_only && !arms_pure {
@@ -2328,7 +2402,7 @@ impl Builder {
                             return res;
                         }
                     }
-                    return self.lower_cond_cfg(cond, then_, else_, ty, span);
+                    return self.lower_cond_cfg(cond, then_, else_, &result_ty, span);
                 }
                 let co = self.lower_expr(cond);
                 // `InstKind::Select` 是「两个分支都算完再选」，所以它只在两个分支
@@ -2353,7 +2427,7 @@ impl Builder {
                     self.unsupported("三元分支带副作用或可陷获（Select 会两侧都执行）");
                     return Operand::Int(0);
                 }
-                let dest = self.fresh("sel", ty.clone(), span);
+                let dest = self.fresh("sel", result_ty, span);
                 self.emit(Inst {
                     dest: Some(dest.clone()),
                     kind: InstKind::Select {
@@ -2706,6 +2780,44 @@ impl Builder {
                     self.define(dest.clone());
                     return Operand::Var(dest);
                 }
+                if self.mir_mode {
+                    if let Expr::CompoundLit {
+                        ty: cl_ty,
+                        inits,
+                        span: cl_span,
+                    } = e.as_ref()
+                    {
+                        if matches!(cl_ty, Type::Void | Type::Func(..)) {
+                            self.unsupported("复合字面量类型无法在 SSA 里表示");
+                            return Operand::Int(0);
+                        }
+                        let var = self.fresh_named_local("cl", cl_ty, cl_span);
+                        self.addr_taken.insert(var.base.clone());
+                        let init = Expr::CompoundLit {
+                            ty: cl_ty.clone(),
+                            inits: inits.clone(),
+                            span: cl_span.clone(),
+                        };
+                        if !self.lower_agg_decl_init(&var.base, cl_ty, &init, cl_span) {
+                            self.unsupported("复合字面量初始化无法降级");
+                            return Operand::Int(0);
+                        }
+                        let addr_ty = match ty {
+                            Type::Ptr(_) => ty.clone(),
+                            _ => Type::Ptr(TyBox::new(QualType::new(Type::Void))),
+                        };
+                        let dest = target.unwrap_or_else(|| self.fresh("addr", addr_ty, span));
+                        self.emit(Inst {
+                            dest: Some(dest.clone()),
+                            kind: InstKind::AddrOf {
+                                base: var.base.clone(),
+                            },
+                            span: span.clone(),
+                        });
+                        self.define(dest.clone());
+                        return Operand::Var(dest);
+                    }
+                }
                 // 其余形态（`&f()`、`&&label`、复合字面量取址等）仍需更一般的左值地址，
                 // IR 表达不了就整函数退 SSA（正确但不优化）。
                 self.unsupported(&format!(
@@ -2967,6 +3079,35 @@ impl Builder {
                     self.unsupported("offsetof with runtime subscript");
                 }
                 Operand::Int(crate::const_eval::eval_offsetof(ty, &data.member) as i128)
+            },
+            Expr::CompoundLit { ty, inits, span } => {
+                if !self.mir_mode {
+                    self.unsupported("复合字面量");
+                    return Operand::Int(0);
+                }
+                if matches!(ty, Type::Void | Type::Func(..)) {
+                    self.unsupported("复合字面量类型无法在 SSA 里表示");
+                    return Operand::Int(0);
+                }
+                let var = self.fresh_named_local("cl", ty, span);
+                let scalar = !matches!(ty, Type::Array(..) | Type::Struct(..) | Type::Union(..));
+                if scalar {
+                    self.addr_taken.insert(var.base.clone());
+                }
+                let init = Expr::CompoundLit {
+                    ty: ty.clone(),
+                    inits: inits.clone(),
+                    span: span.clone(),
+                };
+                if !self.lower_agg_decl_init(&var.base, ty, &init, span) {
+                    self.unsupported("复合字面量初始化无法降级");
+                    return Operand::Int(0);
+                }
+                if scalar {
+                    return self.load_named(&var.base, ty, span, false);
+                }
+                let cur = self.current.get(&var.base).cloned().unwrap_or(var);
+                Operand::Var(cur)
             },
             Expr::AsmExpr { data, span, ty } => {
                 let crate::ast::AsmPayload {
@@ -4116,12 +4257,14 @@ impl Builder {
                 true
             },
             Type::Union(_, fields, _, _, _) => {
-                let Some(f) = fields.iter().max_by_key(|f| f.ty.size()).cloned() else {
+                let Some(f) = fields
+                    .iter()
+                    .filter(|f| !f.name.is_empty())
+                    .max_by_key(|f| f.ty.size())
+                    .cloned()
+                else {
                     return false;
                 };
-                if f.name.is_empty() {
-                    return false;
-                }
                 path.push(MirAggSeg::Field(f.name.clone(), f.ty.clone()));
                 let ok = self.lower_agg_zero(name, base_ty, &f.ty, path, span);
                 path.pop();
@@ -4204,6 +4347,44 @@ impl Builder {
                 Some((out, first_pos))
             },
             Designator::Range(..) => None,
+        }
+    }
+
+    fn first_agg_leaf(ty: &Type) -> Option<(Vec<MirAggSeg>, Type)> {
+        match ty {
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
+                for f in fields.iter() {
+                    if f.name.is_empty() {
+                        if matches!(f.ty, Type::Struct(..) | Type::Union(..) | Type::Array(..)) {
+                            if let Some(found) = Self::first_agg_leaf(&f.ty) {
+                                return Some(found);
+                            }
+                        }
+                        continue;
+                    }
+                    let seg = MirAggSeg::Field(f.name.clone(), f.ty.clone());
+                    if matches!(f.ty, Type::Struct(..) | Type::Union(..) | Type::Array(..)) {
+                        let (mut sub, leaf) = Self::first_agg_leaf(&f.ty)?;
+                        let mut out = vec![seg];
+                        out.append(&mut sub);
+                        return Some((out, leaf));
+                    }
+                    return Some((vec![seg], f.ty.clone()));
+                }
+                None
+            },
+            Type::Array(elem, crate::ast::ArraySize::Const(n)) if *n > 0 => {
+                let ety = elem.base.clone();
+                let seg = MirAggSeg::Index(0, ety.clone());
+                if matches!(ety, Type::Struct(..) | Type::Union(..) | Type::Array(..)) {
+                    let (mut sub, leaf) = Self::first_agg_leaf(&ety)?;
+                    let mut out = vec![seg];
+                    out.append(&mut sub);
+                    return Some((out, leaf));
+                }
+                Some((vec![seg], ety))
+            },
+            _ => None,
         }
     }
 
@@ -4299,6 +4480,13 @@ impl Builder {
                 }
             },
             Type::Array(elem, ArraySize::Const(n)) => {
+                if inits.len() == 1 {
+                    if let InitItem::Expr(e) = &inits[0] {
+                        if matches!(e, Expr::String { .. }) {
+                            return self.lower_agg_init_value(name, base_ty, ty, path, e, span);
+                        }
+                    }
+                }
                 let ety = elem.base.clone();
                 let mut cur = 0usize;
                 for it in inits {
@@ -4385,12 +4573,14 @@ impl Builder {
                 true
             },
             Type::Union(_, fields, _, _, _) => {
-                let Some(f) = fields.iter().max_by_key(|f| f.ty.size()).cloned() else {
+                let Some(f) = fields
+                    .iter()
+                    .filter(|f| !f.name.is_empty())
+                    .max_by_key(|f| f.ty.size())
+                    .cloned()
+                else {
                     return false;
                 };
-                if f.name.is_empty() {
-                    return false;
-                }
                 path.push(MirAggSeg::Field(f.name.clone(), f.ty.clone()));
                 let ok =
                     self.lower_agg_copy(dst_name, base_ty, &f.ty, src_expr, _src_ty, path, span);
@@ -4477,7 +4667,28 @@ impl Builder {
                     let mut p = path.clone();
                     self.lower_agg_copy(name, base_ty, ty, init, &src_ty, &mut p, span)
                 },
-                _ => false,
+                _ => {
+                    if self.mir_mode {
+                        if matches!(ty, Type::Struct(..) | Type::Union(..) | Type::Array(..))
+                            && !matches!(
+                                init.ty(),
+                                Type::Struct(..) | Type::Union(..) | Type::Array(..)
+                            )
+                        {
+                            if let Some((sub, leaf)) = Self::first_agg_leaf(ty) {
+                                let old_len = path.len();
+                                path.extend(sub);
+                                let ok = self
+                                    .lower_agg_init_value(name, base_ty, &leaf, path, init, span);
+                                path.truncate(old_len);
+                                return ok;
+                            }
+                        }
+                        self.lower_synthetic_assign(name, base_ty, path, init.clone(), span)
+                    } else {
+                        false
+                    }
+                },
             }
         } else {
             self.lower_synthetic_assign(name, base_ty, path, init.clone(), span)

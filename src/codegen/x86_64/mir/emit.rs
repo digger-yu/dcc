@@ -6,7 +6,7 @@
 // COFF and `-S` all see the same byte stream as the rest of the backend.
 
 use crate::ast::{BlockItem, Decl, FuncDecl, Program, Stmt, Type};
-use crate::codegen::x86_64::codegen::{DebugVarLoc, JumpKind};
+use crate::codegen::x86_64::codegen::{AbiClass, DebugVarLoc, JumpKind};
 use crate::codegen::x86_64::eh_tables::FuncCfi;
 use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::Codegen;
@@ -976,6 +976,27 @@ fn emit_fence(cg: &mut Codegen) {
     emit(cg, &[0x0F, 0xAE, 0xF0]);
 }
 
+fn emit_load_gp_bytes(cg: &mut Codegen, dst: u8, base: Reg, disp: i64, len: u8) {
+    if matches!(len, 1 | 2 | 4 | 8) {
+        emit_load(cg, Reg::Phys(PhysReg::gp(dst)), base, None, disp, len, false);
+        return;
+    }
+    let mut off = 0i64;
+    for w in [4u8, 2, 1] {
+        if (len as i64) - off < w as i64 {
+            continue;
+        }
+        if off == 0 {
+            emit_load(cg, Reg::Phys(PhysReg::gp(dst)), base, None, disp, w, false);
+        } else {
+            emit_load(cg, Reg::Phys(PhysReg::gp(11)), base, None, disp + off, w, false);
+            emit_shift(cg, ShiftOp::Shl, Reg::Phys(PhysReg::gp(11)), &Value::Imm(off * 8), 8);
+            emit_alu_reg(cg, AluOp::Or, dst, 11, 8);
+        }
+        off += w as i64;
+    }
+}
+
 fn emit_prefetch(cg: &mut Codegen, base: Reg, write: bool, locality: u8) {
     let Some(d) = gp_of(base) else { return };
     let mut out = Vec::new();
@@ -1915,6 +1936,62 @@ fn emit_function_body(
                 }
             },
             MirTerm::Ret { val, ret_ty } => {
+                if (lower::aggregate_ty(ret_ty) || lower::is_128_ty(ret_ty))
+                    && !Codegen::needs_memory_return(ret_ty)
+                {
+                    let classes = Codegen::abi_classes(ret_ty);
+                    let size = ret_ty.size();
+                    if size > 0 {
+                        let src = match val {
+                            Some(Value::Reg(r)) => *r,
+                            _ => Reg::Phys(PhysReg::gp(RAX)),
+                        };
+                        // Save the aggregate address in reserved r10 before loading
+                        // return registers; r11 is a scratch for odd byte counts.
+                        emit_mov_rr(cg, 10, gp_of(src).unwrap_or(RAX), 8);
+                        let base = Reg::Phys(PhysReg::gp(10));
+                        let gp_ret = [RAX, RDX];
+                        let mut gp_i = 0usize;
+                        let mut xmm_i = 0usize;
+                        for (k, class) in classes.iter().enumerate() {
+                            let off = (k as i64) * 8;
+                            let rem = (size as i64 - off).clamp(0, 8) as u8;
+                            if rem == 0 {
+                                continue;
+                            }
+                            match class {
+                                AbiClass::Integer => {
+                                    let dst = *gp_ret.get(gp_i).unwrap_or(&RAX);
+                                    gp_i += 1;
+                                    emit_load_gp_bytes(cg, dst, base, off, rem);
+                                },
+                                AbiClass::Sse => {
+                                    let xnum = xmm_i.min(1) as u8;
+                                    xmm_i += 1;
+                                    let w = if rem <= 4 { 4 } else { 8 };
+                                    emit_load(
+                                        cg,
+                                        Reg::Phys(PhysReg::xmm(xnum)),
+                                        base,
+                                        None,
+                                        off,
+                                        w,
+                                        false,
+                                    );
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                    if layout.restore_blocks.contains(&bid) {
+                        emit_epilogue(cg, layout);
+                    }
+                    if mir.is_noreturn {
+                        emit_ud2(cg);
+                    }
+                    emit_ret(cg);
+                    continue;
+                }
                 if let Some((direct, indirect)) = tail_call {
                     if tail_restore {
                         emit_epilogue(cg, layout);

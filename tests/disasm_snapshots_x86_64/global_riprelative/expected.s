@@ -24,10 +24,6 @@ movsd %xmm0,(%rax)
 ret
 <nop padding>
 get_d:
-push %r13
-mov %rsp,%r13
-sub $0x10,%rsp
-movsd 0x0(%rip),%xmm0
-add $0x10,%rsp
-pop %r13
+lea 0x0(%rip),%rax
+movsd (%rax),%xmm0
 ret
