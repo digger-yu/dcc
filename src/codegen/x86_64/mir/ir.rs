@@ -868,12 +868,16 @@ impl PhysReg {
     }
 }
 
-/// Opt-in switch for rsp-relative MIR frames (frees `%r13` into the
-/// callee-saved allocatable pool).  Off by default until A/B verified.
+/// Switch for rsp-relative MIR frames (frees `%r13` into the callee-saved
+/// allocatable pool).  Enabled by default; `DCC_MIR_RSP_FRAME=0/false/off/no`
+/// restores the legacy `%r13` frame base for A/B bisection.
 pub(crate) fn rsp_frame_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        matches!(std::env::var("DCC_MIR_RSP_FRAME").as_deref(), Ok("1") | Ok("on") | Ok("true"))
+        !matches!(
+            std::env::var("DCC_MIR_RSP_FRAME").as_deref(),
+            Ok("0") | Ok("off") | Ok("false") | Ok("no")
+        )
     })
 }
 

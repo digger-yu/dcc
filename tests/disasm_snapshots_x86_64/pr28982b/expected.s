@@ -730,8 +730,7 @@ lea 0x1(%rcx),%ecx
 cmp $0x50,%ecx
 jge <main>
 jmp <main>
-push %r13
-mov %rsp,%r13
+sub $0x8,%rsp
 mov $0x4,%rdi
 call <main>
 mov $0x0,%esi
@@ -757,8 +756,8 @@ lea 0x1(%rsi),%esi
 cmp $0x14,%esi
 jl <main>
 mov $0x0,%eax
-pop %r13
+add $0x8,%rsp
 ret
 mov $0x1,%eax
-pop %r13
+add $0x8,%rsp
 ret

@@ -1,12 +1,9 @@
 sum_pair:
-push %r13
-mov %rsp,%r13
-sub $0x10,%rsp
+sub $0x18,%rsp
 mov %rdi,%rcx
 mov %rsi,%rax
 lea (%rcx,%rax,1),%rax
-add $0x10,%rsp
-pop %r13
+add $0x18,%rsp
 ret
 <nop padding>
 sum_ptf:

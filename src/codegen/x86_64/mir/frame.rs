@@ -517,6 +517,85 @@ fn strip_redundant_converts(mir: &mut MirFunction) {
     }
 }
 
+/// Reload signedness for narrow GP vregs.  A spilled sub-register value must
+/// be re-extended exactly as its producer left it: `load8s`/`load32s` and
+/// signed narrow converts leave the full register sign-extended, and later
+/// copies can rely on those upper bits.  SSA-named vregs carry a type, but
+/// lowering temporaries (notably global/local scalar loads and converts) have
+/// `ty == None`; recover their extension from the defining instruction so a
+/// spill reload does not silently zero-extend (for example `movzx` where the
+/// value was `movsx`).
+fn compute_spill_reload_signed(mir: &MirFunction) -> Vec<bool> {
+    let n = mir.vregs.len();
+    let mut inferred: Vec<Option<bool>> = vec![None; n];
+    let mut conflict = vec![false; n];
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            let ext = match &inst.kind {
+                MirInstKind::Load { signed, .. } => *signed,
+                MirInstKind::Convert { from, to, .. } if !from.is_float && !to.is_float => {
+                    if to.width > from.width {
+                        from.signed
+                    } else {
+                        to.signed
+                    }
+                },
+                _ => false,
+            };
+            let (_, defs) = inst_uses_defs_kind(&inst.kind);
+            for r in defs {
+                let Reg::Virt(v) = r else { continue };
+                let idx = v as usize;
+                if idx >= n {
+                    continue;
+                }
+                let info = &mir.vregs[idx];
+                if info.class != RegClass::Gp
+                    || info.width >= 8
+                    || info.ty.as_ref().and_then(scalar_of).is_some()
+                {
+                    continue;
+                }
+                match inferred[idx] {
+                    None => inferred[idx] = Some(ext),
+                    Some(old) if old != ext => conflict[idx] = true,
+                    _ => {},
+                }
+            }
+        }
+    }
+    (0..n)
+        .map(|v| {
+            if let Some(sc) = mir.vregs[v].ty.as_ref().and_then(scalar_of) {
+                sc.signed
+            } else if conflict[v] {
+                false
+            } else {
+                inferred[v].unwrap_or(false)
+            }
+        })
+        .collect()
+}
+
+fn spill_load_shape(mir: &MirFunction, v: u32, reload_signed: &[bool]) -> (u8, bool) {
+    let info = &mir.vregs[v as usize];
+    if info.class == RegClass::Gp {
+        (info.width, reload_signed.get(v as usize).copied().unwrap_or(false))
+    } else {
+        let signed = info
+            .ty
+            .as_ref()
+            .and_then(scalar_of)
+            .map(|s| s.signed)
+            .unwrap_or(false);
+        (info.width, signed)
+    }
+}
+
+fn spill_store_width(mir: &MirFunction, v: u32) -> u8 {
+    mir.vregs[v as usize].width
+}
+
 fn rewrite_spills(
     mir: &mut MirFunction,
     alloc: &RegAllocResult,
@@ -524,6 +603,7 @@ fn rewrite_spills(
     save_slots: &BTreeMap<PhysReg, u32>,
     next_slot: &mut u32,
 ) -> Option<()> {
+    let reload_signed = compute_spill_reload_signed(mir);
     let nblocks = mir.blocks.len();
     for bid in 0..nblocks {
         // Reconstruct per-instruction live-after sets for this block only,
@@ -646,17 +726,12 @@ fn rewrite_spills(
                     if vi.class == dp.class && *mw == vi.width {
                         match alloc.locs.get(*sv as usize) {
                             Some(AllocLoc::Spill(slot)) => {
-                                let signed = vi
-                                    .ty
-                                    .as_ref()
-                                    .and_then(scalar_of)
-                                    .map(|s| s.signed)
-                                    .unwrap_or(false);
+                                let (width, signed) = spill_load_shape(mir, *sv, &reload_signed);
                                 new_insts.push(MirInst::new(
                                     MirInstKind::SpillLoad {
                                         dst: Reg::Phys(dp),
                                         slot: *slot,
-                                        width: vi.width,
+                                        width,
                                         signed,
                                     },
                                     orig.span.clone(),
@@ -716,17 +791,13 @@ fn rewrite_spills(
                             next_slot,
                             &orig.span,
                         )?;
+                        let (load_width, signed) = spill_load_shape(mir, v, &reload_signed);
                         pre.push(MirInst::new(
                             MirInstKind::SpillLoad {
                                 dst: sc,
                                 slot: *slot,
-                                width,
-                                signed: mir.vregs[v as usize]
-                                    .ty
-                                    .as_ref()
-                                    .and_then(scalar_of)
-                                    .map(|s| s.signed)
-                                    .unwrap_or(false),
+                                width: load_width,
+                                signed,
                             },
                             orig.span.clone(),
                         ));
@@ -741,7 +812,6 @@ fn rewrite_spills(
             // Scratch for spilled pure defs (not already an RMW use), and
             // store-back for every spilled definition (including RMW).
             for &v in &def_set {
-                let width = mir.vregs[v as usize].width;
                 let class = mir.vregs[v as usize].class;
                 if let Some(AllocLoc::Spill(slot)) = alloc.locs.get(v as usize) {
                     let sc = if let Some(sc) = def_scratch.get(&v).copied() {
@@ -757,11 +827,12 @@ fn rewrite_spills(
                         def_scratch.insert(v, sc);
                         sc
                     };
+                    let store_width = spill_store_width(mir, v);
                     post.push(MirInst::new(
                         MirInstKind::SpillStore {
                             slot: *slot,
                             src: Value::Reg(sc),
-                            width,
+                            width: store_width,
                         },
                         orig.span.clone(),
                     ));
@@ -1148,19 +1219,14 @@ fn rewrite_spills(
                     },
                     Some(AllocLoc::Spill(slot)) => {
                         let class = mir.vregs[*v as usize].class;
-                        let width = mir.vregs[*v as usize].width;
                         let sc = occ.take(class)?;
+                        let (width, signed) = spill_load_shape(mir, *v, &reload_signed);
                         pre.push(MirInst::new(
                             MirInstKind::SpillLoad {
                                 dst: sc,
                                 slot: *slot,
                                 width,
-                                signed: mir.vregs[*v as usize]
-                                    .ty
-                                    .as_ref()
-                                    .and_then(scalar_of)
-                                    .map(|s| s.signed)
-                                    .unwrap_or(false),
+                                signed,
                             },
                             Span::point("<mir>", 0, 0),
                         ));
@@ -2428,7 +2494,7 @@ fn fuse_spill_load_pair(
     if load.call_group.is_some() || next.call_group.is_some() || next.branch_only {
         return None;
     }
-    let (tmp, mem) = match &load.kind {
+    let (tmp, offset, stored_width, stored_signed) = match &load.kind {
         MirInstKind::SpillLoad {
             dst: Reg::Phys(tmp),
             slot,
@@ -2436,7 +2502,7 @@ fn fuse_spill_load_pair(
             signed,
         } => {
             let offset = *spill_offsets.get(*slot as usize)?;
-            (*tmp, MemOperand::new(frame_base, None, offset, *width, *signed))
+            (*tmp, offset, *width, *signed)
         },
         _ => return None,
     };
@@ -2447,7 +2513,17 @@ fn fuse_spill_load_pair(
     if dead_after_next & bit != 0 {
         return None;
     }
-    let lw = &mem.width;
+    let make_mem = |width: u8| -> Option<MemOperand> {
+        if stored_width == width {
+            Some(MemOperand::new(frame_base, None, offset, stored_width, stored_signed))
+        } else if stored_width == 8 {
+            // GP spills store the full 64-bit register image; a narrower
+            // consumer only needs the low bytes of that image.
+            Some(MemOperand::new(frame_base, None, offset, width, false))
+        } else {
+            None
+        }
+    };
     let (uses, _) = inst_uses_defs_kind(&next.kind);
     let tmp_reg = Reg::Phys(tmp);
     if uses.iter().filter(|&&r| r == tmp_reg).count() != 1 {
@@ -2459,7 +2535,8 @@ fn fuse_spill_load_pair(
             dst: Reg::Phys(d),
             src: Value::Reg(Reg::Phys(s)),
             width,
-        } if *s == tmp && *d != tmp && *width == *lw && matches!(*lw, 4 | 8) => {
+        } if *s == tmp && *d != tmp && matches!(*width, 4 | 8) => {
+            let mem = make_mem(*width)?;
             Some(MirInstKind::AluMem {
                 op: *op,
                 dst: Reg::Phys(*d),
@@ -2474,9 +2551,10 @@ fn fuse_spill_load_pair(
             signed,
             is_float: false,
             cc,
-        } if *width == *lw && matches!(*lw, 1 | 2 | 4 | 8) => {
+        } if matches!(*width, 1 | 2 | 4 | 8) => {
+            let mem = make_mem(*width)?;
             let imm_fits = |v: &Value| match v {
-                Value::Imm(x) => *lw < 8 || (*x >= i32::MIN as i64 && *x <= i32::MAX as i64),
+                Value::Imm(x) => *width < 8 || (*x >= i32::MIN as i64 && *x <= i32::MAX as i64),
                 _ => false,
             };
             if matches!(lhs, Value::Reg(r) if *r == tmp_reg) {
@@ -2486,7 +2564,7 @@ fn fuse_spill_load_pair(
                         dst: *dst,
                         lhs: rhs.clone(),
                         mem,
-                        width: *lw,
+                        width: *width,
                         signed: *signed,
                         cc: swapped,
                     })
@@ -2495,7 +2573,7 @@ fn fuse_spill_load_pair(
                         dst: *dst,
                         lhs: rhs.clone(),
                         mem,
-                        width: *lw,
+                        width: *width,
                         signed: *signed,
                         cc: *cc,
                     })
@@ -2508,7 +2586,7 @@ fn fuse_spill_load_pair(
                         dst: *dst,
                         lhs: lhs.clone(),
                         mem,
-                        width: *lw,
+                        width: *width,
                         signed: *signed,
                         cc: *cc,
                     })
@@ -2518,7 +2596,7 @@ fn fuse_spill_load_pair(
                         dst: *dst,
                         lhs: lhs.clone(),
                         mem,
-                        width: *lw,
+                        width: *width,
                         signed: *signed,
                         cc: swapped,
                     })
@@ -2536,11 +2614,8 @@ fn fuse_spill_load_pair(
             then_,
             else_,
             width,
-        } if *then_ == Value::Reg(tmp_reg)
-            && *width == *lw
-            && matches!(*lw, 4 | 8)
-            && *dst != tmp_reg =>
-        {
+        } if *then_ == Value::Reg(tmp_reg) && matches!(*width, 4 | 8) && *dst != tmp_reg => {
+            let mem = make_mem(*width)?;
             Some(MirInstKind::CmovMem {
                 dst: *dst,
                 cond: cond.clone(),

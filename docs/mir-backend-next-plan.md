@@ -593,15 +593,23 @@ done
       - `--verify` 哈希保持 `65386787 199446be...`。
     - 门禁：`cargo test --release` 全绿、`make opt-eq`（0 OPT-DIFF / 0
       COMPILE-FAIL）、`cargo clippy --all-targets -- -D warnings` 全绿。
-  - P3 第十五批：**post-RA 溢出加载融合 + 生产者目的转发；rsp 帧基址 A/B 否决**
+  - P3 第十五批：**post-RA 溢出加载融合 + 生产者目的转发；rsp 帧基址默认开启**
     - `frame.rs`：post-RA 将单使用 `SpillLoad` 折叠进紧邻的 `AluMem`/
       `CmpSetMem`/`CmovMem`（要求临时寄存器消费后死亡、唯一使用、无 call/branch
       约束）；新增 `forward_producer_destinations`，把
       `lea/load/convert/... -> old; mov new, old` 直接重定向生产者到 `new` 并
       删除拷贝（原 `copy_propagate_post_ra` 只重写使用，不会重定向生产者）。
-    - rsp 帧基址实验（`DCC_MIR_RSP_FRAME=1`，保留为 opt-in）：释放 `%r13` 进入
-      callee-saved 池并把帧访问改为 `%rsp` 相对。A/B 对象 `1,952,592→
-      1,962,448 B`、VdbeExec 指令数上升，运行 `5.503→5.592s`，否决默认开启。
+    - rsp 帧基址（`DCC_MIR_RSP_FRAME`）：释放 `%r13` 进入 callee-saved 池并把
+      帧访问改为 `%rsp` 相对。A/B 对象 `1,952,592→1,962,448 B`、VdbeExec
+      指令数上升，运行 `5.503→5.592s`；按“方向正确先默认、回退后续修复”的
+      决策默认开启，`DCC_MIR_RSP_FRAME=0` 可回退 legacy `%r13` 帧基址。
+    - 修复 rsp 默认开启后暴露的窄寄存器溢出重载问题：`rewrite_spills` 为
+      `ty == None` 的临时 vreg 从定义指令推导 reload signedness（`Load` 的
+      signed、`Convert` 的 from/to signedness），避免 `load8s + mov64` 被溢出
+      重载成 `movzx`（`rex_operand_bit_order` -O2 实测 `a=-125→131`）。默认
+      开关下对象 `1,962,448 B`、VdbeExec `0xa99b`；legacy 回退对象
+      `1,952,592 B`、VdbeExec `0xa1de`；4 轮交错运行默认 5.692s vs legacy
+      5.626s，哈希仍为 `65386787 199446be...`（rsp 编码回退留待后续修复）。
     - isel 扩展 `Load+Convert+CmpSetMem` 到有序比较 A/B：静态少 278 B，但运行
       `5.503→5.595s`，已回退保持 E/Ne-only（避免内存比较微架构回退）。
     - 新指标（SQLite 3.54.1 `-O2`，同机 A/B）：
