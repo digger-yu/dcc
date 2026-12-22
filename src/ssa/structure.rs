@@ -158,21 +158,32 @@ pub(super) fn is_structured(body: &Block) -> bool {
 /// 留在 AST 通道上（没有 bail 文本），而「没进 SSA」与「进了但没优化到」在产物上
 /// 长得一模一样。两者只靠读代码区分不是办法。
 pub fn structured_reject(body: &Block) -> Option<String> {
+    structured_reject_mode(body, false)
+}
+
+pub fn structured_reject_mir(body: &Block) -> Option<String> {
+    structured_reject_mode(body, true)
+}
+
+fn structured_reject_mode(body: &Block, allow_asm_goto: bool) -> Option<String> {
     // `stmt_reject` 只沿**语句**下探；`Stmt::AsmGoto` 藏在 `({ ... })` 语句表达式里
     // 时（内联 `always_inline` 的 `asm goto` 函数进入 `if` 条件就是这一形）它会漏掉，
     // 于是 `build.rs` 的 `lower_stmt` 把这条语句落进 `_ => {}` **静默丢掉**：jump-label
     // 的 `.pushsection` 表项整块消失（实测 `use()` 的 `arch_static_branch` 内联后
     // `__jump_table` 0 条重定位）。这条判据跨越表达式位置，故单独扫一遍。
-    if has_asm_goto_deep(body) {
+    if !allow_asm_goto && has_asm_goto_deep(body) {
         return Some("asm goto".to_string());
     }
-    structured_items_reject(&body.items)
+    structured_items_reject_mode(&body.items, allow_asm_goto)
 }
 
-fn structured_items_reject(items: &[BlockItem]) -> Option<String> {
+fn structured_items_reject_mode(items: &[BlockItem], allow_asm_goto: bool) -> Option<String> {
     items.iter().find_map(|item| match item {
-        BlockItem::Stmt(s) => stmt_reject(s),
-        BlockItem::Decl(Decl::Func(f)) => f.body.as_ref().and_then(structured_reject),
+        BlockItem::Stmt(s) => stmt_reject_mode(s, allow_asm_goto),
+        BlockItem::Decl(Decl::Func(f)) => f
+            .body
+            .as_ref()
+            .and_then(|b| structured_reject_mode(b, allow_asm_goto)),
         _ => None,
     })
 }
@@ -249,12 +260,13 @@ fn stmt_has_asm_goto(s: &Stmt) -> bool {
     }
 }
 
-fn stmt_reject(s: &Stmt) -> Option<String> {
+fn stmt_reject_mode(s: &Stmt, allow_asm_goto: bool) -> Option<String> {
     match s {
         // asm-goto 与（没能降级的）switch 仍用 AST 层 pass：前者是无法在 IR 里
         // 表达的标签集合，后者是真正的 fallthrough/continue 语义。
         // goto/label/computed-goto 见文件头：已从准入判据里移出。
-        Stmt::AsmGoto { .. } => Some("asm goto".to_string()),
+        Stmt::AsmGoto { .. } if !allow_asm_goto => Some("asm goto".to_string()),
+        Stmt::AsmGoto { .. } => None,
         Stmt::Switch {
             expr,
             cases,
@@ -265,24 +277,26 @@ fn stmt_reject(s: &Stmt) -> Option<String> {
             // `SwitchTable` 终结符，passes 照常优化，重建后由跳表降级发射。
             // 其余形态（真 fallthrough / 区间 / prelude / 绑定 continue）仍拒收。
             if switch_ssa_dense_kept(expr, cases, prelude) {
-                structured_items_reject(prelude).or_else(|| {
+                structured_items_reject_mode(prelude, allow_asm_goto).or_else(|| {
                     cases
                         .iter()
-                        .find_map(|c| structured_items_reject(&c.body.items))
+                        .find_map(|c| structured_items_reject_mode(&c.body.items, allow_asm_goto))
                 })
             } else {
                 Some("switch（含 fallthrough / 区间 case / 绑定 continue，未能降级）".to_string())
             }
         },
-        Stmt::If { then_, else_, .. } => {
-            stmt_reject(then_).or_else(|| else_.as_ref().and_then(|e| stmt_reject(e)))
-        },
-        Stmt::While { body, .. } | Stmt::Do { body, .. } => stmt_reject(body),
-        Stmt::For { body, .. } => stmt_reject(body),
-        Stmt::Block { b, .. } => structured_reject(b),
+        Stmt::If { then_, else_, .. } => stmt_reject_mode(then_, allow_asm_goto).or_else(|| {
+            else_
+                .as_ref()
+                .and_then(|e| stmt_reject_mode(e, allow_asm_goto))
+        }),
+        Stmt::While { body, .. } | Stmt::Do { body, .. } => stmt_reject_mode(body, allow_asm_goto),
+        Stmt::For { body, .. } => stmt_reject_mode(body, allow_asm_goto),
+        Stmt::Block { b, .. } => structured_reject_mode(b, allow_asm_goto),
         // 标签本身可以进 SSA（`label.` 前缀的 BB），但它**包裹的语句**必须过同一
         // 道判据 —— C++ EH 的落地垫正是 `eh_lp.N: { EhLandingPad; ... }` 这一形。
-        Stmt::Label { stmt, .. } => stmt_reject(stmt),
+        Stmt::Label { stmt, .. } => stmt_reject_mode(stmt, allow_asm_goto),
         // C++ 零成本异常：受保护调用必须与它的 call-site 区间、落地垫共存亡，
         // 而 SSA 通道（`build.rs::lower_stmt`）既不建模异常边，也不归集落地垫区。
         // 以前这两个变体落到 `lower_stmt` 的 `_ => {}` —— 调用整条**静默消失**，

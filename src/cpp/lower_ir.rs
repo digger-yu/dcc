@@ -11755,6 +11755,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         input_names: in_names,
                         input_constraints: in_constraints,
                         clobbers: clobbers.clone(),
+                        goto_labels: Vec::new(),
                         // 无输出的 asm 是**隐式 volatile** (GCC 手册), 与 C 侧
                         // `ssa/build.rs` 的同名判据逐字一致; 否则 `asm("nop")`
                         // 会被优化通道整条删掉。

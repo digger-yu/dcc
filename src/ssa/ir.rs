@@ -268,6 +268,8 @@ pub enum InstKind {
         input_names: Vec<Option<String>>,
         input_constraints: Vec<String>,
         clobbers: Vec<String>,
+        /// asm goto labels in declaration order (SSA label names).
+        goto_labels: Vec<String>,
         /// asm volatile: 阻止优化器删除/移动
         volatile: bool,
         ty: Type,

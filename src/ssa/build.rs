@@ -242,6 +242,7 @@ pub(super) struct Builder {
     cleanup_scopes: Vec<Vec<(String, String, Type)>>,
     break_cleanup_depth: Vec<usize>,
     continue_cleanup_depth: Vec<usize>,
+    loop_depth: u32,
 }
 
 impl Builder {
@@ -278,6 +279,7 @@ impl Builder {
             cleanup_scopes: Vec::new(),
             break_cleanup_depth: Vec::new(),
             continue_cleanup_depth: Vec::new(),
+            loop_depth: 0,
         };
         b.func.blocks.get_mut(&b.cur).unwrap().term = Terminator::Unreachable;
         b
@@ -3724,6 +3726,7 @@ impl Builder {
                         input_names: input_names.clone(),
                         input_constraints: input_constraints.clone(),
                         clobbers: clobbers.clone(),
+                        goto_labels: Vec::new(),
                         // `asm` 没有输出操作数就是**隐式 volatile**（GCC 手册：
                         // “asm statements that have no output operands … are
                         // implicitly volatile”）。IR 侧的 `volatile` 是「不可删、
@@ -4138,7 +4141,9 @@ impl Builder {
                 self.continue_stack.push(cond_bb.clone());
                 self.break_cleanup_depth.push(cleanup_depth);
                 self.continue_cleanup_depth.push(cleanup_depth);
+                self.loop_depth += 1;
                 self.lower_stmt(body);
+                self.loop_depth -= 1;
                 self.break_stack.pop();
                 self.continue_stack.pop();
                 self.break_cleanup_depth.pop();
@@ -4184,7 +4189,9 @@ impl Builder {
                 self.continue_stack.push(cond_bb.clone());
                 self.break_cleanup_depth.push(cleanup_depth);
                 self.continue_cleanup_depth.push(cleanup_depth);
+                self.loop_depth += 1;
                 self.lower_stmt(body);
+                self.loop_depth -= 1;
                 self.break_stack.pop();
                 self.continue_stack.pop();
                 self.break_cleanup_depth.pop();
@@ -4290,7 +4297,9 @@ impl Builder {
                 };
                 self.break_cleanup_depth.push(cleanup_depth);
                 self.continue_cleanup_depth.push(cleanup_depth);
+                self.loop_depth += 1;
                 self.lower_stmt(body);
+                self.loop_depth -= 1;
                 self.break_stack.pop();
                 self.continue_stack.pop();
                 self.break_cleanup_depth.pop();
@@ -4449,7 +4458,148 @@ impl Builder {
             // `Invoke`/`EhLandingPad` 就是这么在 -O1 被丢掉的（throw 直接消失）。
             Stmt::Invoke { .. } => self.unsupported("C++ invoke（异常边不在 SSA 里建模）"),
             Stmt::EhLandingPad { .. } => self.unsupported("C++ 落地垫序言（未建模）"),
-            Stmt::AsmGoto { .. } => self.unsupported("asm goto（标签集合不在 SSA 里建模）"),
+            Stmt::AsmGoto { data, span } => {
+                if !self.mir_mode || self.loop_depth > 0 {
+                    self.unsupported("asm goto（标签集合不在 SSA 里建模）");
+                    return;
+                }
+                let crate::ast::AsmGotoPayload {
+                    asm_str,
+                    outputs,
+                    output_names,
+                    output_constraints,
+                    inputs,
+                    input_names,
+                    input_constraints,
+                    clobbers,
+                    goto_labels,
+                    volatile,
+                } = &**data;
+                let mut imm_ops: Vec<Option<Operand>> = vec![None; inputs.len()];
+                for (idx, e) in inputs.iter().enumerate() {
+                    let imm_only = input_constraints.get(idx).is_some_and(|c| {
+                        crate::codegen::shared::asm_constraints::constraint_is_immediate_only(c)
+                    });
+                    if !imm_only {
+                        continue;
+                    }
+                    match crate::const_eval::eval_full(e, false) {
+                        Ok(crate::const_eval::ConstValue::Int(v)) => {
+                            imm_ops[idx] = Some(Operand::Int(v));
+                        },
+                        Ok(crate::const_eval::ConstValue::Float(f)) => {
+                            imm_ops[idx] = Some(Operand::Int(f.as_f64() as i128));
+                        },
+                        Ok(crate::const_eval::ConstValue::Str { data, .. })
+                        | Ok(crate::const_eval::ConstValue::Bytes { data, .. }) => {
+                            let elem = string_elem_ty(&e.ty());
+                            imm_ops[idx] = Some(Operand::Str(data, elem));
+                        },
+                        Ok(crate::const_eval::ConstValue::Addr { name, offset: 0 }) => {
+                            let obj_ty = match e.ty() {
+                                Type::Ptr(q) => q.base.clone(),
+                                other => other.clone(),
+                            };
+                            imm_ops[idx] = Some(Operand::SymAddr(name, obj_ty));
+                        },
+                        _ => {
+                            self.unsupported(&format!(
+                                "asm goto 立即数操作数不是链接期常量：{:?}",
+                                asm_str
+                            ));
+                            return;
+                        },
+                    }
+                }
+                let mut input_ops: Vec<Operand> = Vec::with_capacity(inputs.len() + outputs.len());
+                for (idx, e) in inputs.iter().enumerate() {
+                    if let Some(op) = &imm_ops[idx] {
+                        input_ops.push(op.clone());
+                        continue;
+                    }
+                    let raw = input_constraints
+                        .get(idx)
+                        .map(String::as_str)
+                        .unwrap_or("r");
+                    if crate::codegen::shared::asm_constraints::constraint_prefers_memory(
+                        raw,
+                        raw.contains('+'),
+                    ) {
+                        input_ops.push(self.lower_lvalue_addr(e, span));
+                    } else {
+                        input_ops.push(self.lower_expr(e));
+                    }
+                }
+                let mut output_vars: Vec<Option<SsaVar>> = Vec::with_capacity(outputs.len());
+                for (idx, out) in outputs.iter().enumerate() {
+                    if output_constraints.get(idx).is_some_and(|c| c.contains('+')) {
+                        let raw = output_constraints
+                            .get(idx)
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        let addr_form = !matches!(out, Expr::Ident { .. })
+                            || crate::codegen::shared::asm_constraints::constraint_prefers_memory(
+                                raw, true,
+                            );
+                        if addr_form {
+                            input_ops.push(self.lower_lvalue_addr(out, span));
+                        } else {
+                            input_ops.push(self.lower_expr(out));
+                        }
+                    } else if !matches!(out, Expr::Ident { .. }) {
+                        input_ops.push(self.lower_lvalue_addr(out, span));
+                    }
+                    let raw_out = output_constraints
+                        .get(idx)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let (_, out_inout, _, _) =
+                        crate::codegen::x86_64::Codegen::parse_asm_constraint_flags(raw_out);
+                    let mem_out =
+                        crate::codegen::shared::asm_constraints::constraint_prefers_memory(
+                            raw_out, out_inout,
+                        );
+                    match out {
+                        Expr::Ident { name, ty, .. }
+                            if !mem_out && self.is_local_object(&name.name) =>
+                        {
+                            let v = SsaVar {
+                                base: name.name.to_string(),
+                                version: self.next_version(&name.name),
+                                ty: ty.clone(),
+                                span: span.clone(),
+                            };
+                            self.define(v.clone());
+                            output_vars.push(Some(v));
+                        },
+                        _ => output_vars.push(None),
+                    }
+                }
+                let labels: Vec<String> = goto_labels.iter().map(|l| l.name.to_string()).collect();
+                for name in &labels {
+                    self.label_bbs
+                        .entry(name.clone())
+                        .or_insert_with(|| self.func.unique_bb(&label_bb_name(name)));
+                }
+                self.emit(Inst {
+                    dest: None,
+                    kind: InstKind::InlineAsm {
+                        asm_str: asm_str.clone(),
+                        outputs: outputs.clone(),
+                        output_names: output_names.clone(),
+                        output_constraints: output_constraints.clone(),
+                        output_vars,
+                        inputs: input_ops,
+                        input_names: input_names.clone(),
+                        input_constraints: input_constraints.clone(),
+                        clobbers: clobbers.clone(),
+                        goto_labels: labels,
+                        volatile: *volatile || outputs.is_empty(),
+                        ty: Type::Void,
+                    },
+                    span: span.clone(),
+                });
+            },
             // `Stmt` 每新增一个变体都必须在这里明确表态。不加 `_` 兜底是为了让
             // 「漏建模」在编译期就报错，而不是变成一次静默的语句丢失。
         }
@@ -5991,10 +6141,19 @@ fn build_ssa_once(
             crate::ssa::structure::structured_reject(body).as_deref(),
             Some(why) if why.starts_with("switch")
         );
-    if !is_structured(body) && !switch_analysis {
+    let body_structured = if mir_mode {
+        crate::ssa::structure::structured_reject_mir(body).is_none()
+    } else {
+        is_structured(body)
+    };
+    if !body_structured && !switch_analysis {
         if std::env::var("DCC_SSA_BAIL").is_ok() {
-            let why = crate::ssa::structure::structured_reject(body)
-                .unwrap_or_else(|| "未列举形态".to_string());
+            let why = if mir_mode {
+                crate::ssa::structure::structured_reject_mir(body)
+            } else {
+                crate::ssa::structure::structured_reject(body)
+            }
+            .unwrap_or_else(|| "未列举形态".to_string());
             eprintln!("[SSA] {} 不进管线：{why}", f.name.name);
         }
         return None;

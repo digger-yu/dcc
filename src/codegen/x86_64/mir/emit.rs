@@ -2035,8 +2035,17 @@ fn emit_function_body(
     func_start: u64,
 ) -> u64 {
     let mut prologue_end = 0u64;
-    let mut prologue_done = layout.prologue_block.is_none();
     let order = &layout.emit_order;
+    if mir.is_naked {
+        for &bid in order {
+            let bb = &mir.blocks[bid as usize];
+            for inst in &bb.insts {
+                emit_inst(cg, mir, layout, inst, bb);
+            }
+        }
+        return cg.pos().saturating_sub(func_start);
+    }
+    let mut prologue_done = layout.prologue_block.is_none();
     let fallthrough_equiv = |idx: usize| -> Option<u32> {
         let j = idx + 1;
         if j >= order.len() {
@@ -2495,7 +2504,7 @@ fn asm_pick_reg(cand: &[u8], avoid: &std::collections::HashSet<u8>) -> Option<u8
     cand.iter().copied().find(|r| !avoid.contains(r))
 }
 
-fn emit_inline_asm(cg: &mut Codegen, layout: &FrameLayout, ia: &MirInlineAsm) {
+fn emit_inline_asm(cg: &mut Codegen, layout: &FrameLayout, ia: &MirInlineAsm, naked: bool) {
     use std::collections::{HashMap, HashSet};
     let nout = ia.outputs.len();
     let nin = ia.inputs.len();
@@ -2840,6 +2849,12 @@ fn emit_inline_asm(cg: &mut Codegen, layout: &FrameLayout, ia: &MirInlineAsm) {
                         op.width,
                         !op.is_float && op.signed,
                     );
+                } else if idx < nout {
+                    if let Some(sl) = op.init_addr_slot {
+                        let dst = Reg::Phys(PhysReg::gp(reg));
+                        emit_load(cg, dst, frame_base, None, slot_off(sl), 8, false);
+                        emit_load(cg, dst, dst, None, 0, op.width, !op.is_float && op.signed);
+                    }
                 }
             },
             InlineAsmKind::Xmm => {
@@ -2855,6 +2870,23 @@ fn emit_inline_asm(cg: &mut Codegen, layout: &FrameLayout, ia: &MirInlineAsm) {
                         op.width,
                         false,
                     );
+                } else if idx < nout {
+                    if let Some(sl) = op.init_addr_slot {
+                        let scratch = (0..16u8)
+                            .find(|n| *n != 4 && *n != ia.frame_base && !used_gp.contains(n))
+                            .map(|n| Reg::Phys(PhysReg::gp(n)))
+                            .unwrap_or(x87_ptr);
+                        emit_load(cg, scratch, frame_base, None, slot_off(sl), 8, false);
+                        emit_load(
+                            cg,
+                            Reg::Phys(PhysReg::xmm(reg)),
+                            scratch,
+                            None,
+                            0,
+                            op.width,
+                            false,
+                        );
+                    }
                 }
             },
             InlineAsmKind::Mem => {
@@ -2875,7 +2907,21 @@ fn emit_inline_asm(cg: &mut Codegen, layout: &FrameLayout, ia: &MirInlineAsm) {
         }
     }
     // Resolve template text.
-    let asm_str = &ia.asm_str;
+    let asm_owned = if ia.goto_labels.is_empty() {
+        ia.asm_str.clone()
+    } else {
+        let mut owned = ia.asm_str.clone();
+        let label_base = nout + nin;
+        for (i, (name, sym)) in ia.goto_labels.iter().enumerate().rev() {
+            owned = Codegen::asm_replace_label_idx(&owned, i, sym);
+            owned = Codegen::asm_replace_label_idx(&owned, label_base + i, sym);
+            owned = owned.replace(&format!("%l[{}]", name), sym);
+            owned = owned.replace(&format!("%c[{}]", name), sym);
+            owned = owned.replace(&format!("{}:", name), &format!("{}:", sym));
+        }
+        owned
+    };
+    let asm_str = &asm_owned;
     let s = if asm_str.starts_with('"') && asm_str.ends_with('"') && asm_str.len() >= 2 {
         &asm_str[1..asm_str.len() - 1]
     } else {
@@ -2925,7 +2971,7 @@ fn emit_inline_asm(cg: &mut Codegen, layout: &FrameLayout, ia: &MirInlineAsm) {
         crate::codegen::x86_64::asm::AsmLocalLabels::expand_label_insn_lines(expanded_lines);
     cg.mark_asm_stack_effects(&resolved_lines);
     let memory_clobber = ia.clobbers.iter().any(|c| c == "memory");
-    if ia.volatile {
+    if ia.volatile && !naked {
         let code_len = cg.pos() as usize;
         let already_fenced = code_len >= 3 && {
             let bytes = &cg.code;
@@ -3022,14 +3068,14 @@ fn emit_inline_asm(cg: &mut Codegen, layout: &FrameLayout, ia: &MirInlineAsm) {
             );
         }
     }
-    if memory_clobber || ia.volatile {
+    if (memory_clobber || ia.volatile) && !naked {
         emit(cg, &[0x0F, 0xAE, 0xF0]);
     }
 }
 
 fn emit_inst(
     cg: &mut Codegen,
-    _mir: &MirFunction,
+    mir: &MirFunction,
     layout: &FrameLayout,
     inst: &MirInst,
     bb: &MirBlock,
@@ -3289,7 +3335,7 @@ fn emit_inst(
             width,
             signed,
         } => emit_gs_mem(cg, *op, *dst, *addr, src.as_ref(), *width, *signed),
-        InlineAsm(ia) => emit_inline_asm(cg, layout, ia),
+        InlineAsm(ia) => emit_inline_asm(cg, layout, ia, mir.is_naked),
         LabelAddr { dst, label } => {
             if let Some(d) = gp_of(*dst) {
                 cg.emit_insn(&Insn::new(
@@ -3944,10 +3990,20 @@ fn prune_unreachable_blocks(mir: &mut MirFunction) {
     let mut addr_labels: HashSet<String> = HashSet::new();
     for bb in &mir.blocks {
         for inst in &bb.insts {
-            if let MirInstKind::LabelAddr { label, .. } = &inst.kind {
-                if let Some(src) = label.strip_prefix(&addr_prefix) {
-                    addr_labels.insert(src.to_string());
-                }
+            match &inst.kind {
+                MirInstKind::LabelAddr { label, .. } => {
+                    if let Some(src) = label.strip_prefix(&addr_prefix) {
+                        addr_labels.insert(src.to_string());
+                    }
+                },
+                MirInstKind::InlineAsm(ia) => {
+                    for (name, sym) in &ia.goto_labels {
+                        if sym.strip_prefix(&addr_prefix).is_some() {
+                            addr_labels.insert(name.clone());
+                        }
+                    }
+                },
+                _ => {},
             }
         }
     }

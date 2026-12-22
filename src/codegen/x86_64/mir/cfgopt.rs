@@ -180,10 +180,20 @@ fn reachable(mir: &MirFunction) -> Vec<bool> {
     let mut addr_labels: HashSet<String> = HashSet::new();
     for bb in &mir.blocks {
         for inst in &bb.insts {
-            if let MirInstKind::LabelAddr { label, .. } = &inst.kind {
-                if let Some(src) = label.strip_prefix(&prefix) {
-                    addr_labels.insert(src.to_string());
-                }
+            match &inst.kind {
+                MirInstKind::LabelAddr { label, .. } => {
+                    if let Some(src) = label.strip_prefix(&prefix) {
+                        addr_labels.insert(src.to_string());
+                    }
+                },
+                MirInstKind::InlineAsm(ia) => {
+                    for (name, sym) in &ia.goto_labels {
+                        if sym.strip_prefix(&prefix).is_some() {
+                            addr_labels.insert(name.clone());
+                        }
+                    }
+                },
+                _ => {},
             }
         }
     }

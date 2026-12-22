@@ -1118,10 +1118,6 @@ impl Codegen {
         // __attribute__((naked)): 不生成 prologue/epilogue，
         // 函数体完全由内联汇编组成，直接发射 asm 指令后返回。
         // 必须在 ftrace/prologue 之前检查，避免插入编译器生成的代码。
-        if f.is_naked {
-            self.compile_naked_func(f, prog, func_start);
-            return;
-        }
         // x86_64 MIR backend: lower -> ISel -> global graph-coloring RA ->
         // unified frame/shrink-wrap -> emit.  Falls back silently (no bytes
         // emitted) for constructs outside the MIR subset.
@@ -1135,6 +1131,10 @@ impl Codegen {
             )
         {
             self.mir_probe_succeeded = true;
+            return;
+        }
+        if f.is_naked {
+            self.compile_naked_func(f, prog, func_start);
             return;
         }
         if self.mir_probe_only {

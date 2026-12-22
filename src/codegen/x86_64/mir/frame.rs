@@ -4137,19 +4137,35 @@ pub(crate) fn prepare(
             *off += frame_shift;
         }
     }
-    Some(FrameLayout {
-        base: frame_base.phys().unwrap_or(PhysReg::gp(13)),
-        frame_pointer,
-        cfa_offset,
-        frame_size,
-        saved_regs,
-        slot_offsets,
-        spill_offsets,
-        prologue_block,
-        restore_blocks,
-        emit_order,
-        escaped_frame_addr,
-    })
+    if mir.is_naked {
+        Some(FrameLayout {
+            base: frame_base.phys().unwrap_or(PhysReg::gp(13)),
+            frame_pointer,
+            cfa_offset: 0,
+            frame_size: 0,
+            saved_regs: Vec::new(),
+            slot_offsets,
+            spill_offsets,
+            prologue_block: None,
+            restore_blocks: HashSet::new(),
+            emit_order,
+            escaped_frame_addr,
+        })
+    } else {
+        Some(FrameLayout {
+            base: frame_base.phys().unwrap_or(PhysReg::gp(13)),
+            frame_pointer,
+            cfa_offset,
+            frame_size,
+            saved_regs,
+            slot_offsets,
+            spill_offsets,
+            prologue_block,
+            restore_blocks,
+            emit_order,
+            escaped_frame_addr,
+        })
+    }
 }
 
 #[cfg(test)]
