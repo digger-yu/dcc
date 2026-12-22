@@ -328,6 +328,17 @@ pub(crate) fn inst_uses_defs_kind(kind: &MirInstKind) -> (Vec<Reg>, Vec<Reg>) {
             }
         },
         X87StoreSt0 { dst } => uses.extend(dst.regs()),
+        X87Env { op, dst, mem } => {
+            if let Some(m) = mem {
+                uses.extend(m.regs());
+            }
+            if let Some(d) = dst {
+                defs.push(*d);
+                if matches!(op, X87EnvOp::FnstswAx) {
+                    defs.push(Reg::Phys(PhysReg::gp(0)));
+                }
+            }
+        },
         SpillLoad { dst, .. } => defs.push(*dst),
         SpillStore { src, .. } => push_value_reg(src, &mut uses),
         Nop => {},

@@ -1207,6 +1207,14 @@ fn rewrite_spills(
                 X87StoreSt0 { dst } => {
                     dst.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
                 },
+                X87Env { dst, mem, .. } => {
+                    if let Some(d) = dst.as_mut() {
+                        *d = remap_def(*d, &alloc.locs, &def_scratch, &use_scratch);
+                    }
+                    if let Some(m) = mem.as_mut() {
+                        m.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
+                    }
+                },
                 Nop => {},
             }
             new_insts.extend(pre);

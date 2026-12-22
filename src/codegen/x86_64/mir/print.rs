@@ -402,6 +402,14 @@ fn fmt_kind(k: &MirInstKind, locs: Option<&[AllocLoc]>) -> String {
         MirInstKind::X87StoreSt0 { dst } => {
             format!("x87store_st0({})", mem(dst.base, dst.index, dst.disp, locs))
         },
+        MirInstKind::X87Env { op, dst, mem: mopt } => format!(
+            "x87env.{:?}({}, {})",
+            op,
+            dst.map(|d| reg(d, locs)).unwrap_or("_".into()),
+            mopt.as_ref()
+                .map(|m| mem(m.base, m.index, m.disp, locs))
+                .unwrap_or("_".into())
+        ),
         MirInstKind::StoreOutgoing {
             offset, src, width, ..
         } => {

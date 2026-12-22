@@ -9188,6 +9188,7 @@ fn propagate_function_pointer_locals(module: &mut Module) -> bool {
                 || v.cleanup_fn.is_some()
                 || v.register_name.is_some()
                 || v.asm_label.is_some()
+                || v.quals.is_volatile()
                 || crate::ast::type_has_volatile(&v.ty)
                 || !matches!(&v.ty, Type::Ptr(q) if matches!(&q.base, Type::Func(..)))
                 || decl_counts.get(v.name.name.as_str()).copied().unwrap_or(0) != 1
@@ -9240,18 +9241,18 @@ fn propagate_copy_locals(module: &mut Module) -> bool {
     let mut any = false;
     for decl in &mut module.source_mut().decls {
         let Decl::Func(f) = decl else { continue };
-        let params: Vec<(String, crate::ast::Type, Span)> = f
+        let params: Vec<(String, crate::ast::Type, Span, bool)> = f
             .params
             .iter()
             .filter_map(|p| {
-                p.name
-                    .as_ref()
-                    .map(|id| (id.name.to_string(), p.ty.clone(), p.span.clone()))
+                p.name.as_ref().map(|id| {
+                    (id.name.to_string(), p.ty.clone(), p.span.clone(), p.quals.is_volatile())
+                })
             })
             .collect();
         let Some(body) = &mut f.body else { continue };
         let param_names: std::collections::HashSet<String> =
-            params.iter().map(|(n, _, _)| n.clone()).collect();
+            params.iter().map(|(n, _, _, _)| n.clone()).collect();
         any |= propagate_copy_locals_in_block(body, &param_names, &params);
     }
     any
@@ -9260,7 +9261,7 @@ fn propagate_copy_locals(module: &mut Module) -> bool {
 fn propagate_copy_locals_in_block(
     body: &mut Block,
     param_names: &std::collections::HashSet<String>,
-    params: &[(String, crate::ast::Type, Span)],
+    params: &[(String, crate::ast::Type, Span, bool)],
 ) -> bool {
     // `goto` 可以跳过赋值、让读点看到旧值：整函数放弃。
     if block_mentions_goto_or_label(&body.items) {
@@ -9312,6 +9313,7 @@ fn propagate_copy_locals_in_block(
             || v.cleanup_fn.is_some()
             || v.register_name.is_some()
             || v.asm_label.is_some()
+            || v.quals.is_volatile()
             || crate::ast::type_has_volatile(&v.ty)
             || !is_int_scalar_for_cprop(&v.ty)
             || decl_counts.get(v.name.name.as_str()).copied().unwrap_or(0) != 1
@@ -9353,8 +9355,9 @@ fn propagate_copy_locals_in_block(
     // 形参被唯一赋值（pr20913 的 `b = a;`）也是一次复制：写点必须是函数体首条语句，
     // 它之前的声明初值不读这个名字 —— 这样每个读点都落在写之后。同名局部声明
     // （遮蔽）会让按名收集的写/读分不清是两个对象，直接放弃。
-    for (name, ty, span) in params {
+    for (name, ty, span, is_volatile) in params {
         if !is_int_scalar_for_cprop(ty)
+            || *is_volatile
             || crate::ast::type_has_volatile(ty)
             || decl_counts.get(name).copied().unwrap_or(0) != 0
             || addr_taken.contains(name)
@@ -13915,6 +13918,7 @@ fn collect_mv_candidates(
                     && v.cleanup_fn.is_none()
                     && v.register_name.is_none()
                     && v.asm_label.is_none()
+                    && !v.quals.is_volatile()
                     && !crate::ast::type_has_volatile(&v.ty)
                     && is_int_scalar_for_cprop(&v.ty)
                 {
@@ -15093,6 +15097,7 @@ fn collect_forward_candidates(
                     || v.cleanup_fn.is_some()
                     || v.register_name.is_some()
                     || v.asm_label.is_some()
+                    || v.quals.is_volatile()
                     || crate::ast::type_has_volatile(&v.ty)
                     || !is_int_scalar_for_cprop(&v.ty)
                 {
@@ -16469,6 +16474,7 @@ fn collect_cprop_candidates(
                 || v.cleanup_fn.is_some()
                 || v.register_name.is_some()
                 || v.asm_label.is_some()
+                || v.quals.is_volatile()
                 || crate::ast::type_has_volatile(&v.ty)
                 || !is_int_scalar_for_cprop(&v.ty)
             {
@@ -16558,6 +16564,9 @@ fn collect_cprop_candidates(
 /// `same_type_test` 依旧 470 KB。用写集判据既安全（只读变量每次读都是初值）
 /// 又覆盖这一族。
 fn block_cand_of(v: &VarDecl) -> Option<(Expr, bool)> {
+    if v.quals.is_volatile() || crate::ast::type_has_volatile(&v.ty) {
+        return None;
+    }
     if !is_int_scalar_for_cprop(&v.ty) {
         return None;
     }

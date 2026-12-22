@@ -414,6 +414,15 @@ pub enum X87CmpKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum X87EnvOp {
+    StMxcsr,
+    LdMxcsr,
+    Fnclex,
+    Fwait,
+    FnstswAx,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum X87CvtKind {
     FromF32,
     FromF64,
@@ -644,6 +653,12 @@ pub enum MirInstKind {
     /// Store the x87 st(0) result of a call into a long double slot.
     X87StoreSt0 {
         dst: MemOperand,
+    },
+    /// x87/SSE floating-point environment operation.
+    X87Env {
+        op: X87EnvOp,
+        dst: Option<Reg>,
+        mem: Option<MemOperand>,
     },
     /// Conditional move with an explicit truthiness condition (0 = else).
     Cmov {
@@ -1111,6 +1126,7 @@ impl MirInstKind {
                 | X87Cmp { .. }
                 | X87Cvt { .. }
                 | X87StoreSt0 { .. }
+                | X87Env { .. }
         );
         let pure = matches!(
             self,
@@ -1373,6 +1389,14 @@ pub(crate) fn map_regs_in_kind(kind: &mut MirInstKind, map: &mut dyn FnMut(&mut 
             }
         },
         X87StoreSt0 { dst } => dst.map_regs(map),
+        X87Env { dst, mem, .. } => {
+            if let Some(d) = dst.as_mut() {
+                r(d, map);
+            }
+            if let Some(m) = mem.as_mut() {
+                m.map_regs(map);
+            }
+        },
         StoreOutgoing { src, .. } => v(src, map),
         SpillLoad { dst, .. } => r(dst, map),
         SpillStore { src, .. } => v(src, map),
@@ -1590,6 +1614,11 @@ pub(crate) fn map_use_regs_in_kind(
             }
         },
         X87StoreSt0 { dst } => addr(&mut dst.base, &mut dst.index, max_width, map),
+        X87Env { mem, .. } => {
+            if let Some(m) = mem.as_mut() {
+                addr(&mut m.base, &mut m.index, max_width, map);
+            }
+        },
         StoreOutgoing { src, width, .. } | SpillStore { src, width, .. } => {
             if *width <= max_width {
                 v(src, map);
@@ -1667,6 +1696,14 @@ pub(crate) fn visit_def_regs(kind: &MirInstKind, f: &mut dyn FnMut(Reg)) {
         | X87Cvt { .. }
         | X87StoreSt0 { .. }
         | Nop => {},
+        X87Env { op, dst, .. } => {
+            if let Some(d) = dst {
+                f(*d);
+                if matches!(op, X87EnvOp::FnstswAx) {
+                    f(Reg::Phys(PhysReg::gp(0)));
+                }
+            }
+        },
     }
 }
 

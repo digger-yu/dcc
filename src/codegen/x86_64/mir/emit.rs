@@ -227,6 +227,34 @@ fn emit_x87_mem_op(cg: &mut Codegen, op: X87Op, m: &MemOperand) {
     emit_x87_mem_at(cg, op, base, m.disp);
 }
 
+fn emit_x87_env(cg: &mut Codegen, op: X87EnvOp, dst: &Option<Reg>, mem: Option<&MemOperand>) {
+    match op {
+        X87EnvOp::StMxcsr => {
+            if let Some(m) = mem {
+                emit_x87_mem_op(cg, X87Op::MxcsrMem { store: true }, m);
+            }
+        },
+        X87EnvOp::LdMxcsr => {
+            if let Some(m) = mem {
+                emit_x87_mem_op(cg, X87Op::MxcsrMem { store: false }, m);
+            }
+        },
+        X87EnvOp::Fnclex => emit_x87_fixed(cg, 0xDB, 0xE2),
+        X87EnvOp::Fwait => {
+            cg.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::Fwait));
+        },
+        X87EnvOp::FnstswAx => {
+            emit_x87_fixed(cg, 0xDF, 0xE0);
+            if let Some(d) = dst.and_then(gp_of) {
+                let mut out = Vec::with_capacity(4);
+                push_rex(&mut out, false, d, 0, 0, false);
+                out.extend_from_slice(&[0x0F, 0xB7, modrm_reg(d, 0)]);
+                emit(cg, &out);
+            }
+        },
+    }
+}
+
 fn emit_x87_fcw(cg: &mut Codegen, store: bool, base: u8, disp: i64) {
     emit_x87_mem_at(cg, X87Op::FcwMem { store }, base, disp);
 }
@@ -2505,6 +2533,7 @@ fn emit_inst(
             scratch,
         } => emit_x87_cvt(cg, *kind, dst, src, scratch.as_ref()),
         X87StoreSt0 { dst } => emit_x87_fstp_ld(cg, dst),
+        X87Env { op, dst, mem } => emit_x87_env(cg, *op, dst, mem.as_ref()),
         Cmov {
             dst,
             cond,

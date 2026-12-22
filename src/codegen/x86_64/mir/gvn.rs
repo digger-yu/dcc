@@ -812,6 +812,11 @@ fn rename_uses_in_kind(kind: &mut MirInstKind, map: &mut dyn FnMut(&mut Reg)) {
             }
         },
         X87StoreSt0 { dst } => addr_core(&mut dst.base, &mut dst.index, map),
+        X87Env { mem, .. } => {
+            if let Some(m) = mem.as_mut() {
+                addr_core(&mut m.base, &mut m.index, map);
+            }
+        },
     }
 }
 
