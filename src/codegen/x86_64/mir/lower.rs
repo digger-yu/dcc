@@ -13470,27 +13470,33 @@ impl<'a> Lowerer<'a> {
                     targets,
                     default,
                 } => {
-                    let sc = operand_type(&idx)
-                        .and_then(|ty| scalar_of(&ty))
-                        .unwrap_or(Scalar {
-                            is_bool: false,
-                            is_float: false,
-                            width: 4,
-                            signed: true,
-                        });
-                    let iv = self.lower_operand_value(&idx, Some(sc), &bb_span)?;
-                    let idx_reg = match iv {
-                        Value::Reg(r) => r,
-                        Value::Imm(x) => self.materialize_imm(
-                            x,
-                            Scalar {
-                                is_bool: false,
-                                is_float: false,
-                                width: 4,
-                                signed: true,
-                            },
-                            &bb_span,
-                        ),
+                    let idx_ty = operand_type(&idx);
+                    let idx_is_128 = idx_ty.as_ref().is_some_and(is_128_ty);
+                    let sc = idx_ty.as_ref().and_then(scalar_of).unwrap_or(Scalar {
+                        is_bool: false,
+                        is_float: false,
+                        width: 4,
+                        signed: true,
+                    });
+                    let (idx_lo, idx_hi) = if idx_is_128 {
+                        let (lo, hi) = self.read_u128_operand(&idx, &bb_span)?;
+                        (lo, hi)
+                    } else {
+                        let iv = self.lower_operand_value(&idx, Some(sc), &bb_span)?;
+                        let reg = match iv {
+                            Value::Reg(r) => r,
+                            Value::Imm(x) => self.materialize_imm(
+                                x,
+                                Scalar {
+                                    is_bool: false,
+                                    is_float: false,
+                                    width: 4,
+                                    signed: true,
+                                },
+                                &bb_span,
+                            ),
+                        };
+                        (reg, reg)
                     };
                     // Build a compare/branch chain with edge blocks for phis.
                     let default_target = {
@@ -13509,17 +13515,9 @@ impl<'a> Lowerer<'a> {
                         };
                         entries.push((*val as i64, tid));
                     }
-                    // Chain of fresh blocks ending in default.
                     let span = bb_span.clone();
                     let next = default_target;
-                    // Build from end so earlier compares fall through to next.
-                    let mut chain: Vec<(i64, u32)> = Vec::new();
-                    for ent in entries.into_iter().rev() {
-                        chain.push(ent);
-                    }
-                    chain.reverse();
-                    // We need one continuation block for each check except the
-                    // last fallthrough.
+                    let chain: Vec<(i64, u32)> = entries;
                     let mut checks: Vec<u32> = Vec::new();
                     for _ in 0..chain.len() {
                         let id = self.mir.blocks.len() as u32;
@@ -13534,22 +13532,72 @@ impl<'a> Lowerer<'a> {
                         let check_block = checks[i];
                         let false_target = if i + 1 < chain.len() { checks[i + 1] } else { next };
                         self.cur_block = check_block;
-                        let cond = self.tmp_reg(RegClass::Gp, 4);
-                        self.emit(
-                            MirInstKind::CmpSet {
-                                dst: cond,
-                                lhs: Value::Reg(idx_reg),
-                                rhs: Value::Imm(val),
-                                width: sc.width,
-                                signed: sc.signed,
-                                is_float: false,
-                                cc: Cc::E,
-                            },
-                            &span,
-                        );
+                        let (cond, cond_width) = if idx_is_128 {
+                            let c_lo = self.tmp_reg(RegClass::Gp, 4);
+                            self.emit(
+                                MirInstKind::CmpSet {
+                                    dst: c_lo,
+                                    lhs: Value::Reg(idx_lo),
+                                    rhs: Value::Imm(val),
+                                    width: 8,
+                                    signed: false,
+                                    is_float: false,
+                                    cc: Cc::E,
+                                },
+                                &span,
+                            );
+                            let c_hi = self.tmp_reg(RegClass::Gp, 4);
+                            let hi_val = if val < 0 { -1 } else { 0 };
+                            self.emit(
+                                MirInstKind::CmpSet {
+                                    dst: c_hi,
+                                    lhs: Value::Reg(idx_hi),
+                                    rhs: Value::Imm(hi_val),
+                                    width: 8,
+                                    signed: false,
+                                    is_float: false,
+                                    cc: Cc::E,
+                                },
+                                &span,
+                            );
+                            let cond = self.tmp_reg(RegClass::Gp, 4);
+                            self.emit(
+                                MirInstKind::Mov {
+                                    dst: cond,
+                                    src: Value::Reg(c_lo),
+                                    width: 4,
+                                },
+                                &span,
+                            );
+                            self.emit(
+                                MirInstKind::Alu {
+                                    op: AluOp::And,
+                                    dst: cond,
+                                    src: Value::Reg(c_hi),
+                                    width: 4,
+                                },
+                                &span,
+                            );
+                            (cond, 4)
+                        } else {
+                            let cond = self.tmp_reg(RegClass::Gp, 4);
+                            self.emit(
+                                MirInstKind::CmpSet {
+                                    dst: cond,
+                                    lhs: Value::Reg(idx_lo),
+                                    rhs: Value::Imm(val),
+                                    width: sc.width,
+                                    signed: sc.signed,
+                                    is_float: false,
+                                    cc: Cc::E,
+                                },
+                                &span,
+                            );
+                            (cond, sc.width.max(1))
+                        };
                         self.mir.blocks[check_block as usize].term = MirTerm::Branch {
                             cond,
-                            width: sc.width.max(1),
+                            width: cond_width,
                             t: tgt,
                             f: false_target,
                         };
@@ -13889,10 +13937,10 @@ pub struct ProgramSigs {
     /// its private AST clone to the same mangled symbols the object emitter
     /// already registers, so SSA/lowering sees ordinary global storage.
     pub(crate) static_locals: HashMap<String, Vec<(String, String, u32, u32)>>,
-    /// Functions with at least one static local whose initializer requires
-    /// runtime emission (e.g. a function-pointer/volatile initializer).  The
-    /// MIR path leaves those functions to the legacy AST emitter.
-    pub(crate) runtime_init_static_funcs: HashSet<String>,
+    /// Mangled static-local symbols whose initializer requires runtime
+    /// emission (e.g. a function-pointer/volatile initializer).  The MIR AST
+    /// rewrite turns their declarations into runtime stores to the symbol.
+    pub(crate) runtime_init_static_locals: HashSet<String>,
     /// MIR-mangled static table symbol -> source `&&label` names in its
     /// initializer.  Used to give each computed-goto dispatch its exact target
     /// set instead of the union of all label addresses in the function.
@@ -13950,7 +13998,7 @@ impl ProgramSigs {
             }
         }
         let mut static_locals: HashMap<String, Vec<(String, String, u32, u32)>> = HashMap::new();
-        let mut runtime_init_static_funcs: HashSet<String> = HashSet::new();
+        let mut runtime_init_static_locals: HashSet<String> = HashSet::new();
         let mut static_table_labels: HashMap<String, Vec<String>> = HashMap::new();
         let sl = crate::static_locals::analyze_static_locals(prog);
         for (fsym, list) in &sl.by_function {
@@ -13965,7 +14013,7 @@ impl ProgramSigs {
                             .is_some_and(|i| i.needs_runtime_init)
                     });
                 if needs_rt {
-                    runtime_init_static_funcs.insert(fname.clone());
+                    runtime_init_static_locals.insert(info.mangled_name.clone());
                 }
                 if let Some(init) = &info.init {
                     let mut labels = Vec::new();
@@ -14019,7 +14067,7 @@ impl ProgramSigs {
             global_names: globals,
             func_params: params,
             static_locals,
-            runtime_init_static_funcs,
+            runtime_init_static_locals,
             static_table_labels,
             struct_defs,
         }
@@ -14567,9 +14615,7 @@ pub(crate) fn rewrite_static_locals(f: &mut FuncDecl, sigs: &ProgramSigs) -> boo
     if entries.is_empty() {
         return true;
     }
-    if sigs.runtime_init_static_funcs.contains(&fname) {
-        return false;
-    }
+    let runtime = &sigs.runtime_init_static_locals;
     fn lookup(scopes: &[HashMap<String, Option<String>>], name: &str) -> Option<String> {
         for scope in scopes.iter().rev() {
             if let Some(v) = scope.get(name) {
@@ -14582,6 +14628,7 @@ pub(crate) fn rewrite_static_locals(f: &mut FuncDecl, sigs: &ProgramSigs) -> boo
         e: &mut Expr,
         scopes: &mut Vec<HashMap<String, Option<String>>>,
         entries: &[(String, String, u32, u32)],
+        runtime: &HashSet<String>,
     ) -> bool {
         match e {
             Expr::Ident { name, .. } => {
@@ -14591,7 +14638,8 @@ pub(crate) fn rewrite_static_locals(f: &mut FuncDecl, sigs: &ProgramSigs) -> boo
                 true
             },
             Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } | Expr::Assign { l, r, .. } => {
-                rewrite_expr(l, scopes, entries) && rewrite_expr(r, scopes, entries)
+                rewrite_expr(l, scopes, entries, runtime)
+                    && rewrite_expr(r, scopes, entries, runtime)
             },
             Expr::Unary { e, .. }
             | Expr::Cast { e, .. }
@@ -14605,26 +14653,29 @@ pub(crate) fn rewrite_static_locals(f: &mut FuncDecl, sigs: &ProgramSigs) -> boo
             | Expr::Imag { e, .. }
             | Expr::SizeofExpr { e, .. }
             | Expr::AlignofExpr { e, .. }
-            | Expr::VaArg { ap: e, .. } => rewrite_expr(e, scopes, entries),
+            | Expr::VaArg { ap: e, .. } => rewrite_expr(e, scopes, entries, runtime),
             Expr::Call { callee, args, .. } => {
-                rewrite_expr(callee, scopes, entries)
-                    && args.iter_mut().all(|a| rewrite_expr(a, scopes, entries))
+                rewrite_expr(callee, scopes, entries, runtime)
+                    && args
+                        .iter_mut()
+                        .all(|a| rewrite_expr(a, scopes, entries, runtime))
             },
             Expr::Cond {
                 cond, then_, else_, ..
             } => {
-                rewrite_expr(cond, scopes, entries)
-                    && rewrite_expr(then_, scopes, entries)
-                    && rewrite_expr(else_, scopes, entries)
+                rewrite_expr(cond, scopes, entries, runtime)
+                    && rewrite_expr(then_, scopes, entries, runtime)
+                    && rewrite_expr(else_, scopes, entries, runtime)
             },
             Expr::Index { arr, idx, .. } => {
-                rewrite_expr(arr, scopes, entries) && rewrite_expr(idx, scopes, entries)
+                rewrite_expr(arr, scopes, entries, runtime)
+                    && rewrite_expr(idx, scopes, entries, runtime)
             },
-            Expr::Member { expr, .. } => rewrite_expr(expr, scopes, entries),
+            Expr::Member { expr, .. } => rewrite_expr(expr, scopes, entries, runtime),
             Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => inits
                 .iter_mut()
-                .all(|it| rewrite_init_item(it, scopes, entries)),
-            Expr::StmtExpr { block, .. } => rewrite_block(block, scopes, entries),
+                .all(|it| rewrite_init_item(it, scopes, entries, runtime)),
+            Expr::StmtExpr { block, .. } => rewrite_block(block, scopes, entries, runtime),
             Expr::AsmExpr { data, .. } => {
                 data.asm_str == "#pragma omp simd"
                     && data.outputs.is_empty()
@@ -14638,27 +14689,29 @@ pub(crate) fn rewrite_static_locals(f: &mut FuncDecl, sigs: &ProgramSigs) -> boo
         d: &mut crate::ast::Designator,
         scopes: &mut Vec<HashMap<String, Option<String>>>,
         entries: &[(String, String, u32, u32)],
+        runtime: &HashSet<String>,
     ) -> bool {
         match d {
             crate::ast::Designator::Field(_) => true,
             crate::ast::Designator::Index(e) | crate::ast::Designator::Range(e, _) => {
-                rewrite_expr(e, scopes, entries)
+                rewrite_expr(e, scopes, entries, runtime)
             },
             crate::ast::Designator::Chain(list) => list
                 .iter_mut()
-                .all(|x| rewrite_designator(x, scopes, entries)),
+                .all(|x| rewrite_designator(x, scopes, entries, runtime)),
         }
     }
     fn rewrite_init_item(
         it: &mut crate::ast::InitItem,
         scopes: &mut Vec<HashMap<String, Option<String>>>,
         entries: &[(String, String, u32, u32)],
+        runtime: &HashSet<String>,
     ) -> bool {
         match it {
-            crate::ast::InitItem::Expr(e) => rewrite_expr(e, scopes, entries),
+            crate::ast::InitItem::Expr(e) => rewrite_expr(e, scopes, entries, runtime),
             crate::ast::InitItem::Designated { designator, value } => {
-                rewrite_designator(designator, scopes, entries)
-                    && rewrite_expr(value, scopes, entries)
+                rewrite_designator(designator, scopes, entries, runtime)
+                    && rewrite_expr(value, scopes, entries, runtime)
             },
         }
     }
@@ -14688,6 +14741,7 @@ pub(crate) fn rewrite_static_locals(f: &mut FuncDecl, sigs: &ProgramSigs) -> boo
         b: &mut crate::ast::Block,
         scopes: &mut Vec<HashMap<String, Option<String>>>,
         entries: &[(String, String, u32, u32)],
+        runtime: &HashSet<String>,
     ) -> bool {
         scopes.push(HashMap::new());
         let items = std::mem::take(&mut b.items);
@@ -14701,6 +14755,41 @@ pub(crate) fn rewrite_static_locals(f: &mut FuncDecl, sigs: &ProgramSigs) -> boo
                             ok = false;
                             break;
                         };
+                        if runtime.contains(mangled.as_str()) {
+                            let name = v.name.name.to_string();
+                            scopes
+                                .last_mut()
+                                .unwrap()
+                                .insert(name, Some(mangled.clone()));
+                            if let Some(init_expr) = v.init.as_mut() {
+                                if !rewrite_expr(init_expr, scopes, entries, runtime) {
+                                    ok = false;
+                                    break;
+                                }
+                                let lty = v.ty.clone();
+                                let lhs = Expr::Ident {
+                                    name: crate::ast::Ident {
+                                        name: mangled.into(),
+                                        span: v.name.span.clone(),
+                                    },
+                                    span: v.name.span.clone(),
+                                    ty: lty.clone(),
+                                };
+                                let rhs = v.init.take().unwrap();
+                                let assign = Expr::Assign {
+                                    op: crate::ast::BinOp::Add,
+                                    l: Box::new(lhs),
+                                    r: Box::new(rhs),
+                                    span: v.span.clone(),
+                                    ty: lty,
+                                };
+                                out.push(crate::ast::BlockItem::Stmt(crate::ast::Stmt::Expr {
+                                    e: assign,
+                                    span: v.span.clone(),
+                                }));
+                            }
+                            continue;
+                        }
                         if !static_init_ok(&v.init) {
                             ok = false;
                             break;
@@ -14712,7 +14801,7 @@ pub(crate) fn rewrite_static_locals(f: &mut FuncDecl, sigs: &ProgramSigs) -> boo
                         continue;
                     }
                     if let Some(init) = v.init.as_mut() {
-                        if !rewrite_expr(init, scopes, entries) {
+                        if !rewrite_expr(init, scopes, entries, runtime) {
                             ok = false;
                             break;
                         }
@@ -14723,12 +14812,15 @@ pub(crate) fn rewrite_static_locals(f: &mut FuncDecl, sigs: &ProgramSigs) -> boo
                         .insert(v.name.name.as_str().to_string(), None);
                     out.push(item);
                 },
-                crate::ast::BlockItem::Decl(crate::ast::Decl::Func(_)) => {
-                    ok = false;
-                    break;
+                crate::ast::BlockItem::Decl(crate::ast::Decl::Func(f)) => {
+                    if f.body.is_some() {
+                        ok = false;
+                        break;
+                    }
+                    out.push(item);
                 },
                 crate::ast::BlockItem::Stmt(s) => {
-                    if !rewrite_stmt(s, scopes, entries) {
+                    if !rewrite_stmt(s, scopes, entries, runtime) {
                         ok = false;
                         break;
                     }
@@ -14745,26 +14837,29 @@ pub(crate) fn rewrite_static_locals(f: &mut FuncDecl, sigs: &ProgramSigs) -> boo
         s: &mut crate::ast::Stmt,
         scopes: &mut Vec<HashMap<String, Option<String>>>,
         entries: &[(String, String, u32, u32)],
+        runtime: &HashSet<String>,
     ) -> bool {
         match s {
-            crate::ast::Stmt::Expr { e, .. } => rewrite_expr(e, scopes, entries),
+            crate::ast::Stmt::Expr { e, .. } => rewrite_expr(e, scopes, entries, runtime),
             crate::ast::Stmt::Return { val, .. } => val
                 .as_mut()
-                .is_none_or(|e| rewrite_expr(e, scopes, entries)),
+                .is_none_or(|e| rewrite_expr(e, scopes, entries, runtime)),
             crate::ast::Stmt::If {
                 cond, then_, else_, ..
             } => {
-                rewrite_expr(cond, scopes, entries)
-                    && rewrite_stmt(then_, scopes, entries)
+                rewrite_expr(cond, scopes, entries, runtime)
+                    && rewrite_stmt(then_, scopes, entries, runtime)
                     && else_
                         .as_mut()
-                        .is_none_or(|e| rewrite_stmt(e, scopes, entries))
+                        .is_none_or(|e| rewrite_stmt(e, scopes, entries, runtime))
             },
             crate::ast::Stmt::While { cond, body, .. } => {
-                rewrite_expr(cond, scopes, entries) && rewrite_stmt(body, scopes, entries)
+                rewrite_expr(cond, scopes, entries, runtime)
+                    && rewrite_stmt(body, scopes, entries, runtime)
             },
             crate::ast::Stmt::Do { body, cond, .. } => {
-                rewrite_stmt(body, scopes, entries) && rewrite_expr(cond, scopes, entries)
+                rewrite_stmt(body, scopes, entries, runtime)
+                    && rewrite_expr(cond, scopes, entries, runtime)
             },
             crate::ast::Stmt::For {
                 init,
@@ -14776,24 +14871,26 @@ pub(crate) fn rewrite_static_locals(f: &mut FuncDecl, sigs: &ProgramSigs) -> boo
                 scopes.push(HashMap::new());
                 let ok = init
                     .as_mut()
-                    .is_none_or(|s| rewrite_stmt(s, scopes, entries))
+                    .is_none_or(|s| rewrite_stmt(s, scopes, entries, runtime))
                     && cond
                         .as_mut()
-                        .is_none_or(|e| rewrite_expr(e, scopes, entries))
+                        .is_none_or(|e| rewrite_expr(e, scopes, entries, runtime))
                     && step
                         .as_mut()
-                        .is_none_or(|e| rewrite_expr(e, scopes, entries))
-                    && rewrite_stmt(body, scopes, entries);
+                        .is_none_or(|e| rewrite_expr(e, scopes, entries, runtime))
+                    && rewrite_stmt(body, scopes, entries, runtime);
                 scopes.pop();
                 ok
             },
-            crate::ast::Stmt::Block { b, .. } => rewrite_block(b, scopes, entries),
+            crate::ast::Stmt::Block { b, .. } => rewrite_block(b, scopes, entries, runtime),
             crate::ast::Stmt::Break { .. }
             | crate::ast::Stmt::Continue { .. }
             | crate::ast::Stmt::Goto { .. }
             | crate::ast::Stmt::Fallthrough { .. } => true,
-            crate::ast::Stmt::GotoIndirect { expr, .. } => rewrite_expr(expr, scopes, entries),
-            crate::ast::Stmt::Label { stmt, .. } => rewrite_stmt(stmt, scopes, entries),
+            crate::ast::Stmt::GotoIndirect { expr, .. } => {
+                rewrite_expr(expr, scopes, entries, runtime)
+            },
+            crate::ast::Stmt::Label { stmt, .. } => rewrite_stmt(stmt, scopes, entries, runtime),
             crate::ast::Stmt::Switch {
                 expr,
                 cases,
@@ -14801,13 +14898,13 @@ pub(crate) fn rewrite_static_locals(f: &mut FuncDecl, sigs: &ProgramSigs) -> boo
                 ..
             } => {
                 scopes.push(HashMap::new());
-                let mut ok = rewrite_expr(expr, scopes, entries);
+                let mut ok = rewrite_expr(expr, scopes, entries, runtime);
                 if ok {
                     ok = prelude.iter_mut().all(|it| match it {
-                        crate::ast::BlockItem::Stmt(s) => rewrite_stmt(s, scopes, entries),
+                        crate::ast::BlockItem::Stmt(s) => rewrite_stmt(s, scopes, entries, runtime),
                         crate::ast::BlockItem::Decl(crate::ast::Decl::Var(v)) => {
                             if let Some(init) = v.init.as_mut() {
-                                if !rewrite_expr(init, scopes, entries) {
+                                if !rewrite_expr(init, scopes, entries, runtime) {
                                     return false;
                                 }
                             }
@@ -14825,11 +14922,11 @@ pub(crate) fn rewrite_static_locals(f: &mut FuncDecl, sigs: &ProgramSigs) -> boo
                         let val_ok = c
                             .val
                             .as_mut()
-                            .is_none_or(|e| rewrite_expr(e, scopes, entries))
+                            .is_none_or(|e| rewrite_expr(e, scopes, entries, runtime))
                             && c.range_end
                                 .as_mut()
-                                .is_none_or(|e| rewrite_expr(e, scopes, entries));
-                        val_ok && rewrite_block(&mut c.body, scopes, entries)
+                                .is_none_or(|e| rewrite_expr(e, scopes, entries, runtime));
+                        val_ok && rewrite_block(&mut c.body, scopes, entries, runtime)
                     });
                 }
                 scopes.pop();
@@ -14848,7 +14945,7 @@ pub(crate) fn rewrite_static_locals(f: &mut FuncDecl, sigs: &ProgramSigs) -> boo
             }
         }
         match f.body.as_mut() {
-            Some(body) => rewrite_block(body, &mut scopes, entries),
+            Some(body) => rewrite_block(body, &mut scopes, entries, runtime),
             None => true,
         }
     };
@@ -15204,9 +15301,6 @@ pub(crate) fn function_early_reject(f: &FuncDecl) -> Option<&'static str> {
     }
     if !f.target_clones.is_empty() {
         return Some("target-clones");
-    }
-    if f.returns_twice {
-        return Some("returns-twice");
     }
     if type_unsupported_leaf(&f.ret_ty) {
         if std::env::var_os("DCC_MIR_DIAG").is_some() {

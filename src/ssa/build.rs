@@ -3219,7 +3219,50 @@ impl Builder {
             },
             Expr::AlignofTy { ty, .. } => Operand::Int(ty.align() as i128),
             Expr::AlignofExpr { e, .. } => Operand::Int(e.ty().align() as i128),
-            Expr::Offsetof { ty, data, .. } => {
+            Expr::Offsetof { ty, data, span } => {
+                if self.mir_mode {
+                    let (base_off, plan) = crate::codegen::x86_64::Codegen::offsetof_plan(
+                        ty,
+                        &data.member,
+                        &data.indices,
+                    );
+                    if plan.is_empty() {
+                        return Operand::Int(base_off as i128);
+                    }
+                    if plan.iter().any(|(_, elem)| elem.has_vla()) {
+                        self.unsupported("offsetof runtime stride of VLA element");
+                        return Operand::Int(base_off as i128);
+                    }
+                    let res_ty = data.result_ty.clone();
+                    let mut acc = Operand::Int(base_off as i128);
+                    for (idx_no, elem_ty) in plan {
+                        let idx = self.lower_expr(&data.indices[idx_no]);
+                        let prod = self.fresh("offmul", res_ty.clone(), span);
+                        self.emit(Inst {
+                            dest: Some(prod.clone()),
+                            kind: InstKind::Bin {
+                                op: BinOp::Mul,
+                                l: idx,
+                                r: Operand::Int(elem_ty.size() as i128),
+                            },
+                            span: span.clone(),
+                        });
+                        self.define(prod.clone());
+                        let sum = self.fresh("offadd", res_ty.clone(), span);
+                        self.emit(Inst {
+                            dest: Some(sum.clone()),
+                            kind: InstKind::Bin {
+                                op: BinOp::Add,
+                                l: acc,
+                                r: Operand::Var(prod),
+                            },
+                            span: span.clone(),
+                        });
+                        self.define(sum.clone());
+                        acc = Operand::Var(sum);
+                    }
+                    return acc;
+                }
                 // 运行期下标不是常量：`eval_offsetof` 只能算出常量前缀（读不出的
                 // 下标 `unwrap_or(0)`），旧路径会把它静默当成 0 —— 内核
                 // `TNODE_SIZE(n)` 在 -O2 的 SSA 函数里就会变 0。整个函数退回 AST
@@ -4428,16 +4471,33 @@ impl Builder {
         // 收集 case 值和目标 BB
         let mut values: Vec<i128> = Vec::new();
         let mut targets: Vec<String> = Vec::new();
+        let mut case_bb_names: Vec<String> = Vec::with_capacity(normal_cases.len());
         for c in &normal_cases {
             let val = c.val.as_ref().unwrap();
             let iv = crate::const_eval::eval(val).unwrap_or(0);
-            values.push(iv);
             let case_bb = self.func.unique_bb(&format!("sw.case.{}", iv));
-            targets.push(case_bb);
+            if let Some(re) = &c.range_end {
+                let hi = crate::const_eval::eval(re).unwrap_or(iv);
+                if hi >= iv && hi - iv <= 256 {
+                    for v in iv..=hi {
+                        values.push(v);
+                        targets.push(case_bb.clone());
+                    }
+                } else {
+                    self.unsupported("switch range case too large");
+                    return;
+                }
+            } else {
+                values.push(iv);
+                targets.push(case_bb.clone());
+            }
+            case_bb_names.push(case_bb);
         }
         // 设置 SwitchTable 终结符
-        let mut all_succs: Vec<String> = targets.clone();
+        let mut all_succs: Vec<String> = case_bb_names.clone();
         all_succs.push(default_bb.clone());
+        all_succs.sort();
+        all_succs.dedup();
         self.set_term(Terminator::SwitchTable {
             idx,
             values: values.clone(),
@@ -4477,7 +4537,7 @@ impl Builder {
             let mut ni = 0usize;
             for c in cases {
                 if c.val.is_some() {
-                    src_order.push((&targets[ni], &normal_cases[ni].body));
+                    src_order.push((&case_bb_names[ni], &normal_cases[ni].body));
                     ni += 1;
                 } else if default_case.is_some_and(|d| std::ptr::eq(d, c)) {
                     src_order.push((&default_bb, &c.body));
