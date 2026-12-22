@@ -1128,7 +1128,7 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         // else (no prologue save/restore).  Then choose the lowest remaining
         // color deterministically.
         let caller_saved_order: [u8; 9] = [0, 1, 2, 6, 7, 8, 9, 10, 11];
-        let callee_saved_order: [u8; 5] = [3, 5, 12, 14, 15];
+        let callee_saved_order: [u8; 6] = [3, 5, 12, 13, 14, 15];
         let mut chosen: Option<u8> = None;
         if class == RegClass::Gp {
             if cross_call_reps.contains(&r) {

@@ -528,7 +528,7 @@ fn invert_cc(cc: Cc) -> Cc {
 /// `invert_cc` (logical negation), this preserves equality and reverses
 /// ordering predicates; conditions not expressible on swapped operands return
 /// None and keep the unfused load+compare form.
-fn swap_cc(cc: Cc) -> Option<Cc> {
+pub(super) fn swap_cc(cc: Cc) -> Option<Cc> {
     Some(match cc {
         Cc::E => Cc::E,
         Cc::Ne => Cc::Ne,

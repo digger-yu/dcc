@@ -416,6 +416,7 @@ struct Lowerer<'a> {
     va_named_gp: u32,
     va_named_xmm: u32,
     va_overflow_disp: i64,
+    frame_base: u8,
 }
 
 impl<'a> Lowerer<'a> {
@@ -2713,7 +2714,7 @@ impl<'a> Lowerer<'a> {
                 self.emit(
                     MirInstKind::Lea {
                         dst: ovf,
-                        base: Reg::Phys(PhysReg::gp(13)),
+                        base: Reg::Phys(PhysReg::gp(self.frame_base)),
                         index: None,
                         disp: self.va_overflow_disp,
                         width: 8,
@@ -7542,6 +7543,7 @@ pub(crate) fn lower_function(
         va_named_gp: 0,
         va_named_xmm: 0,
         va_overflow_disp: 0,
+        frame_base: frame_base_gp_num(frame_pointer),
     };
 
     // Pre-allocate stack slots for aggregate locals and address-taken objects
@@ -7721,7 +7723,7 @@ pub(crate) fn lower_function(
                 lw.copy_aggregate_between(
                     dst_addr,
                     0,
-                    Reg::Phys(PhysReg::gp(13)),
+                    Reg::Phys(PhysReg::gp(lw.frame_base)),
                     stack_off,
                     size,
                     &p.span,
@@ -7756,7 +7758,7 @@ pub(crate) fn lower_function(
                 lw.emit(
                     MirInstKind::Load {
                         dst,
-                        base: Reg::Phys(PhysReg::gp(13)),
+                        base: Reg::Phys(PhysReg::gp(lw.frame_base)),
                         index: None,
                         disp: stack_off,
                         width: sc.width,
@@ -7782,7 +7784,7 @@ pub(crate) fn lower_function(
             lw.emit(
                 MirInstKind::Load {
                     dst,
-                    base: Reg::Phys(PhysReg::gp(13)),
+                    base: Reg::Phys(PhysReg::gp(lw.frame_base)),
                     index: None,
                     disp: stack_off,
                     width: sc.width,

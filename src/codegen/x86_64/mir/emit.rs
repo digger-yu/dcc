@@ -1533,7 +1533,10 @@ fn emit_cmov_value(cg: &mut Codegen, dst: Reg, cc: Cc, then_: &Value, else_: &Va
 
 fn emit_prologue(cg: &mut Codegen, layout: &FrameLayout) -> u64 {
     let start = cg.pos();
-    if layout.frame_pointer {
+    let frame_base = Reg::Phys(layout.base);
+    if layout.base.num == RSP {
+        emit_sub_rsp(cg, layout.frame_size);
+    } else if layout.frame_pointer {
         emit_push(cg, RBP);
         emit_push(cg, R13);
         emit_mov_rr(cg, R13, RSP, 8);
@@ -1545,14 +1548,7 @@ fn emit_prologue(cg: &mut Codegen, layout: &FrameLayout) -> u64 {
     }
     for (reg, off) in &layout.saved_regs {
         if reg.class == RegClass::Gp {
-            emit_store(
-                cg,
-                Reg::Phys(PhysReg::gp(R13)),
-                None,
-                *off,
-                &Value::Reg(Reg::Phys(*reg)),
-                8,
-            );
+            emit_store(cg, frame_base, None, *off, &Value::Reg(Reg::Phys(*reg)), 8);
         }
     }
     cg.pos() - start
@@ -1562,17 +1558,20 @@ fn emit_epilogue(cg: &mut Codegen, layout: &FrameLayout) {
     if layout.prologue_block.is_none() {
         return;
     }
+    let frame_base = Reg::Phys(layout.base);
     for (reg, off) in layout.saved_regs.iter().rev() {
         if reg.class == RegClass::Gp {
-            emit_load(cg, Reg::Phys(*reg), Reg::Phys(PhysReg::gp(R13)), None, *off, 8, false);
+            emit_load(cg, Reg::Phys(*reg), frame_base, None, *off, 8, false);
         }
     }
     // The MIR frame has no dynamic stack adjustments, so the epilogue can
     // always restore rsp by a tracked `add` (objtool-friendly).
     emit_add_rsp(cg, layout.frame_size);
-    emit_pop(cg, R13);
-    if layout.frame_pointer {
-        emit_pop(cg, RBP);
+    if layout.base.num != RSP {
+        emit_pop(cg, R13);
+        if layout.frame_pointer {
+            emit_pop(cg, RBP);
+        }
     }
 }
 
@@ -1985,7 +1984,7 @@ fn emit_inst(
                     .copied()
                     .unwrap_or(0)
                     + *addend;
-                emit_le_frame(cg, d, R13, off);
+                emit_le_frame(cg, d, layout.base.num, off);
             }
         },
         Lea {
@@ -2211,7 +2210,7 @@ fn emit_inst(
                 .get(*slot as usize)
                 .copied()
                 .unwrap_or(0);
-            emit_load(cg, *dst, Reg::Phys(PhysReg::gp(R13)), None, off, *width, *signed);
+            emit_load(cg, *dst, Reg::Phys(layout.base), None, off, *width, *signed);
         },
         SpillStore { slot, src, width } => {
             let off = layout
@@ -2219,7 +2218,7 @@ fn emit_inst(
                 .get(*slot as usize)
                 .copied()
                 .unwrap_or(0);
-            emit_store(cg, Reg::Phys(PhysReg::gp(R13)), None, off, src, *width);
+            emit_store(cg, Reg::Phys(layout.base), None, off, src, *width);
         },
         Nop => {},
     }
@@ -2353,9 +2352,12 @@ fn build_cfi(layout: &FrameLayout, prologue_end: u64) -> FuncCfi {
     };
     if layout.prologue_block.is_some() {
         let cfa = layout.cfa_offset;
-        // Saved r13 at [r13] = CFA - cfa.
-        push_saved(13, cfa);
-        if layout.frame_pointer {
+        let rsp_base = layout.base.num == RSP;
+        if !rsp_base {
+            // Saved r13 at [r13] = CFA - cfa.
+            push_saved(13, cfa);
+        }
+        if !rsp_base && layout.frame_pointer {
             // rbp saved at [r13 + 8] = CFA - 16.
             push_saved(6, 16);
         }
@@ -2376,7 +2378,7 @@ fn build_cfi(layout: &FrameLayout, prologue_end: u64) -> FuncCfi {
             frame_pointer: layout.frame_pointer,
             rbp_saved: false,
             mir: true,
-            cfa_reg: 13,
+            cfa_reg: if rsp_base { 7 } else { 13 },
             cfa_offset: cfa,
             saved_len: len as u8,
             saved,

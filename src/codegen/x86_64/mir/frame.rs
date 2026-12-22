@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::ir::*;
 use super::lower::scalar_of;
-use super::regalloc::{inst_uses_defs, inst_uses_defs_raw, term_uses, AllocLoc, RegAllocResult};
+use super::regalloc::{
+    inst_uses_defs, inst_uses_defs_kind, inst_uses_defs_raw, term_uses, AllocLoc, RegAllocResult,
+};
 use crate::diagnostics::Span;
 
 #[derive(Clone, Debug)]
@@ -1255,7 +1257,8 @@ fn block_needs_frame(mir: &MirFunction, bb: &MirBlock, saved: &HashSet<u8>) -> b
         let (uses, defs) = inst_uses_defs(mir, inst);
         for r in uses.into_iter().chain(defs) {
             if let Reg::Phys(p) = r {
-                if p.class == RegClass::Gp && (p.num == 13 || saved.contains(&p.num)) {
+                if p.class == RegClass::Gp && (p.num == 13 || p.num == 4 || saved.contains(&p.num))
+                {
                     return true;
                 }
             }
@@ -1273,7 +1276,7 @@ fn block_needs_frame(mir: &MirFunction, bb: &MirBlock, saved: &HashSet<u8>) -> b
     }
     for r in tu {
         if let Reg::Phys(p) = r {
-            if p.class == RegClass::Gp && (p.num == 13 || saved.contains(&p.num)) {
+            if p.class == RegClass::Gp && (p.num == 13 || p.num == 4 || saved.contains(&p.num)) {
                 return true;
             }
         }
@@ -1567,10 +1570,10 @@ fn phys_reg_bit(r: Reg) -> Option<u64> {
     }
 }
 
-fn fold_use_of_frame_addr(inst: &mut MirInst, p: PhysReg, off: i64) -> bool {
+fn fold_use_of_frame_addr(inst: &mut MirInst, p: PhysReg, off: i64, frame_base: Reg) -> bool {
     let fits = |d: i64| d >= i32::MIN as i64 && d <= i32::MAX as i64;
     let prev = Reg::Phys(p);
-    let r13 = Reg::Phys(PhysReg::gp(13));
+    let r13 = frame_base;
     match &mut inst.kind {
         MirInstKind::Load {
             base, index, disp, ..
@@ -1700,18 +1703,22 @@ fn fold_use_of_lea(
 /// access.  Fold the slot displacement directly into that access so the
 /// frame-address LEA disappears.  Physical-register liveness keeps this safe
 /// across blocks and register reuse.
-fn fold_single_use_frame_addrs(mir: &mut MirFunction, slot_offsets: &[i64]) {
+fn fold_single_use_frame_addrs(mir: &mut MirFunction, slot_offsets: &[i64], frame_base: Reg) {
     let nblocks = mir.blocks.len();
+    let frame_base_num = match frame_base {
+        Reg::Phys(p) => p.num,
+        _ => 13,
+    };
     if !mir.blocks.iter().any(|b| {
         b.insts.iter().any(|i| match i.kind {
             MirInstKind::FrameAddr {
                 dst: Reg::Phys(p), ..
-            } => p.class == RegClass::Gp && p.num != 13,
+            } => p.class == RegClass::Gp && p.num != frame_base_num,
             MirInstKind::Lea {
                 dst: Reg::Phys(p),
                 width: 8,
                 ..
-            } => p.class == RegClass::Gp && p.num != 13,
+            } => p.class == RegClass::Gp && p.num != frame_base_num,
             _ => false,
         })
     }) {
@@ -1886,7 +1893,7 @@ fn fold_single_use_frame_addrs(mir: &mut MirFunction, slot_offsets: &[i64]) {
                     let folded = if is_lea {
                         fold_use_of_lea(&mut candidate, phys, base, index, off)
                     } else {
-                        fold_use_of_frame_addr(&mut candidate, phys, off)
+                        fold_use_of_frame_addr(&mut candidate, phys, off, frame_base)
                     };
                     if !folded {
                         ok = false;
@@ -2214,6 +2221,376 @@ fn phys_live_after(mir: &MirFunction) -> Vec<Vec<u64>> {
         after.push(a);
     }
     after
+}
+
+/// Def register of an instruction that defines exactly one physical GP result.
+fn sole_gp_phys_def(kind: &MirInstKind) -> Option<PhysReg> {
+    let (_, defs) = inst_uses_defs_kind(kind);
+    if defs.len() != 1 {
+        return None;
+    }
+    match defs[0] {
+        Reg::Phys(p) if p.class == RegClass::Gp => Some(p),
+        _ => None,
+    }
+}
+
+/// Output width of a producer whose destination can be retargeted without
+/// changing the instruction's other operands.
+fn retargetable_output_width(kind: &MirInstKind) -> Option<u8> {
+    match kind {
+        MirInstKind::Mov { width, .. }
+        | MirInstKind::Lea { width, .. }
+        | MirInstKind::Load { width, .. }
+        | MirInstKind::SpillLoad { width, .. } => Some(*width),
+        MirInstKind::Convert { to, .. } if !to.is_float => Some(to.width),
+        MirInstKind::AddrOf { .. }
+        | MirInstKind::StringAddr { .. }
+        | MirInstKind::FrameAddr { .. } => Some(8),
+        _ => None,
+    }
+}
+
+/// Rewrite a producer's destination from `old` to `new` after folding away
+/// `mov new, old`.  Only non-two-address producers that do not read the
+/// register they overwrite are accepted.
+fn retarget_producer_dst(kind: &mut MirInstKind, old: PhysReg, new: PhysReg) -> bool {
+    if old == new
+        || old.class != RegClass::Gp
+        || new.class != RegClass::Gp
+        || old.num == 4
+        || old.num == 13
+        || new.num == 4
+        || new.num == 13
+    {
+        return false;
+    }
+    let old_reg = Reg::Phys(old);
+    let new_reg = Reg::Phys(new);
+    match kind {
+        MirInstKind::Mov {
+            dst: Reg::Phys(d),
+            src,
+            ..
+        } if *d == old => {
+            if matches!(src, Value::Reg(r) if *r == old_reg || *r == new_reg) {
+                return false;
+            }
+            *d = new;
+            true
+        },
+        MirInstKind::Lea {
+            dst: Reg::Phys(d), ..
+        } if *d == old => {
+            *d = new;
+            true
+        },
+        MirInstKind::Load {
+            dst: Reg::Phys(d),
+            base,
+            index,
+            ..
+        } if *d == old => {
+            if *base == old_reg
+                || *base == new_reg
+                || index.is_some_and(|(r, _)| r == old_reg || r == new_reg)
+            {
+                return false;
+            }
+            *d = new;
+            true
+        },
+        MirInstKind::SpillLoad {
+            dst: Reg::Phys(d), ..
+        } if *d == old => {
+            *d = new;
+            true
+        },
+        MirInstKind::Convert {
+            dst: Reg::Phys(d),
+            src,
+            to,
+            ..
+        } if *d == old && !to.is_float => {
+            if matches!(src, Value::Reg(r) if *r == old_reg || *r == new_reg) {
+                return false;
+            }
+            *d = new;
+            true
+        },
+        MirInstKind::AddrOf {
+            dst: Reg::Phys(d), ..
+        }
+        | MirInstKind::StringAddr {
+            dst: Reg::Phys(d), ..
+        }
+        | MirInstKind::FrameAddr {
+            dst: Reg::Phys(d), ..
+        } if *d == old => {
+            *d = new;
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Fold `producer -> old` followed shortly by `mov new, old` by retargeting
+/// the producer directly to `new`, when `old` is dead after the copy and no
+/// intervening instruction touches either register.  This catches the common
+/// post-RA shape `lea rax, [r12+0x18]; mov rcx, [r13-...]; mov r12, rax`.
+fn forward_producer_destinations(mir: &mut MirFunction) {
+    if mir.blocks.is_empty() {
+        return;
+    }
+    let after = phys_live_after(mir);
+    for bid in 0..mir.blocks.len() {
+        let mut i = 0usize;
+        while i < mir.blocks[bid].insts.len() {
+            let Some(old) = sole_gp_phys_def(&mir.blocks[bid].insts[i].kind) else {
+                i += 1;
+                continue;
+            };
+            if old.num == 4 || old.num == 13 {
+                i += 1;
+                continue;
+            }
+            let Some(pw) = retargetable_output_width(&mir.blocks[bid].insts[i].kind) else {
+                i += 1;
+                continue;
+            };
+            let mut j = i + 1;
+            let mut candidate: Option<(usize, PhysReg)> = None;
+            while j < mir.blocks[bid].insts.len() && j <= i + 6 {
+                let inst = &mir.blocks[bid].insts[j];
+                if inst.call_group.is_some()
+                    || matches!(
+                        inst.kind,
+                        MirInstKind::Call { .. } | MirInstKind::CallRaw { .. } | MirInstKind::Fence
+                    )
+                {
+                    break;
+                }
+                if let Some((d, s, w)) = copy_shape(&inst.kind) {
+                    if s == old && d.num != old.num && w == pw && !inst.branch_only {
+                        let bit = phys_reg_bit(Reg::Phys(old)).unwrap_or(0);
+                        if bit != 0 && after[bid].get(j).is_some_and(|a| a & bit == 0) {
+                            candidate = Some((j, d));
+                        }
+                    }
+                    break;
+                }
+                let (uses, defs) = inst_uses_defs_kind(&inst.kind);
+                if uses.contains(&Reg::Phys(old)) || defs.contains(&Reg::Phys(old)) {
+                    break;
+                }
+                j += 1;
+            }
+            let Some((j, new)) = candidate else {
+                i += 1;
+                continue;
+            };
+            let mut ok = true;
+            for k in (i + 1)..j {
+                let (uses, defs) = inst_uses_defs_kind(&mir.blocks[bid].insts[k].kind);
+                if uses.contains(&Reg::Phys(new))
+                    || defs.contains(&Reg::Phys(new))
+                    || uses.contains(&Reg::Phys(old))
+                    || defs.contains(&Reg::Phys(old))
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && retarget_producer_dst(&mut mir.blocks[bid].insts[i].kind, old, new) {
+                mir.blocks[bid].insts[j].kind = MirInstKind::Nop;
+                i = j + 1;
+                continue;
+            }
+            i += 1;
+        }
+        mir.blocks[bid]
+            .insts
+            .retain(|i| !matches!(i.kind, MirInstKind::Nop));
+    }
+}
+
+/// Try to fold an adjacent `SpillLoad tmp, slot` into its single consumer
+/// (`Alu`, `CmpSet` or `Cmov`) as an x86 memory operand.  Spill reloads are
+/// inserted by `rewrite_spills` just before the consuming instruction, so
+/// this recovers the reload that pre-RA `fuse_memory_ops` could not see.
+fn fuse_spill_load_pair(
+    load: &MirInst,
+    next: &MirInst,
+    dead_after_next: u64,
+    spill_offsets: &[i64],
+    frame_base: Reg,
+) -> Option<MirInstKind> {
+    if load.call_group.is_some() || next.call_group.is_some() || next.branch_only {
+        return None;
+    }
+    let (tmp, mem) = match &load.kind {
+        MirInstKind::SpillLoad {
+            dst: Reg::Phys(tmp),
+            slot,
+            width,
+            signed,
+        } => {
+            let offset = *spill_offsets.get(*slot as usize)?;
+            (*tmp, MemOperand::new(frame_base, None, offset, *width, *signed))
+        },
+        _ => return None,
+    };
+    if tmp.class != RegClass::Gp || tmp.num == 4 || tmp.num == 13 {
+        return None;
+    }
+    let bit = phys_reg_bit(Reg::Phys(tmp))?;
+    if dead_after_next & bit != 0 {
+        return None;
+    }
+    let lw = &mem.width;
+    let (uses, _) = inst_uses_defs_kind(&next.kind);
+    let tmp_reg = Reg::Phys(tmp);
+    if uses.iter().filter(|&&r| r == tmp_reg).count() != 1 {
+        return None;
+    }
+    match &next.kind {
+        MirInstKind::Alu {
+            op,
+            dst: Reg::Phys(d),
+            src: Value::Reg(Reg::Phys(s)),
+            width,
+        } if *s == tmp && *d != tmp && *width == *lw && matches!(*lw, 4 | 8) => {
+            Some(MirInstKind::AluMem {
+                op: *op,
+                dst: Reg::Phys(*d),
+                mem,
+            })
+        },
+        MirInstKind::CmpSet {
+            dst,
+            lhs,
+            rhs,
+            width,
+            signed,
+            is_float: false,
+            cc,
+        } if *width == *lw && matches!(*lw, 1 | 2 | 4 | 8) => {
+            let imm_fits = |v: &Value| match v {
+                Value::Imm(x) => *lw < 8 || (*x >= i32::MIN as i64 && *x <= i32::MAX as i64),
+                _ => false,
+            };
+            if matches!(lhs, Value::Reg(r) if *r == tmp_reg) {
+                if matches!(rhs, Value::Reg(_)) {
+                    let swapped = super::isel::swap_cc(*cc)?;
+                    Some(MirInstKind::CmpSetMem {
+                        dst: *dst,
+                        lhs: rhs.clone(),
+                        mem,
+                        width: *lw,
+                        signed: *signed,
+                        cc: swapped,
+                    })
+                } else if imm_fits(rhs) {
+                    Some(MirInstKind::CmpSetMem {
+                        dst: *dst,
+                        lhs: rhs.clone(),
+                        mem,
+                        width: *lw,
+                        signed: *signed,
+                        cc: *cc,
+                    })
+                } else {
+                    None
+                }
+            } else if matches!(rhs, Value::Reg(r) if *r == tmp_reg) {
+                if matches!(lhs, Value::Reg(_)) {
+                    Some(MirInstKind::CmpSetMem {
+                        dst: *dst,
+                        lhs: lhs.clone(),
+                        mem,
+                        width: *lw,
+                        signed: *signed,
+                        cc: *cc,
+                    })
+                } else if imm_fits(lhs) {
+                    let swapped = super::isel::swap_cc(*cc)?;
+                    Some(MirInstKind::CmpSetMem {
+                        dst: *dst,
+                        lhs: lhs.clone(),
+                        mem,
+                        width: *lw,
+                        signed: *signed,
+                        cc: swapped,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        },
+        MirInstKind::Cmov {
+            dst,
+            cond,
+            cond_width,
+            then_,
+            else_,
+            width,
+        } if *then_ == Value::Reg(tmp_reg)
+            && *width == *lw
+            && matches!(*lw, 4 | 8)
+            && *dst != tmp_reg =>
+        {
+            Some(MirInstKind::CmovMem {
+                dst: *dst,
+                cond: cond.clone(),
+                cond_width: *cond_width,
+                mem,
+                else_: else_.clone(),
+                width: *width,
+            })
+        },
+        _ => None,
+    }
+}
+
+/// Fuse post-RA spill reloads into their single consumer instruction.
+fn fuse_spill_loads(mir: &mut MirFunction, spill_offsets: &[i64], frame_base: Reg) {
+    if !mir.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i.kind, MirInstKind::SpillLoad { .. }))
+    }) {
+        return;
+    }
+    let after = phys_live_after(mir);
+    for bid in 0..mir.blocks.len() {
+        let old = std::mem::take(&mut mir.blocks[bid].insts);
+        let mut out: Vec<MirInst> = Vec::with_capacity(old.len());
+        let mut i = 0usize;
+        while i < old.len() {
+            if i + 1 < old.len() {
+                let dead_after_next = after[bid].get(i + 1).copied().unwrap_or(u64::MAX);
+                if let Some(kind) = fuse_spill_load_pair(
+                    &old[i],
+                    &old[i + 1],
+                    dead_after_next,
+                    spill_offsets,
+                    frame_base,
+                ) {
+                    let mut consumer = old[i + 1].clone();
+                    consumer.kind = kind;
+                    consumer.remat = None;
+                    out.push(consumer);
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push(old[i].clone());
+            i += 1;
+        }
+        mir.blocks[bid].insts = out;
+    }
 }
 
 /// Post-RA copy propagation and dead copy elimination.
@@ -2773,9 +3150,9 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
 /// block and drop stores to local slots that are never read or escaped.
 /// This mostly cleans up local temporaries created by inlined memcpy/memset
 /// (and small scalar copies) after address folding.
-fn forward_frame_store_loads(mir: &mut MirFunction, slot_offsets: &[i64]) {
+fn forward_frame_store_loads(mir: &mut MirFunction, slot_offsets: &[i64], frame_base: Reg) {
     let _ = slot_offsets;
-    let r13 = Reg::Phys(PhysReg::gp(13));
+    let r13 = frame_base;
     let stack_sizes: Vec<i64> = mir.stack_slots.iter().map(|s| s.size.max(1)).collect();
     for bb in &mut mir.blocks {
         let old = std::mem::take(&mut bb.insts);
@@ -3052,16 +3429,18 @@ fn forward_frame_store_loads(mir: &mut MirFunction, slot_offsets: &[i64]) {
 
 fn frame_address_escapes(mir: &MirFunction) -> bool {
     let r13 = Reg::Phys(PhysReg::gp(13));
+    let rsp = Reg::Phys(PhysReg::gp(4));
+    let is_base = |b: Reg| b == r13 || b == rsp;
     for bb in &mir.blocks {
         for inst in &bb.insts {
             let mem_ok = match &inst.kind {
                 MirInstKind::Load { base, index, .. } | MirInstKind::Store { base, index, .. } => {
-                    *base == r13 && index.is_none()
+                    is_base(*base) && index.is_none()
                 },
                 MirInstKind::AluMem { mem, .. }
                 | MirInstKind::CmpSetMem { mem, .. }
                 | MirInstKind::CmovMem { mem, .. } => {
-                    mem.base == r13 && !mem.index.is_some_and(|(r, _)| r == r13)
+                    is_base(mem.base) && !mem.index.is_some_and(|(r, _)| r == mem.base)
                 },
                 _ => false,
             };
@@ -3070,10 +3449,11 @@ fn frame_address_escapes(mir: &MirFunction) -> bool {
             }
             match &inst.kind {
                 MirInstKind::FrameAddr { .. } => return true,
-                MirInstKind::Lea { base, .. } if *base == r13 => return true,
+                MirInstKind::Lea { base, .. } if is_base(*base) => return true,
                 _ => {
                     let (u, d) = super::regalloc::inst_uses_defs_raw(inst);
-                    if u.contains(&r13) || d.contains(&r13) {
+                    if u.contains(&r13) || d.contains(&r13) || u.contains(&rsp) || d.contains(&rsp)
+                    {
                         return true;
                     }
                 },
@@ -3081,7 +3461,7 @@ fn frame_address_escapes(mir: &MirFunction) -> bool {
         }
         let mut tu = Vec::new();
         super::regalloc::term_uses(&bb.term, &mut tu);
-        if tu.contains(&r13) {
+        if tu.contains(&r13) || tu.contains(&rsp) {
             return true;
         }
     }
@@ -3167,6 +3547,9 @@ pub(crate) fn prepare(
     alloc: &RegAllocResult,
     frame_pointer: bool,
 ) -> Option<FrameLayout> {
+    let rsp_mode = rsp_frame_enabled() && !frame_pointer;
+    let frame_base_phys = PhysReg::gp(if rsp_mode { 4 } else { 13 });
+    let frame_base = Reg::Phys(frame_base_phys);
     let unique_save_regs: BTreeSet<PhysReg> = alloc.window_saves.iter().map(|w| w.reg).collect();
     let save_slots: BTreeMap<PhysReg, u32> = unique_save_regs
         .into_iter()
@@ -3185,14 +3568,18 @@ pub(crate) fn prepare(
     // Run copy propagation before the callee-saved register set is collected:
     // the set must describe the final code, not a version with extra copies.
     copy_propagate_post_ra(mir);
+    forward_producer_destinations(mir);
     if redundant_ext_enabled() {
         eliminate_redundant_extensions(mir);
     }
     let total_spill_slots = next_spill_slot as usize;
     let used_phys = collect_phys_used(mir);
     let mut saved_nums: Vec<u8> = Vec::new();
-    for &n in &[3u8, 5, 12, 14, 15] {
+    for &n in &[3u8, 5, 12, 13, 14, 15] {
         if frame_pointer && n == 5 {
+            continue;
+        }
+        if !rsp_mode && n == 13 {
             continue;
         }
         if used_phys.contains(&PhysReg::gp(n)) {
@@ -3223,8 +3610,9 @@ pub(crate) fn prepare(
         *off = -cursor;
         let _ = i;
     }
-    fold_single_use_frame_addrs(mir, &slot_offsets);
-    forward_frame_store_loads(mir, &slot_offsets);
+    fold_single_use_frame_addrs(mir, &slot_offsets, frame_base);
+    forward_frame_store_loads(mir, &slot_offsets, frame_base);
+    fuse_spill_loads(mir, &spill_offsets, frame_base);
     mark_tail_calls(mir);
 
     // Compute which blocks need frame resources.
@@ -3253,14 +3641,15 @@ pub(crate) fn prepare(
         })
     });
     let used_phys_after = collect_phys_used(mir);
-    let uses_r13 = used_phys_after.contains(&PhysReg::gp(13));
+    let uses_frame_base = used_phys_after.contains(&frame_base_phys)
+        || (rsp_mode && used_phys_after.contains(&PhysReg::gp(13)));
     let needs_frame = frame_pointer
         || !saved_nums.is_empty()
         || !mir.stack_slots.is_empty()
         || total_spill_slots > 0
         || has_any_slot_ref
         || has_any_frame_call
-        || uses_r13;
+        || uses_frame_base;
 
     let mut outgoing = 0i64;
     for bb in &mir.blocks {
@@ -3270,13 +3659,26 @@ pub(crate) fn prepare(
             }
         }
     }
-    let cfa_offset = if frame_pointer { 24u64 } else { 16u64 };
-    let frame_size = if !needs_frame {
+    let legacy_frame_size = if !needs_frame {
         0
     } else if frame_pointer {
         8 + align_up(cursor + outgoing, 16)
     } else {
         align_up(cursor + outgoing, 16)
+    };
+    let rsp_active = rsp_mode && needs_frame;
+    let frame_shift = if rsp_active { legacy_frame_size } else { 0 };
+    let frame_size = if rsp_active {
+        legacy_frame_size + 8
+    } else {
+        legacy_frame_size
+    };
+    let cfa_offset = if rsp_active {
+        legacy_frame_size as u64 + 16
+    } else if frame_pointer {
+        24
+    } else {
+        16
     };
 
     // Shrink-wrap: place the prologue after pure fast-path blocks when a
@@ -3530,8 +3932,45 @@ pub(crate) fn prepare(
     });
 
     let escaped_frame_addr = frame_address_escapes(mir);
+    if rsp_active {
+        // All frame references were emitted against the pseudo top-of-frame
+        // base (`%rsp` in rsp mode, `%r13` in legacy mode).  Moving the frame
+        // base to `%rsp` shifts every top-relative displacement by the legacy
+        // frame size; StoreOutgoing stays bottom-relative and is untouched.
+        let rsp = Reg::Phys(PhysReg::gp(4));
+        for bb in &mut mir.blocks {
+            for inst in &mut bb.insts {
+                match &mut inst.kind {
+                    MirInstKind::Load { base, disp, .. }
+                    | MirInstKind::Store { base, disp, .. }
+                    | MirInstKind::Lea { base, disp, .. }
+                        if *base == rsp =>
+                    {
+                        *disp += frame_shift;
+                    },
+                    MirInstKind::AluMem { mem, .. }
+                    | MirInstKind::CmpSetMem { mem, .. }
+                    | MirInstKind::CmovMem { mem, .. }
+                        if mem.base == rsp =>
+                    {
+                        mem.disp += frame_shift;
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for (_, off) in &mut saved_regs {
+            *off += frame_shift;
+        }
+        for off in &mut slot_offsets {
+            *off += frame_shift;
+        }
+        for off in &mut spill_offsets {
+            *off += frame_shift;
+        }
+    }
     Some(FrameLayout {
-        base: PhysReg::gp(13),
+        base: frame_base.phys().unwrap_or(PhysReg::gp(13)),
         frame_pointer,
         cfa_offset,
         frame_size,
@@ -3880,5 +4319,74 @@ mod copy_prop_tests {
             },
             other => panic!("expected Mov, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn producer_destination_is_retargeted_to_copy_dest() {
+        let r8 = Reg::Phys(PhysReg::gp(8));
+        let r9 = Reg::Phys(PhysReg::gp(9));
+        let r10 = Reg::Phys(PhysReg::gp(10));
+        let lea = MirInstKind::Lea {
+            dst: r8,
+            base: r9,
+            index: None,
+            disp: 0x18,
+            width: 8,
+        };
+        let mut f = func(vec![block(
+            0,
+            vec![lea, mov(10, 8, 8)],
+            MirTerm::Ret {
+                val: Some(Value::Reg(r10)),
+                ret_ty: Type::Int,
+            },
+        )]);
+        forward_producer_destinations(&mut f);
+        assert_eq!(f.blocks[0].insts.len(), 1);
+        assert!(
+            matches!(
+                &f.blocks[0].insts[0].kind,
+                MirInstKind::Lea { dst: Reg::Phys(d), .. } if *d == PhysReg::gp(10)
+            ),
+            "lea destination not retargeted: {:?}",
+            f.blocks[0].insts
+        );
+    }
+
+    #[test]
+    fn spill_load_is_folded_into_alu_mem() {
+        let r8 = Reg::Phys(PhysReg::gp(8));
+        let r9 = Reg::Phys(PhysReg::gp(9));
+        let load = MirInstKind::SpillLoad {
+            dst: r9,
+            slot: 0,
+            width: 8,
+            signed: false,
+        };
+        let add = MirInstKind::Alu {
+            op: AluOp::Add,
+            dst: r8,
+            src: Value::Reg(r9),
+            width: 8,
+        };
+        let mut f = func(vec![block(
+            0,
+            vec![load, add],
+            MirTerm::Ret {
+                val: Some(Value::Reg(r8)),
+                ret_ty: Type::Int,
+            },
+        )]);
+        fuse_spill_loads(&mut f, &[-16], Reg::Phys(PhysReg::gp(13)));
+        assert_eq!(f.blocks[0].insts.len(), 1);
+        assert!(
+            matches!(
+                &f.blocks[0].insts[0].kind,
+                MirInstKind::AluMem { dst: Reg::Phys(d), mem, .. }
+                    if *d == PhysReg::gp(8) && mem.disp == -16
+            ),
+            "spill load not fused: {:?}",
+            f.blocks[0].insts
+        );
     }
 }

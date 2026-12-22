@@ -593,9 +593,27 @@ done
       - `--verify` 哈希保持 `65386787 199446be...`。
     - 门禁：`cargo test --release` 全绿、`make opt-eq`（0 OPT-DIFF / 0
       COMPILE-FAIL）、`cargo clippy --all-targets -- -D warnings` 全绿。
-  - 下一步：继续压缩 VdbeExec 剩余的帧/溢出流量（rsp 帧基址释放 `%r13`、热循环
-    spill 代价与 reload 复用），再做 copy/地址清理；并更新 SQLite 运行时门禁基线
-    （当前默认约 1.42× gcc，关 GVN 约 1.37×）。
+  - P3 第十五批：**post-RA 溢出加载融合 + 生产者目的转发；rsp 帧基址 A/B 否决**
+    - `frame.rs`：post-RA 将单使用 `SpillLoad` 折叠进紧邻的 `AluMem`/
+      `CmpSetMem`/`CmovMem`（要求临时寄存器消费后死亡、唯一使用、无 call/branch
+      约束）；新增 `forward_producer_destinations`，把
+      `lea/load/convert/... -> old; mov new, old` 直接重定向生产者到 `new` 并
+      删除拷贝（原 `copy_propagate_post_ra` 只重写使用，不会重定向生产者）。
+    - rsp 帧基址实验（`DCC_MIR_RSP_FRAME=1`，保留为 opt-in）：释放 `%r13` 进入
+      callee-saved 池并把帧访问改为 `%rsp` 相对。A/B 对象 `1,952,592→
+      1,962,448 B`、VdbeExec 指令数上升，运行 `5.503→5.592s`，否决默认开启。
+    - isel 扩展 `Load+Convert+CmpSetMem` 到有序比较 A/B：静态少 278 B，但运行
+      `5.503→5.595s`，已回退保持 E/Ne-only（避免内存比较微架构回退）。
+    - 新指标（SQLite 3.54.1 `-O2`，同机 A/B）：
+      - 对象 `1,953,872 → 1,952,592 B`；静态指令 `273,628 → 273,288`；
+      - VdbeExec 指令 `9,236 → 9,201`；
+      - 5 轮交错运行同批相对前一版约 −1.2%~−1.8%（旧默认 5.603s →
+        5.503s），验证哈希保持 `65386787 199446be...`。
+    - 门禁：`cargo test --release` 全绿、`make opt-eq`（0 OPT-DIFF / 0
+      COMPILE-FAIL）、`cargo clippy --all-targets -- -D warnings` 全绿。
+  - 下一步：转向热循环 spill/调用窗口代价校准与跨块 spill reload 复用；帧流量仍是
+    dcc 与 gcc 的第一差距（约 3×），并更新 SQLite 运行时门禁基线（当前约 1.35×
+    gcc）。
 
 ### 复现命令
 

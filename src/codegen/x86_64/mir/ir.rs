@@ -868,10 +868,30 @@ impl PhysReg {
     }
 }
 
-/// The allocatable GP register pool.  `%rsp` and `%r13` (the frame base) are
-/// reserved; `%rbp` is part of the unified pool unless a frame pointer is
-/// requested.  All caller-saved registers are included; values live across a
-/// call window either avoid them or get saved/restored around that window.
+/// Opt-in switch for rsp-relative MIR frames (frees `%r13` into the
+/// callee-saved allocatable pool).  Off by default until A/B verified.
+pub(crate) fn rsp_frame_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(std::env::var("DCC_MIR_RSP_FRAME").as_deref(), Ok("1") | Ok("on") | Ok("true"))
+    })
+}
+
+/// Register number used as the frame-address base in lowered MIR: `%rsp` in
+/// opt-in rsp-frame mode (with no frame pointer), otherwise the legacy `%r13`.
+pub(crate) fn frame_base_gp_num(frame_pointer: bool) -> u8 {
+    if !frame_pointer && rsp_frame_enabled() {
+        4
+    } else {
+        13
+    }
+}
+
+/// The allocatable GP register pool.  `%rsp` and the frame base (legacy
+/// `%r13`) are reserved; `%rbp` is part of the unified pool unless a frame
+/// pointer is requested.  All caller-saved registers are included; values live
+/// across a call window either avoid them or get saved/restored around that
+/// window.
 pub fn gp_alloc_pool(frame_pointer: bool) -> Vec<u8> {
     // %r10 stays reserved for the few encoder-internal scratch uses (unsigned
     // int-to-float conversion, large cmp immediates, cmov materialisation);
@@ -880,6 +900,9 @@ pub fn gp_alloc_pool(frame_pointer: bool) -> Vec<u8> {
     let mut v = vec![0u8, 1, 2, 3, 6, 7, 8, 9, 11, 12, 14, 15];
     if !frame_pointer {
         v.push(5); // %rbp enters the unified allocation pool
+        if rsp_frame_enabled() {
+            v.push(13); // r13 is no longer needed as the frame base
+        }
     }
     v.sort_unstable();
     v
