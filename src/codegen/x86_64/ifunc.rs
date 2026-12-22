@@ -1110,6 +1110,14 @@ impl Codegen {
                 .pending_code_rels
                 .iter()
                 .any(|r| r.symbol == CPU_INIT_NAME || r.symbol == CPU_MODEL_NAME)
+            || self
+                .pending_data_rels
+                .iter()
+                .any(|(_, s)| s == CPU_INIT_NAME || s == CPU_MODEL_NAME)
+            || self
+                .pending_func_rels
+                .iter()
+                .any(|(_, s)| s == CPU_INIT_NAME || s == CPU_MODEL_NAME)
     }
 
     /// `-S` 渲染合成体：绑定指示（`.globl` / `.weak`，LOCAL 什么都不发）+

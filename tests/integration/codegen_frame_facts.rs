@@ -515,8 +515,12 @@ int main(void) { return run(5) > 0 ? 0 : 1; }
         // 它们同时是表达式暂存池，当家净亏）。但本用例要钉的正是延伸池存/取窗口
         // 与 `.debug_loc` 的关系，所以显式把池打开 —— 否则候选语料全都不出窗口，
         // 断言会变成"空跑"。
-        let candidate =
-            region_obj_with_env("g-loc", &text, &["-O2", "-g"], &[("DCC_EXT_POOL", "r8,r9")]);
+        let candidate = region_obj_with_env(
+            "g-loc",
+            &text,
+            &["-O2", "-g"],
+            &[("DCC_EXT_POOL", "r8,r9"), ("DCC_MIR", "0")],
+        );
         if elf_section_names(&candidate).contains(".debug_loc") {
             corpus = text;
             obj = candidate;
@@ -547,7 +551,7 @@ int main(void) { return run(5) > 0 ? 0 : 1; }
         "loclist 里必须同时看到「号里」与「保存槽里」两种位置（只有一种就等于没分段）：\n{dump}"
     );
     // 反向对照：不开 `-g` 时不得多出这个节（新机制不得动旧字节）。
-    let obj_nog = region_obj_with_env("g-nog", &corpus, &["-O2"], &[]);
+    let obj_nog = region_obj_with_env("g-nog", &corpus, &["-O2"], &[("DCC_MIR", "0")]);
     assert!(
         !elf_section_names(&obj_nog).contains(".debug_loc"),
         "不开 -g 的产物里多了 `.debug_loc` ⇒ 新机制改了旧字节"

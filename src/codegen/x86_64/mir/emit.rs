@@ -2072,6 +2072,9 @@ fn emit_inst(
     match &inst.kind {
         Mov { dst, src, width } => emit_mov(cg, *dst, src, *width),
         AddrOf { dst, sym, is_func } => {
+            if sym == crate::codegen::x86_64::ifunc::CPU_MODEL_NAME {
+                cg.cpu_builtin_used = true;
+            }
             if let Some(d) = gp_of(*dst) {
                 if *is_func {
                     cg.emit_func_addr(d, sym);
@@ -2308,6 +2311,9 @@ fn emit_inst(
                 // %al only needed for variadic calls; isel already set it.
             }
             if let Some(name) = direct {
+                if name == crate::codegen::x86_64::ifunc::CPU_INIT_NAME {
+                    cg.cpu_builtin_used = true;
+                }
                 cg.call_label(name);
             } else if let Some(r) = indirect {
                 if let Some(n) = gp_of(*r) {
