@@ -1787,8 +1787,91 @@ impl Builder {
             return None;
         }
         if Self::is_bitfield_lvalue(lv) {
-            // 位域没有独立地址，`&lv` 只能给出容器 ⇒ RMW 会连相邻位域一起改。
-            return None;
+            if !self.mir_mode {
+                // 位域没有独立地址，`&lv` 只能给出容器 ⇒ RMW 会连相邻位域一起改。
+                return None;
+            }
+            let Expr::Member {
+                expr,
+                field,
+                ty: fty,
+                is_arrow,
+                ..
+            } = lv
+            else {
+                return None;
+            };
+            let raw_obj_ty = expr.ty();
+            let base_is_ptr = Self::member_base_is_ptr_operand(expr.as_ref(), &raw_obj_ty);
+            let obj = if base_is_ptr {
+                self.lower_lvalue_base_addr(expr)
+            } else {
+                self.lower_expr(expr)
+            };
+            let pointee = match &raw_obj_ty {
+                Type::Array(elem, _) => elem.base.clone(),
+                other => other.clone(),
+            };
+            let (obj_ty, member_is_arrow) = if base_is_ptr {
+                (Type::Ptr(TyBox::new(QualType::new(pointee))), true)
+            } else {
+                (raw_obj_ty.clone(), *is_arrow)
+            };
+            let is_volatile = self.lvalue_is_volatile(lv);
+            let old = self.fresh("rmwld", fty.clone(), span);
+            self.emit(Inst {
+                dest: Some(old.clone()),
+                kind: InstKind::MemberLoad {
+                    obj: obj.clone(),
+                    obj_ty: obj_ty.clone(),
+                    field: field.name.to_string(),
+                    ty: fty.clone(),
+                    is_volatile,
+                    is_arrow: member_is_arrow,
+                },
+                span: span.clone(),
+            });
+            self.define(old.clone());
+            let new_ty = res_ty.cloned().unwrap_or_else(|| fty.clone());
+            let new = self.fresh("rmwop", new_ty, span);
+            self.emit(Inst {
+                dest: Some(new.clone()),
+                kind: InstKind::Bin {
+                    op,
+                    l: Operand::Var(old.clone()),
+                    r: rhs,
+                },
+                span: span.clone(),
+            });
+            self.define(new.clone());
+            self.emit(Inst {
+                dest: None,
+                kind: InstKind::MemberStore {
+                    obj: obj.clone(),
+                    obj_ty: obj_ty.clone(),
+                    field: field.name.to_string(),
+                    src: Operand::Var(new),
+                    ty: fty.clone(),
+                    is_volatile,
+                    is_arrow: member_is_arrow,
+                },
+                span: span.clone(),
+            });
+            let res = self.fresh("rmwres", fty.clone(), span);
+            self.emit(Inst {
+                dest: Some(res.clone()),
+                kind: InstKind::MemberLoad {
+                    obj,
+                    obj_ty,
+                    field: field.name.to_string(),
+                    ty: fty.clone(),
+                    is_volatile,
+                    is_arrow: member_is_arrow,
+                },
+                span: span.clone(),
+            });
+            self.define(res.clone());
+            return Some((Operand::Var(old), Operand::Var(res)));
         }
         // `new` 的类型由调用方给（复合赋值时是原 `Binop` 自己的 `ty`）：这里造的是一
         // 条 IR 里的 Bin，AST 上那一层的类型信息不会自己流过来，写错了下游的宽度/
