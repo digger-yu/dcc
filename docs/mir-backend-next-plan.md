@@ -577,8 +577,25 @@ done
       合并点物理事实重置和二地址对值编号。
     - 本机 SQLite 3.54.1 `-O2` 同机 A/B（仅 `DCC_MIR_GVN` 开关）：
       对象 1,978,272 → **1,961,400 B**，objdump 静态指令 276,241 → **275,690**。
-  - 下一步：继续压缩 VdbeExec 剩余的 mov/访存与 32 位值模型冗余扩展，并评估 P3
-    默认化门禁（-O2/-O3 默认启用 MIR）。
+  - P3 第十四批：**MIR GVN 调用窗口约束（修复默认运行时回退）**
+    - `mir/gvn.rs`：`Facts` 增加 `call_epoch`，holder 记录 `(Reg, epoch)`；
+      `find_holder` 只允许同调用窗口内的 holder 复用；`Call/CallRaw/Fence` 处推进
+      epoch。调用前算过的值不再跨调用复用到调用后，避免 regalloc 为延长活跃区间
+      而 spill 或围绕每个 call save/restore。
+    - 单测 `call_window_does_not_extend_holder_live_range` 钉住边界；
+      `g10_float` / `g10_stmt_expr` 的 MIR `.text` 基线随产物刷新。
+    - 新指标（SQLite 3.54.1 `-O2`，同机 A/B，`--testset main,cte,orm,fp` 5 轮交错）：
+      - 对象 1,961,400 → **1,953,872 B**（−7,528；关 GVN 1,978,272）；
+      - 静态指令 275,691 → **273,628**（−2,063；关 GVN 276,235）；
+      - VdbeExec 指令 9,492 → **9,236**（关 GVN 8,995）；
+      - 运行中位数 5.895s → **5.693s**（−3.4%）；关 GVN 5.652s（差异回到噪声内，
+        此前默认相对关 GVN 为 +4.3%）；
+      - `--verify` 哈希保持 `65386787 199446be...`。
+    - 门禁：`cargo test --release` 全绿、`make opt-eq`（0 OPT-DIFF / 0
+      COMPILE-FAIL）、`cargo clippy --all-targets -- -D warnings` 全绿。
+  - 下一步：继续压缩 VdbeExec 剩余的帧/溢出流量（rsp 帧基址释放 `%r13`、热循环
+    spill 代价与 reload 复用），再做 copy/地址清理；并更新 SQLite 运行时门禁基线
+    （当前默认约 1.42× gcc，关 GVN 约 1.37×）。
 
 ### 复现命令
 

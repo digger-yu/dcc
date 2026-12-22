@@ -251,6 +251,13 @@ struct Facts {
     nonzero_width: HashMap<Vid, u8>,
     /// True integer comparison predicates on this path.
     predicates: HashSet<IntPred>,
+    /// Counter bumped at every call window on this path.  A value computed
+    /// before a call is not reused as a value-number holder after that call:
+    /// doing so extends its live range across the call and makes regalloc
+    /// spill it or save/restore it around every call (measured +50%
+    /// FRAME_LOAD in SQLite VdbeExec), which costs more than recomputing the
+    /// cheap expression.  Sibling dominator children clone this counter.
+    call_epoch: u64,
 }
 
 impl Facts {
@@ -789,7 +796,7 @@ struct Optimizer {
     use_sites: HashMap<Reg, Vec<(u32, usize)>>,
     dom: DomTree,
     preds: Vec<Vec<u32>>,
-    holders: HashMap<Vid, Vec<Reg>>,
+    holders: HashMap<Vid, Vec<(Reg, u64)>>,
     renames: HashMap<Reg, Reg>,
     term_folds: Vec<(u32, u32)>,
     mem_gen: u64,
@@ -1885,8 +1892,12 @@ impl Optimizer {
 
     fn find_holder(&self, state: &Facts, vid: Vid, exclude: Reg) -> Option<Reg> {
         let list = self.holders.get(&vid)?;
-        list.iter().copied().find(|&h| {
-            h != exclude && self.is_immutable_vreg(h) && state.regs.get(&h).copied() == Some(vid)
+        list.iter().copied().find_map(|(h, epoch)| {
+            (epoch == state.call_epoch
+                && h != exclude
+                && self.is_immutable_vreg(h)
+                && state.regs.get(&h).copied() == Some(vid))
+            .then_some(h)
         })
     }
 
@@ -1898,10 +1909,17 @@ impl Optimizer {
             return;
         }
         let list = self.holders.entry(vid).or_default();
-        if !list.contains(&dst) {
-            list.push(dst);
+        if !list.iter().any(|(h, _)| *h == dst) {
+            list.push((dst, state.call_epoch));
         }
     }
+}
+
+fn is_call_window_barrier(kind: &MirInstKind) -> bool {
+    matches!(
+        kind,
+        MirInstKind::Call { .. } | MirInstKind::CallRaw { .. } | MirInstKind::Fence
+    )
 }
 
 fn gvn_enabled() -> bool {
@@ -2016,6 +2034,9 @@ pub(crate) fn optimize(mir: &mut MirFunction) -> bool {
                 if call_group {
                     opt.note_side_effects(&bb.insts[idx].kind);
                     opt.opaque(&bb.insts[idx].kind, &mut state);
+                    if is_call_window_barrier(&bb.insts[idx].kind) {
+                        state.call_epoch = state.call_epoch.wrapping_add(1);
+                    }
                     continue;
                 }
                 let old_kind = std::mem::replace(&mut bb.insts[idx].kind, MirInstKind::Nop);
@@ -2043,6 +2064,7 @@ pub(crate) fn optimize(mir: &mut MirFunction) -> bool {
                         && two_addr_dst(&bb.insts[idx + 1].kind) == Some(Reg::Virt(*d))
                         && two_addr_width(&bb.insts[idx + 1].kind) == Some(*width)
                 );
+                let call_barrier = is_call_window_barrier(&kind);
                 let modeled = opt.eval(&kind, &mut state);
                 let mut eliminated = false;
                 let mut final_kind = Some(kind);
@@ -2078,6 +2100,9 @@ pub(crate) fn optimize(mir: &mut MirFunction) -> bool {
                     }
                 } else if let Some(fk) = final_kind.as_ref() {
                     opt.opaque(fk, &mut state);
+                }
+                if call_barrier {
+                    state.call_epoch = state.call_epoch.wrapping_add(1);
                 }
                 bb.insts[idx].kind = final_kind.unwrap_or(MirInstKind::Nop);
                 if eliminated {
@@ -2259,6 +2284,39 @@ mod tests {
             .flat_map(|b| b.insts.iter())
             .filter(|i| matches!(i.kind, MirInstKind::Lea { .. }))
             .count()
+    }
+
+    #[test]
+    fn call_window_does_not_extend_holder_live_range() {
+        let (mut f, r) = function(&[4, 4, 4, 4]);
+        let call = MirInst::new(
+            MirInstKind::Call {
+                direct: Some("callee".into()),
+                indirect: None,
+                args: Vec::new(),
+                stack_bytes: 0,
+                ret: None,
+                clobbers: Vec::new(),
+                sse_vararg_count: 0,
+            },
+            sp(),
+        )
+        .with_call_group(0);
+        let mut entry = MirBlock::new(0, "entry".into(), ".L0".into());
+        entry.insts = vec![
+            MirInst::new(lea(r[2], r[0], r[1]), sp()),
+            call,
+            MirInst::new(lea(r[3], r[0], r[1]), sp()),
+        ];
+        entry.term = ret_reg(r[3]);
+        f.blocks = vec![entry];
+        f.entry = 0;
+        optimize(&mut f);
+        assert_eq!(
+            count_leas(&f),
+            2,
+            "a holder defined before a call must not be reused after the call"
+        );
     }
 
     #[test]
