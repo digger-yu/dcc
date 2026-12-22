@@ -192,7 +192,8 @@ pub(crate) fn inst_uses_defs_kind(kind: &MirInstKind) -> (Vec<Reg>, Vec<Reg>) {
             defs.push(*result);
             defs.push(*overflow);
         },
-        Fence => {},
+        Fence | Trap { .. } => {},
+        Prefetch { base, .. } => uses.push(*base),
         Shift { dst, count, .. } => {
             uses.push(*dst);
             push_value_reg(count, &mut uses);

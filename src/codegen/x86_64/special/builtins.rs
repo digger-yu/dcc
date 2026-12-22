@@ -10417,8 +10417,7 @@ impl Codegen {
         // 语句上下文中也需剥离前缀后按普通函数调用处理.
         if Self::is_fortify_builtin(&name.name) {
             let real_name = &name.name["__builtin_".len()..];
-            // 按 SysV ABI 发射函数调用: 参数已按约定准备, 直接 call
-            self.call_label(real_name);
+            self.emit_sysv_call(Some(real_name), None, args, None);
             return true;
         }
         self.gen_unknown_builtin_fallback(&name.name, ty, 0, None);

@@ -31,22 +31,19 @@ pop %r13
 ret
 <nop padding>
 main:
-push %r13
-mov %rsp,%r13
-sub $0x10,%rsp
-mov $0x0,%edi
+sub $0x8,%rsp
+mov $0x0,%rdi
 call <main>
-movslq 0x0(%rip),%rax
-cmp $0x3,%eax
+lea 0x0(%rip),%rax
+cmpl $0x3,(%rax)
 je <main>
 call <main>
-mov $0x1,%edi
+mov $0x1,%rdi
 call <main>
-movslq 0x0(%rip),%rax
-cmp $0x4,%eax
+lea 0x0(%rip),%rax
+cmpl $0x4,(%rax)
 je <main>
 call <main>
 mov $0x0,%eax
-add $0x10,%rsp
-pop %r13
+add $0x8,%rsp
 ret

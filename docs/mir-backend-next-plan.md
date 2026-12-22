@@ -619,6 +619,36 @@ done
         5.503s），验证哈希保持 `65386787 199446be...`。
     - 门禁：`cargo test --release` 全绿、`make opt-eq`（0 OPT-DIFF / 0
       COMPILE-FAIL）、`cargo clippy --all-targets -- -D warnings` 全绿。
+  - P4 第一批：**MIR fallback 普查 + SQLite 全档零回退**
+    - 普查（`DCC_MIR=1 DCC_MIR_STATS=1`，`tests/fixtures/c` + `opt` 622 个源 ×4 档）：
+      初值 accepted 6365 / rejected 2906（68.7%）；按档 O0 856 / O1 704 / O2 627 /
+      O3 719 次 reject。主因：ret-type 723、underscore-call 379、lower 323、
+      asm-expr 291、param-type 257、unsupported-local-type 239、ssa 121、
+      aggregate-call 78、cleanup-local 71、noreturn-call-stmt 40、
+      compound-lit 33 等。
+    - SQLite 3.54.1 初值：`-O2` 2400/2400 accepted；`-O0` 2 reject
+      （`sqlite3Multiply160` lower、`yy_reduce` aggregate-unary）、`-O1` 1 reject、
+      `-O3` 5 reject（`loop_opt` 的 `#pragma omp simd` 注释标记被判 asm-expr，或
+      static-local rewrite 未识别该标记）。
+    - 本批补齐：128-bit 返回值截断到标量、`(void)struct_expr` cast、
+      `#pragma omp simd` marker 在 MIR/SSA/static-local rewrite 中按 no-op、
+      noreturn 调用后死代码裁剪 + noreturn 无限循环的 ud2/ret 尾块、浮点 `%`
+      软件 fmod、libc 转发 builtins 扩展、内联 sqrt/fabs/floor/ceil/round/trunc/
+      fmin/fmax（并修 roundsd/roundss 的 66 前缀）、prefetch/trap/debugtrap/
+      unreachable 指令、rotateleft/right 8/16/32/64、`__builtin_nan/nonzero_p`
+      及 memcpy/memset inline 变体。
+    - 复测：accepted 6766 / rejected 2475（73.2%）；SQLite `-O0/-O1/-O2/-O3`
+      分别 2748/2748、2748/2748、2400/2400、2400/2400 accepted，0 fallback。
+      仍存主因：ret-type 723、lower 312、param-type 257、unsupported-local-type 241、
+      asm-expr 169、underscore-call 129、ssa 123、aggregate-call 79、
+      cleanup-local 72、compound-lit 35 等。
+    - legacy 专用判据（`DCC_COLD_OUTLINE` 等）显式加 `DCC_MIR=0` 隔离；同时修复
+      legacy 语句上下文 FORTIFY `__builtin___*_chk` 调用未装载参数的问题；
+      `builtin_lowlevel` G10 基线与 6 个 disasm snapshot 随 MIR 接受范围扩大刷新。
+    - 下一步（继续第二步）：优先补 128-bit 参数/返回/调用 ABI、小整数聚合返回值/
+      调用、cleanup local、compound literal；alloca/return_address/frame_address/
+      fenv/vector/long double/complex/inline asm 仍保留 legacy fallback，待回退清零后
+      再做 strict fallback 与 legacy emitter 删除。
   - 下一步：转向热循环 spill/调用窗口代价校准与跨块 spill reload 复用；帧流量仍是
     dcc 与 gcc 的第一差距（约 3×），并更新 SQLite 运行时门禁基线（当前约 1.35×
     gcc）。

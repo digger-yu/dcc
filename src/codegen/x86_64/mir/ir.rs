@@ -357,6 +357,9 @@ pub enum FloatAluOp {
     Div,
     And,
     Xor,
+    Sqrt,
+    Min,
+    Max,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -532,6 +535,16 @@ pub enum MirInstKind {
     },
     /// Full memory barrier (`mfence`) for atomic builtins with seq_cst order.
     Fence,
+    /// `__builtin_prefetch(addr, rw, locality)` hint.
+    Prefetch {
+        base: Reg,
+        write: bool,
+        locality: u8,
+    },
+    /// `ud2` / `int3` trap instruction (`__builtin_trap` / `debugtrap`).
+    Trap {
+        int3: bool,
+    },
     /// Two-address bit scan (`bsr`/`bsf`) into `dst`.
     BitScan {
         leading: bool,
@@ -1018,6 +1031,8 @@ impl MirInstKind {
                 | StoreOutgoing { .. }
                 | SpillStore { .. }
                 | Fence
+                | Prefetch { .. }
+                | Trap { .. }
                 | Div { .. }
                 | CallRaw { .. }
                 | Call { .. }
@@ -1182,7 +1197,8 @@ pub(crate) fn map_regs_in_kind(kind: &mut MirInstKind, map: &mut dyn FnMut(&mut 
             v(lhs, map);
             v(rhs, map);
         },
-        Fence => {},
+        Fence | Trap { .. } => {},
+        Prefetch { base, .. } => r(base, map),
         Shift { dst, count, .. } => {
             r(dst, map);
             v(count, map);
@@ -1338,7 +1354,13 @@ pub(crate) fn map_use_regs_in_kind(
         | SpillLoad { .. }
         | Select { .. }
         | Fence
+        | Trap { .. }
         | Nop => {},
+        Prefetch { base, .. } => {
+            if max_width >= 8 {
+                r(base, map);
+            }
+        },
         Lea { base, index, .. } => addr(base, index, max_width, map),
         Load { base, index, .. } => addr(base, index, max_width, map),
         Store {
@@ -1513,7 +1535,13 @@ pub(crate) fn visit_def_regs(kind: &MirInstKind, f: &mut dyn FnMut(Reg)) {
                 f(*d);
             }
         },
-        Store { .. } | StoreOutgoing { .. } | SpillStore { .. } | Fence | Nop => {},
+        Store { .. }
+        | StoreOutgoing { .. }
+        | SpillStore { .. }
+        | Fence
+        | Prefetch { .. }
+        | Trap { .. }
+        | Nop => {},
     }
 }
 

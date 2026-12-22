@@ -1093,7 +1093,10 @@ fn rewrite_spills(
                     *lhs = remap_value(lhs, &alloc.locs, &use_scratch);
                     *rhs = remap_value(rhs, &alloc.locs, &use_scratch);
                 },
-                Fence => {},
+                Fence | Trap { .. } => {},
+                Prefetch { base, .. } => {
+                    *base = remap_reg(*base, &alloc.locs, &use_scratch);
+                },
                 Shift { dst, count, .. } => {
                     *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
                     *count = remap_value(count, &alloc.locs, &use_scratch);

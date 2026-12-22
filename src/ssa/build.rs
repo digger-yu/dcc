@@ -2981,6 +2981,15 @@ impl Builder {
                     volatile,
                     ..
                 } = &**data;
+                // `-O3` loop_opt 只插一条注释式并行标注，x86_64 汇编器与 MIR
+                // 都将其视为 no-op；不要在 SSA/MIR 层把它当成真内联汇编拒绝。
+                if asm_str == "#pragma omp simd"
+                    && outputs.is_empty()
+                    && inputs.is_empty()
+                    && clobbers.is_empty()
+                {
+                    return Operand::Int(0);
+                }
                 // SSA 通道把最热的几个值钉进 callee-saved 池（`regalloc::POOL` 的
                 // rbx/r12/r14/r15，外加延伸池 r8/r9），这些「寄存器家」对本条 asm
                 // 是**不可用**的（发射端 `AsmRegisterPlanner` 构造时按

@@ -89,8 +89,12 @@ pub(crate) fn cold_outline_pair(
     name: &str,
     source: &str,
 ) -> (i32, i32, String, String, Vec<u8>, Vec<u8>) {
-    let plain: &[(&str, &str)] = &[("DCC_SSA_UNSTRUCT", "0")];
-    let on: &[(&str, &str)] = &[("DCC_SSA_UNSTRUCT", "0"), ("DCC_COLD_OUTLINE", "1")];
+    let plain: &[(&str, &str)] = &[("DCC_SSA_UNSTRUCT", "0"), ("DCC_MIR", "0")];
+    let on: &[(&str, &str)] = &[
+        ("DCC_SSA_UNSTRUCT", "0"),
+        ("DCC_COLD_OUTLINE", "1"),
+        ("DCC_MIR", "0"),
+    ];
     let (out_off, exe_off) = run_compile_and_run_env(name, source, &["-O2"], plain);
     let (out_on, exe_on) = run_compile_and_run_env(name, source, &["-O2"], on);
     assert!(

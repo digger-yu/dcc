@@ -252,6 +252,17 @@ fn fmt_kind(k: &MirInstKind, locs: Option<&[AllocLoc]>) -> String {
         MirInstKind::FloatNeg { dst, width } => format!("fneg{}({})", width * 8, reg(*dst, locs)),
         MirInstKind::Bswap { dst, width } => format!("bswap{}({})", width * 8, reg(*dst, locs)),
         MirInstKind::Fence => "mfence".to_string(),
+        MirInstKind::Trap { int3 } => if *int3 { "int3" } else { "ud2" }.to_string(),
+        MirInstKind::Prefetch {
+            base,
+            write,
+            locality,
+        } => format!(
+            "prefetch{}[locality={}]({})",
+            if *write { "w" } else { "" },
+            locality,
+            reg(*base, locs)
+        ),
         MirInstKind::BitScan {
             leading,
             dst,

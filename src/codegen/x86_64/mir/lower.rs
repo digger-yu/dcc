@@ -932,6 +932,47 @@ impl<'a> Lowerer<'a> {
 
     fn lower_value_for_type(&mut self, op: &Operand, ty: &Type, span: &Span) -> Option<Value> {
         if let Some(sc) = scalar_of(ty) {
+            // Returning/casting a 128-bit value into a scalar target truncates
+            // to the low part (SysV returns __int128 in rax:rdx, so the low
+            // 64-bit half is what a 64-bit return consumes).
+            if operand_type(op).is_some_and(|t| is_128_ty(&t)) && !sc.is_float {
+                let (lo, hi) = self.read_u128_operand(op, span)?;
+                if sc.is_bool {
+                    let tmp = self.tmp_reg(RegClass::Gp, 8);
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: tmp,
+                            src: Value::Reg(lo),
+                            width: 8,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Alu {
+                            op: AluOp::Or,
+                            dst: tmp,
+                            src: Value::Reg(hi),
+                            width: 8,
+                        },
+                        span,
+                    );
+                    let dst = self.tmp_reg(RegClass::Gp, 1);
+                    self.emit(
+                        MirInstKind::CmpSet {
+                            dst,
+                            lhs: Value::Reg(tmp),
+                            rhs: Value::Imm(0),
+                            width: 8,
+                            signed: false,
+                            is_float: false,
+                            cc: Cc::Ne,
+                        },
+                        span,
+                    );
+                    return Some(Value::Reg(dst));
+                }
+                return Some(Value::Reg(lo));
+            }
             let v = self.lower_operand_value(op, Some(sc), span)?;
             return Some(self.coerce_value(v, op, sc, span));
         }
@@ -2230,6 +2271,87 @@ impl<'a> Lowerer<'a> {
                 },
                 span,
             );
+            if op == BinOp::Mod {
+                // Software fmod: l - trunc(l / r) * r (matches the legacy
+                // x86_64 emitter, which avoids a libm dependency).
+                let qsc = Scalar {
+                    is_bool: false,
+                    is_float: true,
+                    width: common.width,
+                    signed: true,
+                };
+                let isc = Scalar {
+                    is_bool: false,
+                    is_float: false,
+                    width: 8,
+                    signed: true,
+                };
+                let q = self.tmp_reg(RegClass::Xmm, common.width);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: q,
+                        src: Value::Reg(lr),
+                        width: common.width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::FloatAlu {
+                        op: FloatAluOp::Div,
+                        dst: q,
+                        src: rr,
+                        width: common.width,
+                    },
+                    span,
+                );
+                let qi = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::Convert {
+                        dst: qi,
+                        src: Value::Reg(q),
+                        from: qsc.cvt(),
+                        to: isc.cvt(),
+                    },
+                    span,
+                );
+                let qf = self.tmp_reg(RegClass::Xmm, common.width);
+                self.emit(
+                    MirInstKind::Convert {
+                        dst: qf,
+                        src: Value::Reg(qi),
+                        from: isc.cvt(),
+                        to: qsc.cvt(),
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::FloatAlu {
+                        op: FloatAluOp::Mul,
+                        dst: qf,
+                        src: rr,
+                        width: common.width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: Value::Reg(lr),
+                        width: common.width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::FloatAlu {
+                        op: FloatAluOp::Sub,
+                        dst,
+                        src: qf,
+                        width: common.width,
+                    },
+                    span,
+                );
+                return Some(());
+            }
             let fop = match op {
                 BinOp::Add => FloatAluOp::Add,
                 BinOp::Sub => FloatAluOp::Sub,
@@ -2674,6 +2796,231 @@ impl<'a> Lowerer<'a> {
             signed: true,
         };
         match name {
+            "__builtin_prefetch" => {
+                let Some(arg) = args.first() else {
+                    return Some(());
+                };
+                let ptr_sc = Scalar {
+                    is_bool: false,
+                    is_float: false,
+                    width: 8,
+                    signed: false,
+                };
+                let v = self.lower_operand_value(arg, Some(ptr_sc), span)?;
+                let v = self.coerce_value(v, arg, ptr_sc, span);
+                let base = match v {
+                    Value::Reg(r) => r,
+                    Value::Imm(x) => self.materialize_imm(x, ptr_sc, span),
+                };
+                let write = args.get(1).and_then(const_int_operand) == Some(1);
+                let locality = args
+                    .get(2)
+                    .and_then(const_int_operand)
+                    .unwrap_or(3)
+                    .clamp(0, 3) as u8;
+                self.emit(
+                    MirInstKind::Prefetch {
+                        base,
+                        write,
+                        locality,
+                    },
+                    span,
+                );
+                Some(())
+            },
+            "__builtin_is_constant_evaluated" => {
+                if let Some(dst) = dst {
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst,
+                            src: Value::Imm(0),
+                            width: 4,
+                        },
+                        span,
+                    );
+                }
+                Some(())
+            },
+            "__builtin_nonzero_p" => {
+                let known_nonzero = args
+                    .first()
+                    .and_then(const_int_operand)
+                    .is_some_and(|v| v != 0);
+                if let Some(dst) = dst {
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst,
+                            src: Value::Imm(if known_nonzero { 1 } else { 0 }),
+                            width: 4,
+                        },
+                        span,
+                    );
+                }
+                Some(())
+            },
+            "__builtin_assume_aligned" => {
+                let Some(dst) = dst else { return Some(()) };
+                let ptr_sc = Scalar {
+                    is_bool: false,
+                    is_float: false,
+                    width: 8,
+                    signed: false,
+                };
+                let v = self.lower_operand_value(args.first()?, Some(ptr_sc), span)?;
+                let v = self.coerce_value(v, &args[0], ptr_sc, span);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: v,
+                        width: 8,
+                    },
+                    span,
+                );
+                Some(())
+            },
+            "__builtin_preserve_access_index" | "__builtin_speculation_safe_value" => {
+                let Some(dst) = dst else { return Some(()) };
+                let ret_sc = scalar_of(ret_ty).unwrap_or(Scalar {
+                    is_bool: false,
+                    is_float: false,
+                    width: 8,
+                    signed: false,
+                });
+                let Some(arg) = args.first() else {
+                    return Some(());
+                };
+                let v = self.lower_operand_value(arg, Some(ret_sc), span)?;
+                let v = self.coerce_value(v, arg, ret_sc, span);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: v,
+                        width: ret_sc.width.max(1),
+                    },
+                    span,
+                );
+                Some(())
+            },
+            "__builtin_unwind_init" | "__builtin___clear_cache" => Some(()),
+            "__builtin_trap" | "__builtin_debugtrap" | "__builtin_unreachable" => {
+                self.emit(
+                    MirInstKind::Trap {
+                        int3: name == "__builtin_debugtrap",
+                    },
+                    span,
+                );
+                if let Some(dst) = dst {
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst,
+                            src: Value::Imm(0),
+                            width: 4,
+                        },
+                        span,
+                    );
+                }
+                Some(())
+            },
+            "__builtin_nan" | "__builtin_nanf" => {
+                let Some(dst) = dst else { return Some(()) };
+                let (bits, width) = if name.ends_with('f') {
+                    (0x7fc0_0000u64, 4u8)
+                } else {
+                    (0x7ff8_0000_0000_0000u64, 8u8)
+                };
+                self.emit(MirInstKind::FloatConst { dst, bits, width }, span);
+                Some(())
+            },
+            "__builtin_abs" | "__builtin_labs" | "__builtin_llabs" => {
+                let Some(dst) = dst else { return Some(()) };
+                let sc = scalar_of(ret_ty).unwrap_or(Scalar {
+                    is_bool: false,
+                    is_float: false,
+                    width: if name == "__builtin_abs" { 4 } else { 8 },
+                    signed: true,
+                });
+                if sc.is_float || !matches!(sc.width, 4 | 8) {
+                    return None;
+                }
+                let v = self.lower_operand_value(&args[0], Some(sc), span)?;
+                let v = self.coerce_value(v, &args[0], sc, span);
+                let src = match v {
+                    Value::Reg(r) => r,
+                    Value::Imm(x) => self.materialize_imm(x, sc, span),
+                };
+                let neg = self.tmp_reg(RegClass::Gp, sc.width);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: neg,
+                        src: Value::Reg(src),
+                        width: sc.width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Unary {
+                        op: UnaryOp::Neg,
+                        dst: neg,
+                        width: sc.width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::CmovCmp {
+                        dst,
+                        lhs: Value::Reg(src),
+                        rhs: Value::Imm(0),
+                        cmp_width: sc.width,
+                        signed: true,
+                        cc: Cc::L,
+                        then_: Value::Reg(neg),
+                        else_: Value::Reg(src),
+                        width: sc.width,
+                    },
+                    span,
+                );
+                Some(())
+            },
+            "__builtin_isnan" | "__builtin_isnanf" => {
+                let Some(dst) = dst else { return Some(()) };
+                let arg_ty = operand_type(&args[0]).unwrap_or(Type::Double);
+                let sc = scalar_of(&arg_ty).unwrap_or(Scalar {
+                    is_bool: false,
+                    is_float: true,
+                    width: if name.ends_with('f') { 4 } else { 8 },
+                    signed: true,
+                });
+                if !sc.is_float {
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst,
+                            src: Value::Imm(0),
+                            width: 4,
+                        },
+                        span,
+                    );
+                    return Some(());
+                }
+                let v = self.lower_operand_value(&args[0], Some(sc), span)?;
+                let v = self.coerce_value(v, &args[0], sc, span);
+                let src = match v {
+                    Value::Reg(r) => r,
+                    Value::Imm(x) => self.materialize_imm(x, sc, span),
+                };
+                self.emit(
+                    MirInstKind::CmpSet {
+                        dst,
+                        lhs: Value::Reg(src),
+                        rhs: Value::Reg(src),
+                        width: sc.width,
+                        signed: true,
+                        is_float: true,
+                        cc: Cc::Ne,
+                    },
+                    span,
+                );
+                Some(())
+            },
             "__builtin_inf" | "__builtin_inff" | "__builtin_huge_val" | "__builtin_huge_valf" => {
                 let dst = dst?;
                 let (bits, width) = if name.ends_with('f') {
@@ -2939,8 +3286,10 @@ impl<'a> Lowerer<'a> {
                 }
                 Some(())
             },
-            "__builtin_fabs" | "__builtin_fabsf" | "__builtin_ceil" | "__builtin_ceilf"
-            | "__builtin_floor" | "__builtin_floorf" | "__builtin_trunc" | "__builtin_truncf" => {
+            "__builtin_fabs" | "__builtin_fabsf" | "fabs" | "fabsf" | "__builtin_ceil"
+            | "__builtin_ceilf" | "ceil" | "ceilf" | "__builtin_floor" | "__builtin_floorf"
+            | "floor" | "floorf" | "__builtin_trunc" | "__builtin_truncf" | "trunc" | "truncf"
+            | "__builtin_round" | "__builtin_roundf" | "round" | "roundf" => {
                 let dst = dst?;
                 let ret_sc = scalar_of(ret_ty).unwrap_or(Scalar {
                     is_bool: false,
@@ -2987,6 +3336,8 @@ impl<'a> Lowerer<'a> {
                         1
                     } else if name.contains("ceil") {
                         2
+                    } else if name.contains("round") {
+                        0
                     } else {
                         3
                     };
@@ -2999,6 +3350,86 @@ impl<'a> Lowerer<'a> {
                         span,
                     );
                 }
+                Some(())
+            },
+            "__builtin_sqrt" | "__builtin_sqrtf" | "sqrt" | "sqrtf" => {
+                let dst = dst?;
+                let ret_sc = scalar_of(ret_ty).unwrap_or(Scalar {
+                    is_bool: false,
+                    is_float: true,
+                    width: if name.ends_with('f') { 4 } else { 8 },
+                    signed: true,
+                });
+                let v = self.lower_operand_value(&args[0], Some(ret_sc), span)?;
+                let v = self.coerce_value(v, &args[0], ret_sc, span);
+                let src = match v {
+                    Value::Reg(r) => r,
+                    Value::Imm(x) => self.materialize_imm(x, ret_sc, span),
+                };
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: Value::Reg(src),
+                        width: ret_sc.width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::FloatAlu {
+                        op: FloatAluOp::Sqrt,
+                        dst,
+                        src: dst,
+                        width: ret_sc.width,
+                    },
+                    span,
+                );
+                Some(())
+            },
+            "__builtin_fmin" | "__builtin_fminf" | "fmin" | "fminf" | "__builtin_fmax"
+            | "__builtin_fmaxf" | "fmax" | "fmaxf" => {
+                let dst = dst?;
+                let ret_sc = scalar_of(ret_ty).unwrap_or(Scalar {
+                    is_bool: false,
+                    is_float: true,
+                    width: if name.ends_with('f') { 4 } else { 8 },
+                    signed: true,
+                });
+                if args.len() < 2 {
+                    return None;
+                }
+                let a = self.lower_operand_value(&args[0], Some(ret_sc), span)?;
+                let a = self.coerce_value(a, &args[0], ret_sc, span);
+                let b = self.lower_operand_value(&args[1], Some(ret_sc), span)?;
+                let b = self.coerce_value(b, &args[1], ret_sc, span);
+                let ar = match a {
+                    Value::Reg(r) => r,
+                    Value::Imm(x) => self.materialize_imm(x, ret_sc, span),
+                };
+                let br = match b {
+                    Value::Reg(r) => r,
+                    Value::Imm(x) => self.materialize_imm(x, ret_sc, span),
+                };
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: Value::Reg(br),
+                        width: ret_sc.width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::FloatAlu {
+                        op: if name.contains("fmin") {
+                            FloatAluOp::Min
+                        } else {
+                            FloatAluOp::Max
+                        },
+                        dst,
+                        src: ar,
+                        width: ret_sc.width,
+                    },
+                    span,
+                );
                 Some(())
             },
             "__atomic_load_n" => {
@@ -3064,6 +3495,167 @@ impl<'a> Lowerer<'a> {
             },
             "__sync_synchronize" => {
                 self.emit(MirInstKind::Fence, span);
+                Some(())
+            },
+            _ if name.starts_with("__builtin_rotateleft")
+                || name.starts_with("__builtin_rotateright") =>
+            {
+                let dst = dst?;
+                let left = name.starts_with("__builtin_rotateleft");
+                let bits: u32 = name
+                    .trim_start_matches("__builtin_rotateleft")
+                    .trim_start_matches("__builtin_rotateright")
+                    .parse()
+                    .ok()?;
+                let width = match bits {
+                    8 => 1u8,
+                    16 => 2,
+                    32 => 4,
+                    64 => 8,
+                    _ => return None,
+                };
+                if args.len() < 2 {
+                    return None;
+                }
+                let val_sc = Scalar {
+                    is_bool: false,
+                    is_float: false,
+                    width,
+                    signed: false,
+                };
+                let cnt_sc = Scalar {
+                    is_bool: false,
+                    is_float: false,
+                    width: 4,
+                    signed: true,
+                };
+                let xv = self.lower_operand_value(&args[0], Some(val_sc), span)?;
+                let xv = self.coerce_value(xv, &args[0], val_sc, span);
+                let xr = match xv {
+                    Value::Reg(r) => r,
+                    Value::Imm(x) => self.materialize_imm(x, val_sc, span),
+                };
+                let cv = self.lower_operand_value(&args[1], Some(cnt_sc), span)?;
+                let cv = self.coerce_value(cv, &args[1], cnt_sc, span);
+                let cr = match cv {
+                    Value::Reg(r) => r,
+                    Value::Imm(x) => self.materialize_imm(x, cnt_sc, span),
+                };
+                let mask = (bits - 1) as i64;
+                let cnt = self.tmp_reg(RegClass::Gp, 4);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: cnt,
+                        src: Value::Reg(cr),
+                        width: 4,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::And,
+                        dst: cnt,
+                        src: Value::Imm(mask),
+                        width: 4,
+                    },
+                    span,
+                );
+                let one = self.tmp_reg(RegClass::Gp, width);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: one,
+                        src: Value::Reg(xr),
+                        width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: Reg::Phys(PhysReg::gp(1)),
+                        src: Value::Reg(cnt),
+                        width: 4,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Shift {
+                        op: if left { ShiftOp::Shl } else { ShiftOp::Shr },
+                        dst: one,
+                        count: Value::Reg(Reg::Phys(PhysReg::gp(1))),
+                        width,
+                    },
+                    span,
+                );
+                let two = self.tmp_reg(RegClass::Gp, width);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: two,
+                        src: Value::Reg(xr),
+                        width,
+                    },
+                    span,
+                );
+                let neg = self.tmp_reg(RegClass::Gp, 4);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: neg,
+                        src: Value::Imm(bits as i64),
+                        width: 4,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::Sub,
+                        dst: neg,
+                        src: Value::Reg(cnt),
+                        width: 4,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::And,
+                        dst: neg,
+                        src: Value::Imm(mask),
+                        width: 4,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: Reg::Phys(PhysReg::gp(1)),
+                        src: Value::Reg(neg),
+                        width: 4,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Shift {
+                        op: if left { ShiftOp::Shr } else { ShiftOp::Shl },
+                        dst: two,
+                        count: Value::Reg(Reg::Phys(PhysReg::gp(1))),
+                        width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: Value::Reg(one),
+                        width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::Or,
+                        dst,
+                        src: Value::Reg(two),
+                        width,
+                    },
+                    span,
+                );
                 Some(())
             },
             _ => None,
@@ -4417,15 +5009,27 @@ impl<'a> Lowerer<'a> {
             (direct, indirect)
         };
         let mut forwarded_from_builtin = false;
+        let mut forwarded_is_libm = false;
         if let Some(name) = direct.as_deref() {
-            if let Some(fwd) = mir_forward_builtin(name) {
+            if mir_inline_math_call(name) && !self.defined_funcs.contains(name) {
+                return self.lower_builtin_call(dst, name, args, ret_ty, span);
+            } else if let Some(fwd) = mir_forward_builtin(name) {
+                forwarded_is_libm = crate::libm_builtins::libm_symbol(name).is_some();
                 direct = Some(fwd);
                 forwarded_from_builtin = true;
-            } else if mir_mem_builtin(name)
-                && !self.defined_funcs.contains(name)
-                && mir_mem_inline_size(args).is_some()
-            {
-                return self.lower_inline_memory_call(dst, name, args, ret_ty, span);
+            } else if mir_mem_builtin(name) && !self.defined_funcs.contains(name) {
+                if mir_mem_inline_size(args).is_some() {
+                    return self.lower_inline_memory_call(dst, name, args, ret_ty, span);
+                }
+                // Non-constant sizes fall back to the libc symbol instead of
+                // leaving an unresolved __builtin_* reference behind.
+                let sym = match name {
+                    "__builtin_memcpy_inline" => "memcpy",
+                    "__builtin_memset_inline" => "memset",
+                    _ => name.strip_prefix("__builtin_").unwrap_or(name),
+                };
+                direct = Some(sym.to_string());
+                forwarded_from_builtin = true;
             } else if mir_builtin_supported(name) {
                 return self.lower_builtin_call(dst, name, args, ret_ty, span);
             }
@@ -4454,10 +5058,29 @@ impl<'a> Lowerer<'a> {
         for (i, a) in args.iter().enumerate() {
             let declared = param_tys.as_ref().and_then(|ps| ps.get(i));
             let ty = if forwarded_from_builtin {
-                ssa_arg_tys
+                let mut t = ssa_arg_tys
                     .and_then(|tys| tys.get(i).cloned())
                     .or_else(|| self.operand_type_hint(a))
-                    .unwrap_or(Type::Double)
+                    .unwrap_or(if forwarded_is_libm { Type::Double } else { Type::Int });
+                if !forwarded_is_libm {
+                    if let Type::Array(elem, _) = t {
+                        t = Type::Ptr(elem);
+                    }
+                    t = match t {
+                        Type::Float => Type::Double,
+                        Type::Bool
+                        | Type::Char
+                        | Type::SChar
+                        | Type::UChar
+                        | Type::Char8
+                        | Type::Char16
+                        | Type::Char32
+                        | Type::Short
+                        | Type::UShort => Type::Int,
+                        other => other,
+                    };
+                }
+                t
             } else {
                 match declared {
                     Some(t) => t.clone(),
@@ -4506,6 +5129,12 @@ impl<'a> Lowerer<'a> {
                         }
                     },
                 }
+            };
+            // Direct call arguments decay arrays to pointers before the
+            // ABI-classification checks below.
+            let ty = match ty {
+                Type::Array(elem, _) => Type::Ptr(elem),
+                other => other,
             };
             if aggregate_ty(&ty) {
                 let n8 = mir_small_int_aggregate(&ty)?;
@@ -6363,7 +6992,15 @@ impl ProgramSigs {
 /// Memory builtins expanded inline when the length is a small compile-time
 /// constant (matching the legacy emitter's small-memcpy lowering).
 fn mir_mem_builtin(name: &str) -> bool {
-    matches!(name, "memcpy" | "__builtin_memcpy" | "memset" | "__builtin_memset")
+    matches!(
+        name,
+        "memcpy"
+            | "__builtin_memcpy"
+            | "__builtin_memcpy_inline"
+            | "memset"
+            | "__builtin_memset"
+            | "__builtin_memset_inline"
+    )
 }
 
 fn const_int_operand(op: &Operand) -> Option<i64> {
@@ -6406,7 +7043,7 @@ impl<'a> Lowerer<'a> {
             Value::Reg(r) => r,
             Value::Imm(x) => self.materialize_imm(x, ptr_sc, span),
         };
-        if name == "memcpy" || name == "__builtin_memcpy" {
+        if matches!(name, "memcpy" | "__builtin_memcpy" | "__builtin_memcpy_inline") {
             let src_val = self.lower_operand_value(&args[1], Some(ptr_sc), span)?;
             let src_reg = match src_val {
                 Value::Reg(r) => r,
@@ -6560,6 +7197,44 @@ impl<'a> Lowerer<'a> {
 
 /// Cheap AST-level admission shared by the MIR entry point (before building
 /// SSA) and the lowering body.  Returns a stable reason string on rejection.
+fn mir_inline_math_call(name: &str) -> bool {
+    matches!(
+        name,
+        "__builtin_sqrt"
+            | "__builtin_sqrtf"
+            | "sqrt"
+            | "sqrtf"
+            | "__builtin_fabs"
+            | "__builtin_fabsf"
+            | "fabs"
+            | "fabsf"
+            | "__builtin_floor"
+            | "__builtin_floorf"
+            | "floor"
+            | "floorf"
+            | "__builtin_ceil"
+            | "__builtin_ceilf"
+            | "ceil"
+            | "ceilf"
+            | "__builtin_trunc"
+            | "__builtin_truncf"
+            | "trunc"
+            | "truncf"
+            | "__builtin_round"
+            | "__builtin_roundf"
+            | "round"
+            | "roundf"
+            | "__builtin_fmin"
+            | "__builtin_fminf"
+            | "fmin"
+            | "fminf"
+            | "__builtin_fmax"
+            | "__builtin_fmaxf"
+            | "fmax"
+            | "fmaxf"
+    )
+}
+
 fn mir_builtin_supported(name: &str) -> bool {
     matches!(
         name,
@@ -6590,6 +7265,14 @@ fn mir_builtin_supported(name: &str) -> bool {
             | "__builtin_floorf"
             | "__builtin_trunc"
             | "__builtin_truncf"
+            | "__builtin_round"
+            | "__builtin_roundf"
+            | "__builtin_sqrt"
+            | "__builtin_sqrtf"
+            | "__builtin_fmin"
+            | "__builtin_fminf"
+            | "__builtin_fmax"
+            | "__builtin_fmaxf"
             | "__builtin_inf"
             | "__builtin_inff"
             | "__builtin_huge_val"
@@ -6597,7 +7280,36 @@ fn mir_builtin_supported(name: &str) -> bool {
             | "__builtin_va_start"
             | "__builtin_va_end"
             | "__builtin_va_copy"
+            | "__builtin_prefetch"
+            | "__builtin_is_constant_evaluated"
+            | "__builtin_assume_aligned"
+            | "__builtin_preserve_access_index"
+            | "__builtin_speculation_safe_value"
+            | "__builtin_unwind_init"
+            | "__builtin___clear_cache"
+            | "__builtin_trap"
+            | "__builtin_debugtrap"
+            | "__builtin_unreachable"
+            | "__builtin_nan"
+            | "__builtin_nanf"
+            | "__builtin_rotateleft8"
+            | "__builtin_rotateleft16"
+            | "__builtin_rotateleft32"
+            | "__builtin_rotateleft64"
+            | "__builtin_rotateright8"
+            | "__builtin_rotateright16"
+            | "__builtin_rotateright32"
+            | "__builtin_rotateright64"
+            | "__builtin_abs"
+            | "__builtin_labs"
+            | "__builtin_llabs"
+            | "__builtin_isnan"
+            | "__builtin_isnanf"
+            | "__builtin_nonzero_p"
+            | "__builtin_memcpy"
+            | "__builtin_memset"
     ) || mir_forward_builtin(name).is_some()
+        || mir_mem_builtin(name)
 }
 
 fn mir_forward_builtin(name: &str) -> Option<String> {
@@ -6644,6 +7356,47 @@ fn mir_forward_builtin(name: &str) -> Option<String> {
         "__builtin_roundeven",
         "__builtin_roundevenf",
         "__builtin_roundevenl",
+        "__builtin_memmove",
+        "__builtin_mempcpy",
+        "__builtin_stpcpy",
+        "__builtin_strcmp",
+        "__builtin_strncmp",
+        "__builtin_strcasecmp",
+        "__builtin_strncasecmp",
+        "__builtin_strcpy",
+        "__builtin_strncpy",
+        "__builtin_strcat",
+        "__builtin_strncat",
+        "__builtin_strchr",
+        "__builtin_strrchr",
+        "__builtin_strstr",
+        "__builtin_strlen",
+        "__builtin_strnlen",
+        "__builtin_strspn",
+        "__builtin_strcspn",
+        "__builtin_strcasestr",
+        "__builtin_wcslen",
+        "__builtin_wcscpy",
+        "__builtin_wcsncpy",
+        "__builtin_wcscat",
+        "__builtin_wcsncat",
+        "__builtin_wcscmp",
+        "__builtin_wcsncmp",
+        "__builtin_wcschr",
+        "__builtin_wcsrchr",
+        "__builtin_wmemcpy",
+        "__builtin_wmemmove",
+        "__builtin_wmemset",
+        "__builtin_wmemcmp",
+        "__builtin_isdigit",
+        "__builtin_ffsl",
+        "__builtin_ffsll",
+        "__builtin_imaxabs",
+        "__builtin_memcmp",
+        "__builtin___memcpy_chk",
+        "__builtin_sprintf",
+        "__builtin_snprintf",
+        "__builtin_abort",
     ];
     if FORWARD.contains(&name) {
         Some(name.strip_prefix("__builtin_")?.to_string())
@@ -6778,7 +7531,12 @@ pub(crate) fn rewrite_static_locals(f: &mut FuncDecl, sigs: &ProgramSigs) -> boo
                 .iter_mut()
                 .all(|it| rewrite_init_item(it, scopes, entries)),
             Expr::StmtExpr { block, .. } => rewrite_block(block, scopes, entries),
-            Expr::AsmExpr { .. } => false,
+            Expr::AsmExpr { data, .. } => {
+                data.asm_str == "#pragma omp simd"
+                    && data.outputs.is_empty()
+                    && data.inputs.is_empty()
+                    && data.clobbers.is_empty()
+            },
             _ => true,
         }
     }
@@ -7073,7 +7831,7 @@ pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
                 "nextafter",
                 "nextafterf",
             ];
-            if SPECIAL.contains(&n) {
+            if SPECIAL.contains(&n) && !mir_inline_math_call(n) {
                 return Some("special-call");
             }
         }
@@ -7081,7 +7839,23 @@ pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
     }
     fn expr_bad(e: &Expr) -> Option<&'static str> {
         match e {
-            Expr::AsmExpr { .. } => Some("asm-expr"),
+            Expr::AsmExpr { data, span, .. } => {
+                // -O3 loop_opt marks parallelizable loops with a comment-only
+                // `asm volatile("#pragma omp simd")` that x86_64 assemblers
+                // discard; MIR treats the marker as a no-op too.
+                if data.asm_str == "#pragma omp simd"
+                    && data.outputs.is_empty()
+                    && data.inputs.is_empty()
+                    && data.clobbers.is_empty()
+                {
+                    return None;
+                }
+                if std::env::var_os("DCC_MIR_DIAG").is_some() {
+                    let s: String = data.asm_str.chars().take(160).collect();
+                    eprintln!("MIRDIAG reject asm-expr at {:?} asm={:?}", span, s);
+                }
+                Some("asm-expr")
+            },
             Expr::CompoundLit { .. } => Some("compound-lit"),
             Expr::Call {
                 callee, args, ty, ..
@@ -7146,6 +7920,18 @@ pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
                     return Some("unsupported-unary-type");
                 }
                 if type_aggregate_value(&e.ty()) || type_aggregate_value(ty) {
+                    // `(void)struct_expr` is just a discarded value; the MIR
+                    // cast lowering already handles the void target.
+                    if matches!(ty, Type::Void) {
+                        return expr_bad(e);
+                    }
+                    if std::env::var_os("DCC_MIR_DIAG").is_some() {
+                        eprintln!(
+                            "MIRDIAG reject aggregate-unary op_ty={:?} operand_ty={:?}",
+                            ty,
+                            e.ty()
+                        );
+                    }
                     return Some("aggregate-unary");
                 }
                 expr_bad(e)
@@ -7315,6 +8101,9 @@ pub(crate) fn function_early_reject(f: &FuncDecl) -> Option<&'static str> {
         return Some("returns-twice");
     }
     if type_unsupported_leaf(&f.ret_ty) || type_aggregate_value(&f.ret_ty) {
+        if std::env::var_os("DCC_MIR_DIAG").is_some() {
+            eprintln!("MIRDIAG reject ret-type fn={} ty={:?}", f.name.name, f.ret_ty);
+        }
         return Some("ret-type");
     }
     for p in &f.params {
@@ -7323,15 +8112,15 @@ pub(crate) fn function_early_reject(f: &FuncDecl) -> Option<&'static str> {
             || (type_aggregate_value(pt) && mir_small_int_aggregate(pt).is_none())
             || matches!(pt, Type::Array(..))
         {
+            if std::env::var_os("DCC_MIR_DIAG").is_some() {
+                eprintln!("MIRDIAG reject param-type fn={} ty={:?}", f.name.name, pt);
+            }
             return Some("param-type");
         }
     }
     let body = f.body.as_ref()?;
     if let Some(reason) = body_first_reject(body) {
         return Some(reason);
-    }
-    if body_has_noreturn_call_stmt(body) {
-        return Some("noreturn-call-stmt");
     }
     None
 }
@@ -7370,85 +8159,92 @@ pub(crate) fn body_has_nested_loop_or_continue(b: &crate::ast::Block) -> bool {
     block(b, 0)
 }
 
-fn body_has_noreturn_call_stmt(b: &crate::ast::Block) -> bool {
-    use crate::ast::{BlockItem, Decl, Stmt};
-    fn block(b: &crate::ast::Block) -> bool {
-        b.items.iter().any(|it| match it {
-            BlockItem::Stmt(s) => stmt(s),
-            BlockItem::Decl(Decl::Var(v)) => v.init.as_ref().is_some_and(expr),
-            _ => false,
-        })
-    }
-    fn expr(e: &crate::ast::Expr) -> bool {
-        use crate::ast::Expr;
-        if crate::semantics::call_is_noreturn(e) {
-            return true;
-        }
-        match e {
-            Expr::Call { callee, args, .. } => expr(callee) || args.iter().any(expr),
-            Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } | Expr::Assign { l, r, .. } => {
-                expr(l) || expr(r)
+/// Remove unreachable statements following a statement-level noreturn call
+/// (`abort(); link_failure();`).  Labels are function-scoped and reset the
+/// dead state because a `goto` may legally jump into that code.
+pub(crate) fn prune_noreturn_dead_code(f: &mut FuncDecl) {
+    use crate::ast::{BlockItem, Stmt};
+    fn stmt_contains_label(stmt: &Stmt) -> bool {
+        match stmt {
+            Stmt::Label { .. } => true,
+            Stmt::Block { b, .. } => b.items.iter().any(item_contains_label),
+            Stmt::If { then_, else_, .. } => {
+                stmt_contains_label(then_) || else_.as_ref().is_some_and(|e| stmt_contains_label(e))
             },
-            Expr::Unary { e, .. }
-            | Expr::Cast { e, .. }
-            | Expr::Deref { e, .. }
-            | Expr::AddrOf { e, .. }
-            | Expr::Member { expr: e, .. }
-            | Expr::Real { e, .. }
-            | Expr::Imag { e, .. }
-            | Expr::PreInc { e, .. }
-            | Expr::PreDec { e, .. }
-            | Expr::PostInc { e, .. }
-            | Expr::PostDec { e, .. } => expr(e),
-            Expr::Index { arr, idx, .. } => expr(arr) || expr(idx),
-            Expr::Cond {
-                cond, then_, else_, ..
-            } => expr(cond) || expr(then_) || expr(else_),
+            Stmt::While { body, .. } | Stmt::Do { body, .. } => stmt_contains_label(body),
+            Stmt::For { body, .. } => stmt_contains_label(body),
+            Stmt::Switch { cases, prelude, .. } => {
+                prelude.iter().any(item_contains_label)
+                    || cases
+                        .iter()
+                        .any(|c| c.body.items.iter().any(item_contains_label))
+            },
+            Stmt::Invoke { call, .. } => stmt_contains_label(call),
             _ => false,
         }
     }
-    fn stmt(s: &Stmt) -> bool {
+    fn item_contains_label(it: &BlockItem) -> bool {
+        matches!(it, BlockItem::Stmt(s) if stmt_contains_label(s))
+    }
+    fn prune_block(b: &mut crate::ast::Block) {
+        let mut out = Vec::with_capacity(b.items.len());
+        let mut dead = false;
+        for mut it in std::mem::take(&mut b.items) {
+            if dead && !item_contains_label(&it) {
+                continue;
+            }
+            if dead {
+                dead = false;
+            }
+            prune_item(&mut it);
+            let is_noreturn_stmt = matches!(
+                &it,
+                BlockItem::Stmt(Stmt::Expr { e, .. })
+                    if crate::semantics::call_is_noreturn(e)
+            );
+            out.push(it);
+            if is_noreturn_stmt {
+                dead = true;
+            }
+        }
+        b.items = out;
+    }
+    fn prune_stmt(s: &mut Stmt) {
         match s {
-            Stmt::Expr { e, .. } => expr(e),
-            Stmt::Return { val: Some(e), .. } => expr(e),
-            Stmt::If {
-                cond, then_, else_, ..
-            } => expr(cond) || stmt(then_) || else_.as_ref().is_some_and(|e| stmt(e)),
-            Stmt::While { cond, body, .. } | Stmt::Do { cond, body, .. } => {
-                expr(cond) || stmt(body)
+            Stmt::Block { b, .. } => prune_block(b),
+            Stmt::If { then_, else_, .. } => {
+                prune_stmt(then_);
+                if let Some(e) = else_.as_mut() {
+                    prune_stmt(e);
+                }
             },
-            Stmt::For {
-                init,
-                cond,
-                step,
-                body,
+            Stmt::While { body, .. } | Stmt::Do { body, .. } | Stmt::For { body, .. } => {
+                prune_stmt(body)
+            },
+            Stmt::Label { stmt, .. } => prune_stmt(stmt),
+            Stmt::Switch { cases, prelude, .. } => {
+                for it in prelude.iter_mut() {
+                    prune_item(it);
+                }
+                for c in cases.iter_mut() {
+                    prune_block(&mut c.body);
+                }
+            },
+            Stmt::Expr {
+                e: crate::ast::Expr::StmtExpr { block, .. },
                 ..
-            } => {
-                init.as_ref().is_some_and(|i| stmt(i))
-                    || cond.as_ref().is_some_and(|e| expr(e))
-                    || step.as_ref().is_some_and(|e| expr(e))
-                    || stmt(body)
-            },
-            Stmt::Block { b, .. } => block(b),
-            Stmt::Label { stmt: inner, .. } => stmt(inner),
-            Stmt::Switch {
-                expr: cond,
-                cases,
-                prelude,
-                ..
-            } => {
-                expr(cond)
-                    || prelude.iter().any(|it| match it {
-                        BlockItem::Stmt(s) => stmt(s),
-                        _ => false,
-                    })
-                    || cases.iter().any(|c| block(&c.body))
-            },
-            Stmt::Invoke { call, .. } => stmt(call),
-            _ => false,
+            } => prune_block(block),
+            _ => {},
         }
     }
-    block(b)
+    fn prune_item(it: &mut BlockItem) {
+        if let BlockItem::Stmt(s) = it {
+            prune_stmt(s);
+        }
+    }
+    if let Some(body) = f.body.as_mut() {
+        prune_block(body);
+    }
 }
 
 /// Lower one SSA function to MIR.  Returns `None` when the function uses a

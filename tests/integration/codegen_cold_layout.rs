@@ -269,13 +269,17 @@ fn cold_outline_is_off_by_default() {
         }
         exit(s);",
     );
-    let plain: &[(&str, &str)] = &[("DCC_SSA_UNSTRUCT", "0")];
+    let plain: &[(&str, &str)] = &[("DCC_SSA_UNSTRUCT", "0"), ("DCC_MIR", "0")];
     let (o1, b1) = run_compile_object_env("cold-default-a", &src, "-O2", plain);
     let (o2, b2) = run_compile_object_env(
         "cold-default-b",
         &src,
         "-O2",
-        &[("DCC_SSA_UNSTRUCT", "0"), ("DCC_COLD_OUTLINE", "0")],
+        &[
+            ("DCC_SSA_UNSTRUCT", "0"),
+            ("DCC_COLD_OUTLINE", "0"),
+            ("DCC_MIR", "0"),
+        ],
     );
     assert!(o1.status.success() && o2.status.success(), "编译失败");
     assert_eq!(b1, b2, "默认位与显式关不一致 ⇒ 旋钮在默认路径上漏生效");
@@ -283,7 +287,11 @@ fn cold_outline_is_off_by_default() {
         "cold-default-c",
         &src,
         "-O2",
-        &[("DCC_SSA_UNSTRUCT", "0"), ("DCC_COLD_OUTLINE", "1")],
+        &[
+            ("DCC_SSA_UNSTRUCT", "0"),
+            ("DCC_COLD_OUTLINE", "1"),
+            ("DCC_MIR", "0"),
+        ],
     );
     assert_ne!(b1, b3, "旋钮开了产物却没变 ⇒ 冷格通道根本没接上");
 }

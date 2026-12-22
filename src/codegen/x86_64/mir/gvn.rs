@@ -493,6 +493,9 @@ fn float_alu_tag(op: FloatAluOp) -> u8 {
         FloatAluOp::Div => 3,
         FloatAluOp::And => 4,
         FloatAluOp::Xor => 5,
+        FloatAluOp::Sqrt => 6,
+        FloatAluOp::Min => 7,
+        FloatAluOp::Max => 8,
     }
 }
 
@@ -701,7 +704,9 @@ fn rename_uses_in_kind(kind: &mut MirInstKind, map: &mut dyn FnMut(&mut Reg)) {
         | FloatConst { .. }
         | Nop
         | Fence
+        | Trap { .. }
         | SetRdxSign { .. } => {},
+        Prefetch { base, .. } => r(base, map),
         Lea { base, index, .. } | Load { base, index, .. } => addr_core(base, index, map),
         Store {
             base, index, src, ..

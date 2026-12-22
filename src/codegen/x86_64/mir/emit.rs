@@ -917,6 +917,9 @@ fn emit_float_alu(cg: &mut Codegen, op: FloatAluOp, dst: Reg, src: Reg, width: u
         FloatAluOp::Div => 0x5E,
         FloatAluOp::And => 0x54,
         FloatAluOp::Xor => 0x57,
+        FloatAluOp::Sqrt => 0x51,
+        FloatAluOp::Min => 0x5D,
+        FloatAluOp::Max => 0x5F,
     };
     let mut out = Vec::new();
     match op {
@@ -971,6 +974,30 @@ fn emit_bswap(cg: &mut Codegen, dst: Reg, width: u8) {
 
 fn emit_fence(cg: &mut Codegen) {
     emit(cg, &[0x0F, 0xAE, 0xF0]);
+}
+
+fn emit_prefetch(cg: &mut Codegen, base: Reg, write: bool, locality: u8) {
+    let Some(d) = gp_of(base) else { return };
+    let mut out = Vec::new();
+    push_rex(&mut out, false, 0, 0, d, false);
+    if write {
+        // 0F 0D /1 = prefetchw
+        out.push(0x0F);
+        out.push(0x0D);
+        push_modrm_mem(&mut out, 1, d, None, 0);
+    } else {
+        // 0F 18 /0=n ta, /1=t0, /2=t1, /3=t2
+        let digit = match locality {
+            0 => 0,
+            1 => 3,
+            2 => 2,
+            _ => 1,
+        };
+        out.push(0x0F);
+        out.push(0x18);
+        push_modrm_mem(&mut out, digit, d, None, 0);
+    }
+    emit(cg, &out);
 }
 
 fn emit_bit_scan(cg: &mut Codegen, dst: Reg, width: u8, leading: bool) {
@@ -1045,7 +1072,8 @@ fn emit_float_abs(cg: &mut Codegen, dst: Reg, width: u8) {
 fn emit_float_round(cg: &mut Codegen, dst: Reg, width: u8, mode: u8) {
     let Some(d) = xmm_of(dst) else { return };
     let mut out = Vec::new();
-    out.push(if width == 4 { 0xF3 } else { 0xF2 });
+    // roundsd/roundss: 66 [REX.R] 0F 3A 0B/0A /r imm8
+    out.push(0x66);
     if d >= 8 {
         out.push(0x44);
     }
@@ -1940,6 +1968,18 @@ fn emit_function_body(
             },
         }
     }
+    if mir.is_noreturn
+        && !mir
+            .blocks
+            .iter()
+            .any(|b| matches!(b.term, MirTerm::Ret { .. } | MirTerm::Unreachable))
+    {
+        // Legacy fallthrough trap block for a noreturn function whose body
+        // ends in an infinite loop (jmp self).  Unreachable at runtime, but
+        // the ud2/ret shape is part of the function's CFI/ABI contract.
+        emit_ud2(cg);
+        emit_ret(cg);
+    }
     prologue_end
 }
 
@@ -2104,6 +2144,18 @@ fn emit_inst(
         FloatNeg { dst, width } => emit_float_neg(cg, *dst, *width),
         Bswap { dst, width } => emit_bswap(cg, *dst, *width),
         Fence => emit_fence(cg),
+        Prefetch {
+            base,
+            write,
+            locality,
+        } => emit_prefetch(cg, *base, *write, *locality),
+        Trap { int3 } => {
+            if *int3 {
+                emit(cg, &[0xCC]);
+            } else {
+                emit_ud2(cg);
+            }
+        },
         BitScan {
             leading,
             dst,
@@ -2936,6 +2988,7 @@ pub(crate) fn try_emit_function(
     let t = std::time::Instant::now();
     let mut cf = f.clone();
     strip_auto_homes(&mut cf);
+    lower::prune_noreturn_dead_code(&mut cf);
     if !lower::rewrite_static_locals(&mut cf, &sigs) {
         mir_bail!("static-local-init");
     }
