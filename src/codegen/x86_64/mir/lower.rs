@@ -6288,6 +6288,353 @@ impl<'a> Lowerer<'a> {
         Some(())
     }
 
+    fn lower_va_arg_aggregate(
+        &mut self,
+        dst_addr: Reg,
+        ap: &Operand,
+        ty: &Type,
+        span: &Span,
+    ) -> Option<()> {
+        let size = ty.size() as i64;
+        if size <= 0 {
+            return Some(());
+        }
+        let classes = crate::codegen::x86_64::Codegen::abi_classes(ty);
+        if classes.is_empty() {
+            return None;
+        }
+        let force_mem = classes.len() > 2
+            || classes.iter().any(|c| {
+                !matches!(
+                    c,
+                    AbiClass::Integer | AbiClass::Sse | AbiClass::SseUp | AbiClass::NoClass
+                )
+            });
+        let gp_need = classes.iter().filter(|c| **c == AbiClass::Integer).count();
+        let fp_need = classes.iter().filter(|c| **c == AbiClass::Sse).count();
+        let ap_addr = self.operand_as_address(ap, span)?;
+        let gp_off = self.tmp_reg(RegClass::Gp, 4);
+        self.emit(
+            MirInstKind::Load {
+                dst: gp_off,
+                base: ap_addr,
+                index: None,
+                disp: 0,
+                width: 4,
+                signed: false,
+            },
+            span,
+        );
+        let fp_off = self.tmp_reg(RegClass::Gp, 4);
+        self.emit(
+            MirInstKind::Load {
+                dst: fp_off,
+                base: ap_addr,
+                index: None,
+                disp: 4,
+                width: 4,
+                signed: false,
+            },
+            span,
+        );
+        let cond = self.tmp_reg(RegClass::Gp, 4);
+        if force_mem {
+            self.emit(
+                MirInstKind::Mov {
+                    dst: cond,
+                    src: Value::Imm(0),
+                    width: 4,
+                },
+                span,
+            );
+        } else {
+            let gp_ok = self.tmp_reg(RegClass::Gp, 4);
+            self.emit(
+                MirInstKind::CmpSet {
+                    dst: gp_ok,
+                    lhs: Value::Reg(gp_off),
+                    rhs: Value::Imm(48 - 8 * gp_need as i64),
+                    width: 4,
+                    signed: false,
+                    is_float: false,
+                    cc: Cc::Le,
+                },
+                span,
+            );
+            let fp_ok = self.tmp_reg(RegClass::Gp, 4);
+            self.emit(
+                MirInstKind::CmpSet {
+                    dst: fp_ok,
+                    lhs: Value::Reg(fp_off),
+                    rhs: Value::Imm(176 - 16 * fp_need as i64),
+                    width: 4,
+                    signed: false,
+                    is_float: false,
+                    cc: Cc::Le,
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Mov {
+                    dst: cond,
+                    src: Value::Reg(gp_ok),
+                    width: 4,
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Alu {
+                    op: AluOp::And,
+                    dst: cond,
+                    src: Value::Reg(fp_ok),
+                    width: 4,
+                },
+                span,
+            );
+        }
+        let u32sc = Scalar {
+            is_bool: false,
+            is_float: false,
+            width: 4,
+            signed: false,
+        };
+        let u64sc = Scalar {
+            is_bool: false,
+            is_float: false,
+            width: 8,
+            signed: false,
+        };
+        let gp64 = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Convert {
+                dst: gp64,
+                src: Value::Reg(gp_off),
+                from: u32sc.cvt(),
+                to: u64sc.cvt(),
+            },
+            span,
+        );
+        let fp64 = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Convert {
+                dst: fp64,
+                src: Value::Reg(fp_off),
+                from: u32sc.cvt(),
+                to: u64sc.cvt(),
+            },
+            span,
+        );
+        let regsave = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Load {
+                dst: regsave,
+                base: ap_addr,
+                index: None,
+                disp: 16,
+                width: 8,
+                signed: false,
+            },
+            span,
+        );
+        let ovf_raw = self.tmp_reg(RegClass::Gp, 8);
+        self.emit(
+            MirInstKind::Load {
+                dst: ovf_raw,
+                base: ap_addr,
+                index: None,
+                disp: 8,
+                width: 8,
+                signed: false,
+            },
+            span,
+        );
+        let align = ty.align().max(8) as i64;
+        let aligned_ovf = if align > 8 {
+            let raw = self.add_reg_values(ovf_raw, Value::Imm(align - 1), span);
+            let r = self.tmp_reg(RegClass::Gp, 8);
+            self.emit(
+                MirInstKind::Mov {
+                    dst: r,
+                    src: Value::Reg(raw),
+                    width: 8,
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Alu {
+                    op: AluOp::And,
+                    dst: r,
+                    src: Value::Imm(-align),
+                    width: 8,
+                },
+                span,
+            );
+            r
+        } else {
+            ovf_raw
+        };
+        let mut gp_used = 0usize;
+        let mut fp_used = 0usize;
+        let mut last_sse_slot = 0usize;
+        for (k, class) in classes.iter().enumerate() {
+            let disp = (k as i64) * 8;
+            let rem = (size - disp).clamp(0, 8);
+            if rem <= 0 || *class == AbiClass::NoClass {
+                continue;
+            }
+            let ovf_src = self.add_reg_values(aligned_ovf, Value::Imm(disp), span);
+            let src = if force_mem {
+                ovf_src
+            } else {
+                let reg_src = match class {
+                    AbiClass::Integer => {
+                        let base = self.add_reg_values(regsave, Value::Reg(gp64), span);
+                        let r = self.add_reg_values(base, Value::Imm((gp_used as i64) * 8), span);
+                        gp_used += 1;
+                        r
+                    },
+                    AbiClass::Sse => {
+                        let slot = fp_used;
+                        fp_used += 1;
+                        last_sse_slot = slot;
+                        let base = self.add_reg_values(regsave, Value::Reg(fp64), span);
+                        self.add_reg_values(base, Value::Imm((slot as i64) * 16), span)
+                    },
+                    AbiClass::SseUp => {
+                        let base = self.add_reg_values(regsave, Value::Reg(fp64), span);
+                        self.add_reg_values(base, Value::Imm((last_sse_slot as i64) * 16 + 8), span)
+                    },
+                    _ => return None,
+                };
+                let sel = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::Select {
+                        dst: sel,
+                        cond,
+                        then_: Value::Reg(reg_src),
+                        else_: Value::Reg(ovf_src),
+                    },
+                    span,
+                );
+                sel
+            };
+            self.copy_aggregate_between(dst_addr, disp, src, 0, rem, span);
+        }
+        let step = ((size + 7) / 8) * 8;
+        if force_mem {
+            let new_ovf = self.add_reg_values(aligned_ovf, Value::Imm(step), span);
+            self.emit(
+                MirInstKind::Store {
+                    base: ap_addr,
+                    index: None,
+                    disp: 8,
+                    src: Value::Reg(new_ovf),
+                    width: 8,
+                },
+                span,
+            );
+        } else {
+            let gp_inc = self.tmp_reg(RegClass::Gp, 4);
+            self.emit(
+                MirInstKind::Mov {
+                    dst: gp_inc,
+                    src: Value::Reg(gp_off),
+                    width: 4,
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Alu {
+                    op: AluOp::Add,
+                    dst: gp_inc,
+                    src: Value::Imm((gp_need * 8) as i64),
+                    width: 4,
+                },
+                span,
+            );
+            let gp_new = self.tmp_reg(RegClass::Gp, 4);
+            self.emit(
+                MirInstKind::Select {
+                    dst: gp_new,
+                    cond,
+                    then_: Value::Reg(gp_inc),
+                    else_: Value::Reg(gp_off),
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Store {
+                    base: ap_addr,
+                    index: None,
+                    disp: 0,
+                    src: Value::Reg(gp_new),
+                    width: 4,
+                },
+                span,
+            );
+            let fp_inc = self.tmp_reg(RegClass::Gp, 4);
+            self.emit(
+                MirInstKind::Mov {
+                    dst: fp_inc,
+                    src: Value::Reg(fp_off),
+                    width: 4,
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Alu {
+                    op: AluOp::Add,
+                    dst: fp_inc,
+                    src: Value::Imm((fp_need * 16) as i64),
+                    width: 4,
+                },
+                span,
+            );
+            let fp_new = self.tmp_reg(RegClass::Gp, 4);
+            self.emit(
+                MirInstKind::Select {
+                    dst: fp_new,
+                    cond,
+                    then_: Value::Reg(fp_inc),
+                    else_: Value::Reg(fp_off),
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Store {
+                    base: ap_addr,
+                    index: None,
+                    disp: 4,
+                    src: Value::Reg(fp_new),
+                    width: 4,
+                },
+                span,
+            );
+            let ovf_inc = self.add_reg_values(aligned_ovf, Value::Imm(step), span);
+            let ovf_new = self.tmp_reg(RegClass::Gp, 8);
+            self.emit(
+                MirInstKind::Select {
+                    dst: ovf_new,
+                    cond,
+                    then_: Value::Reg(ovf_raw),
+                    else_: Value::Reg(ovf_inc),
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Store {
+                    base: ap_addr,
+                    index: None,
+                    disp: 8,
+                    src: Value::Reg(ovf_new),
+                    width: 8,
+                },
+                span,
+            );
+        }
+        Some(())
+    }
+
     fn lower_call(
         &mut self,
         dst: Option<Reg>,
@@ -7260,8 +7607,10 @@ impl<'a> Lowerer<'a> {
                     return Some(());
                 }
                 if is_128_ty(ty) {
-                    if bits.is_some() {
-                        return None;
+                    if let Some((bit_off, bw, _unit)) = bits {
+                        if bit_off != 0 || bw != 128 {
+                            return None;
+                        }
                     }
                     let (lo, hi) = self.load_u128_from_addr(base, disp, span);
                     self.write_u128_slot(dest, ty, lo, hi, span)?;
@@ -7379,8 +7728,10 @@ impl<'a> Lowerer<'a> {
                     return Some(());
                 }
                 if is_128_ty(ty) {
-                    if bits.is_some() {
-                        return None;
+                    if let Some((bit_off, bw, _unit)) = bits {
+                        if bit_off != 0 || bw != 128 {
+                            return None;
+                        }
                     }
                     let (lo, hi) = self.read_u128_operand(src, span)?;
                     self.store_u128_to_addr(base, disp, lo, hi, span);
@@ -7687,6 +8038,11 @@ impl<'a> Lowerer<'a> {
             },
             InstKind::VaArg { ap, ty } => {
                 let dest = inst.dest.as_ref()?;
+                if aggregate_ty(ty) {
+                    let slot = self.local_slot_for_ty(&dest.base, &dest.ty)?;
+                    let dst_addr = self.frame_addr(slot, span);
+                    return self.lower_va_arg_aggregate(dst_addr, ap, ty, span);
+                }
                 if is_128_ty(ty) {
                     let slot = self.local_slot_for_ty(&dest.base, &dest.ty)?;
                     let dst_addr = self.frame_addr(slot, span);

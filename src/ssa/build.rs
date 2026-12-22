@@ -2040,9 +2040,11 @@ impl Builder {
                 let result_ty = if matches!(op, BinOp::Add | BinOp::Sub) {
                     let lt = l.ty();
                     let rt = r.ty();
+                    let lt_int = lt.is_int() || matches!(lt, Type::Enum(..));
+                    let rt_int = rt.is_int() || matches!(rt, Type::Enum(..));
                     match (&lt, &rt) {
-                        (Type::Array(elem, _), _) if rt.is_int() => Type::Ptr(elem.clone()),
-                        (_, Type::Array(elem, _)) if *op == BinOp::Add && lt.is_int() => {
+                        (Type::Array(elem, _), _) if rt_int => Type::Ptr(elem.clone()),
+                        (_, Type::Array(elem, _)) if *op == BinOp::Add && lt_int => {
                             Type::Ptr(elem.clone())
                         },
                         _ => ty.clone(),
