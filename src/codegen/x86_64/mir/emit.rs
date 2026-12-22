@@ -4128,6 +4128,10 @@ pub(crate) fn prepare_tu(cg: &mut Codegen, prog: &Program) {
 /// Attempt to compile `f` through the MIR pipeline.  Returns `false` without
 /// emitting any bytes if lowering/selection/RA/preparation declined the
 /// function, so the legacy AST emitter can handle it unchanged.
+///
+/// If the function is rejected by the MIR pipeline (as opposed to being
+/// explicitly disabled at the current opt level), a diagnostic is emitted
+/// when `DCC_MIR_DIAG` is set, so the fallback is no longer "silent".
 pub(crate) fn try_emit_function(
     cg: &mut Codegen,
     f: &FuncDecl,
@@ -4139,12 +4143,21 @@ pub(crate) fn try_emit_function(
         return false;
     }
     if !mir_fn_filter(&f.name.name) {
+        // Function not in MIR subset - MIR pipeline rejected it.
+        // Emit diagnostic if DCC_MIR_DIAG is set, then fall back silently.
+        if std::env::var_os("DCC_MIR_DIAG").is_some() {
+            eprintln!("MIRDIAG fallback fn={} reason=not-in-mir-subset", f.name.name);
+        }
         return false;
     }
     if cg.mir_tu_eligible.is_none() || cg.mir_program_sigs.is_none() {
         prepare_tu(cg, prog);
     }
     if cg.mir_tu_eligible != Some(true) {
+        // TU not eligible for MIR pipeline - fallback to legacy emitter.
+        if std::env::var_os("DCC_MIR_DIAG").is_some() {
+            eprintln!("MIRDIAG fallback fn={} reason=tu-not-eligible", f.name.name);
+        }
         return false;
     }
     let sigs = cg
@@ -4169,6 +4182,14 @@ pub(crate) fn try_emit_function(
                     f.name.name,
                     $stage,
                     t_start.elapsed().as_micros()
+                );
+            }
+            if std::env::var_os("DCC_MIR_DIAG").is_some() {
+                eprintln!(
+                    "MIRDIAG fn={} ok=0 reason={} stage={}",
+                    f.name.name,
+                    $stage,
+                    stringify!($stage)
                 );
             }
             return false;
