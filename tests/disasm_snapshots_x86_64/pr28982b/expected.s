@@ -698,7 +698,6 @@ movslq %edx,%rcx
 lea (%rax,%rcx,4),%rsi
 lea 0x0(%rip),%rax
 mov %rsi,(%rax,%rcx,8)
-mov (%rax,%rcx,8),%rax
 lea 0x0(%rip),%rax
 mov %edx,(%rax,%rcx,4)
 movslq (%rax,%rcx,4),%rax

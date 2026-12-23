@@ -1,8 +1,6 @@
 sum_pair:
 sub $0x18,%rsp
-mov %rdi,%rcx
-mov %rsi,%rax
-lea (%rcx,%rax,1),%rax
+lea (%rdi,%rsi,1),%rax
 add $0x18,%rsp
 ret
 <nop padding>
@@ -18,12 +16,10 @@ ret
 <nop padding>
 make_pair:
 sub $0x18,%rsp
-lea (%rsp),%rcx
-mov %rdi,(%rcx)
-mov (%rcx),%rax
-mov %rsi,0x8(%rcx)
-mov 0x8(%rcx),%rax
-mov %rcx,%r10
+lea (%rsp),%rax
+mov %rdi,(%rax)
+mov %rsi,0x8(%rax)
+mov %rax,%r10
 mov (%r10),%rax
 mov 0x8(%r10),%rdx
 add $0x18,%rsp

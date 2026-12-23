@@ -1,29 +1,10 @@
 frame_probe:
 sub $0x58,%rsp
-mov %rbx,0x48(%rsp)
-mov %rsi,%r11
-mov %rdx,%rsi
-mov %r8,%rbx
-mov %rdi,0x8(%rsp)
-mov %rdi,%rax
-mov %r11,0x10(%rsp)
-mov %r11,%rax
-mov %rsi,0x18(%rsp)
-mov %rsi,%rax
-mov %rcx,0x20(%rsp)
-mov %rcx,%rax
-mov %rbx,0x28(%rsp)
-mov %rbx,%rax
-mov %r9,0x30(%rsp)
-mov %r9,%rax
-lea (%rdi,%r11,1),%rax
-mov %rax,0x38(%rsp)
-lea (%rsi,%rcx,1),%rax
-mov %rax,0x40(%rsp)
-mov %rdi,%rcx
-mov 0x38(%rsp),%rax
-lea (%rcx,%rax,1),%rax
-sub 0x20(%rsp),%rax
-mov 0x48(%rsp),%rbx
+mov %rbp,0x48(%rsp)
+lea (%rdi,%rsi,1),%rsi
+lea (%rdx,%rcx,1),%rax
+lea (%rdi,%rsi,1),%rax
+sub %rcx,%rax
+mov 0x48(%rsp),%rbp
 add $0x58,%rsp
 ret

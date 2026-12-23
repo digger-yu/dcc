@@ -2678,11 +2678,37 @@ fn fuse_spill_load_pair(
                 width: *width,
             })
         },
+        MirInstKind::Mov {
+            dst,
+            src: Value::Reg(sp),
+            width,
+        } if *sp == tmp_reg
+            && *dst != tmp_reg
+            && *width == stored_width
+            && matches!(*width, 1 | 2 | 4 | 8) =>
+        {
+            let mem = make_mem(*width)?;
+            Some(MirInstKind::Load {
+                dst: *dst,
+                base: mem.base,
+                index: mem.index,
+                disp: mem.disp,
+                width: mem.width,
+                signed: mem.signed,
+                volatile: false,
+            })
+        },
         _ => None,
     }
 }
 
 /// Fuse post-RA spill reloads into their single consumer instruction.
+///
+/// The fast path handles an adjacent reload/consumer pair.  A reload is also
+/// folded when it is separated from its only use by instructions that neither
+/// touch the temporary nor store back to the reloaded spill slot, so argument
+/// setup moves and address computations between the reload and the ALU/compare
+/// instruction do not force a stack read.
 fn fuse_spill_loads(mir: &mut MirFunction, spill_offsets: &[i64], frame_base: Reg) {
     if !mir.blocks.iter().any(|b| {
         b.insts
@@ -2693,31 +2719,78 @@ fn fuse_spill_loads(mir: &mut MirFunction, spill_offsets: &[i64], frame_base: Re
     }
     let after = phys_live_after(mir);
     for bid in 0..mir.blocks.len() {
-        let old = std::mem::take(&mut mir.blocks[bid].insts);
-        let mut out: Vec<MirInst> = Vec::with_capacity(old.len());
-        let mut i = 0usize;
-        while i < old.len() {
-            if i + 1 < old.len() {
-                let dead_after_next = after[bid].get(i + 1).copied().unwrap_or(u64::MAX);
-                if let Some(kind) = fuse_spill_load_pair(
-                    &old[i],
-                    &old[i + 1],
-                    dead_after_next,
-                    spill_offsets,
-                    frame_base,
-                ) {
-                    let mut consumer = old[i + 1].clone();
-                    consumer.kind = kind;
-                    consumer.remat = None;
-                    out.push(consumer);
-                    i += 2;
+        let mut old = std::mem::take(&mut mir.blocks[bid].insts);
+        let len = old.len();
+        for i in 0..len {
+            let (tmp, slot) = match &old[i].kind {
+                MirInstKind::SpillLoad {
+                    dst: Reg::Phys(tmp),
+                    slot,
+                    ..
+                } if tmp.class == RegClass::Gp && tmp.num != 4 && tmp.num != 13 => (*tmp, *slot),
+                _ => continue,
+            };
+            let tmp_reg = Reg::Phys(tmp);
+            let tmp_bit = phys_reg_bit(tmp_reg).unwrap_or(0);
+            let fb_bit = phys_reg_bit(frame_base).unwrap_or(0);
+            let mut j = i + 1;
+            while j < len {
+                if matches!(old[j].kind, MirInstKind::Nop) {
+                    j += 1;
                     continue;
                 }
+                if old[j].call_group.is_some()
+                    || matches!(
+                        old[j].kind,
+                        MirInstKind::Call { .. }
+                            | MirInstKind::CallRaw { .. }
+                            | MirInstKind::InlineAsm(_)
+                            | MirInstKind::StoreOutgoing { .. }
+                    )
+                {
+                    break;
+                }
+                if matches!(
+                    old[j].kind,
+                    MirInstKind::SpillStore { slot: ss, .. } if ss == slot
+                ) {
+                    break;
+                }
+                let (uses, defs) = super::regalloc::inst_uses_defs_kind(&old[j].kind);
+                let uses_tmp = uses.iter().filter(|&&r| r == tmp_reg).count();
+                let defs_tmp = defs.contains(&tmp_reg);
+                if uses_tmp > 0 {
+                    if uses_tmp != 1 || defs_tmp {
+                        break;
+                    }
+                    let dead_after = after[bid].get(j).copied().unwrap_or(0);
+                    if dead_after & tmp_bit != 0 {
+                        break;
+                    }
+                    if let Some(kind) = fuse_spill_load_pair(
+                        &old[i],
+                        &old[j],
+                        dead_after,
+                        spill_offsets,
+                        frame_base,
+                    ) {
+                        old[i].kind = MirInstKind::Nop;
+                        old[i].remat = None;
+                        old[j].kind = kind;
+                        old[j].remat = None;
+                    }
+                    break;
+                }
+                if defs_tmp
+                    || (fb_bit != 0 && defs.iter().any(|&r| phys_reg_bit(r) == Some(fb_bit)))
+                {
+                    break;
+                }
+                j += 1;
             }
-            out.push(old[i].clone());
-            i += 1;
         }
-        mir.blocks[bid].insts = out;
+        old.retain(|inst| !matches!(inst.kind, MirInstKind::Nop));
+        mir.blocks[bid].insts = old;
     }
 }
 
@@ -3274,6 +3347,258 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
     }
 }
 
+/// Remove spill reloads whose destination is dead immediately after the
+/// instruction.  Window save/restore pairs around consecutive call groups can
+/// leave a restore that is overwritten by the next call's clobber or reload
+/// before any use; dropping it coalesces the save/restore window to the first
+/// save and last restore without touching live spill traffic.
+fn remove_dead_spill_loads(mir: &mut MirFunction) {
+    if !mir.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i.kind, MirInstKind::SpillLoad { .. }))
+    }) {
+        return;
+    }
+    let after = phys_live_after(mir);
+    for bid in 0..mir.blocks.len() {
+        let len = mir.blocks[bid].insts.len();
+        for i in 0..len {
+            let dead = match mir.blocks[bid].insts[i].kind {
+                MirInstKind::SpillLoad {
+                    dst: Reg::Phys(p), ..
+                } => {
+                    let Some(bit) = phys_reg_bit(Reg::Phys(p)) else {
+                        continue;
+                    };
+                    after[bid].get(i).copied().unwrap_or(u64::MAX) & bit == 0
+                },
+                _ => false,
+            };
+            if dead {
+                mir.blocks[bid].insts[i].kind = MirInstKind::Nop;
+                mir.blocks[bid].insts[i].remat = None;
+            }
+        }
+        mir.blocks[bid]
+            .insts
+            .retain(|inst| !matches!(inst.kind, MirInstKind::Nop));
+    }
+}
+
+/// Reuse recently loaded spill values inside a basic block.
+///
+/// `rewrite_spills` inserts a fresh `SpillLoad` before every use of a spilled
+/// vreg, so two adjacent instructions reading the same spilled value reload
+/// it twice.  Track (slot, shape) -> physical register facts with invalidation
+/// on definitions, calls and inline asm, and replace duplicate loads with a
+/// register move (or drop them entirely when the destination is the holder).
+/// Only GP registers and exact width/signedness shapes are tracked; a 64-bit
+/// store from a GP register can also feed later 64-bit loads, and an unsigned
+/// 32-bit store feeds only unsigned 32-bit loads.
+fn reuse_spill_loads(mir: &mut MirFunction) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Fact {
+        reg: PhysReg,
+        exact_load_shape: bool,
+    }
+    type State = HashMap<(u32, u8, bool), Fact>;
+    fn key(slot: u32, width: u8, signed: bool) -> (u32, u8, bool) {
+        (slot, width, if width == 8 { false } else { signed })
+    }
+    fn implicit_scratch(p: PhysReg) -> bool {
+        p.class == RegClass::Gp && matches!(p.num, 4 | 10 | 11)
+    }
+    fn kill_reg(state: &mut State, reg: PhysReg) {
+        state.retain(|_, f| f.reg != reg);
+    }
+    fn merge(into: &mut State, other: &State) {
+        into.retain(|k, v| other.get(k) == Some(v));
+    }
+    // Transfer function for one instruction.  `used` is true when a SpillLoad
+    // was matched against an already-known fact; its post-state is identical
+    // whether the load is rewritten or kept.
+    fn transfer(kind: &MirInstKind, state: &mut State) {
+        match kind {
+            MirInstKind::SpillStore { slot, src, width } => {
+                state.retain(|&(s, _, _), _| s != *slot);
+                if let Value::Reg(Reg::Phys(p)) = src {
+                    if p.class == RegClass::Gp && !implicit_scratch(*p) {
+                        if *width == 8 {
+                            state.insert(
+                                key(*slot, 8, false),
+                                Fact {
+                                    reg: *p,
+                                    exact_load_shape: true,
+                                },
+                            );
+                        } else if *width == 4 {
+                            state.insert(
+                                key(*slot, 4, false),
+                                Fact {
+                                    reg: *p,
+                                    exact_load_shape: false,
+                                },
+                            );
+                        }
+                    }
+                }
+                return;
+            },
+            MirInstKind::SpillLoad {
+                dst: Reg::Phys(dp),
+                slot,
+                width,
+                signed,
+            } if dp.class == RegClass::Gp && matches!(*width, 1 | 2 | 4 | 8) => {
+                kill_reg(state, *dp);
+                if !implicit_scratch(*dp) {
+                    state.insert(
+                        key(*slot, *width, *signed),
+                        Fact {
+                            reg: *dp,
+                            exact_load_shape: true,
+                        },
+                    );
+                }
+                return;
+            },
+            MirInstKind::InlineAsm(_) => {
+                state.clear();
+                return;
+            },
+            _ => {},
+        }
+        if matches!(kind, MirInstKind::Call { .. } | MirInstKind::CallRaw { .. }) {
+            state.retain(|_, f| !is_caller_saved_phys(f.reg));
+        }
+        let (_uses, defs) = super::regalloc::inst_uses_defs_kind(kind);
+        for r in defs {
+            if let Reg::Phys(p) = r {
+                kill_reg(state, p);
+            }
+        }
+    }
+
+    // Forward must-availability of spill values over the CFG.  `None` is the
+    // optimistic top value; entry starts from empty facts, and a block with
+    // predecessors receives the intersection of their exit facts.
+    let nblocks = mir.blocks.len();
+    let mut block_in: Vec<Option<State>> = vec![None; nblocks];
+    if (mir.entry as usize) < nblocks {
+        block_in[mir.entry as usize] = Some(State::new());
+    }
+    let mut rounds = 0usize;
+    loop {
+        let mut changed = false;
+        for bid in 0..nblocks {
+            let Some(entry) = block_in[bid].clone() else {
+                continue;
+            };
+            let mut out = entry;
+            for inst in &mir.blocks[bid].insts {
+                transfer(&inst.kind, &mut out);
+            }
+            for succ in mir.succs(bid as u32) {
+                let si = succ as usize;
+                let merged = match block_in.get(si) {
+                    Some(Some(cur)) => {
+                        let mut m = cur.clone();
+                        merge(&mut m, &out);
+                        m
+                    },
+                    _ => out.clone(),
+                };
+                if block_in.get(si) != Some(&Some(merged.clone())) {
+                    if let Some(slot) = block_in.get_mut(si) {
+                        *slot = Some(merged);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+        rounds += 1;
+        if rounds >= 64 {
+            // Bail out without rewriting if the analysis did not converge.
+            return;
+        }
+    }
+
+    for bid in 0..nblocks {
+        let Some(mut state) = block_in[bid].clone() else {
+            continue;
+        };
+        let old = std::mem::take(&mut mir.blocks[bid].insts);
+        let mut out: Vec<MirInst> = Vec::with_capacity(old.len());
+        for mut inst in old {
+            let orig_kind = inst.kind.clone();
+            let mut rewrite: Option<Option<MirInstKind>> = None;
+            if let MirInstKind::SpillStore {
+                slot,
+                src: Value::Reg(Reg::Phys(p)),
+                width,
+            } = &inst.kind
+            {
+                if p.class == RegClass::Gp {
+                    let redundant = match *width {
+                        8 => state
+                            .get(&key(*slot, 8, false))
+                            .is_some_and(|f| f.reg == *p && f.exact_load_shape),
+                        4 => state
+                            .get(&key(*slot, 4, false))
+                            .is_some_and(|f| f.reg == *p),
+                        _ => false,
+                    };
+                    if redundant {
+                        rewrite = Some(None);
+                    }
+                }
+            }
+            if let MirInstKind::SpillLoad {
+                dst: Reg::Phys(dp),
+                slot,
+                width,
+                signed,
+            } = &inst.kind
+            {
+                if dp.class == RegClass::Gp && matches!(*width, 1 | 2 | 4 | 8) {
+                    let k = key(*slot, *width, *signed);
+                    if let Some(f) = state.get(&k).copied() {
+                        if f.exact_load_shape {
+                            if *dp == f.reg {
+                                rewrite = Some(None);
+                            } else {
+                                rewrite = Some(Some(MirInstKind::Mov {
+                                    dst: Reg::Phys(*dp),
+                                    src: Value::Reg(Reg::Phys(f.reg)),
+                                    width: 8,
+                                }));
+                            }
+                        } else if *width == 4 && !*signed && *dp != f.reg {
+                            rewrite = Some(Some(MirInstKind::Mov {
+                                dst: Reg::Phys(*dp),
+                                src: Value::Reg(Reg::Phys(f.reg)),
+                                width: 4,
+                            }));
+                        }
+                    }
+                }
+            }
+            match rewrite {
+                Some(None) => inst.kind = MirInstKind::Nop,
+                Some(Some(kind)) => inst.kind = kind,
+                None => {},
+            }
+            transfer(&orig_kind, &mut state);
+            out.push(inst);
+        }
+        mir.blocks[bid].insts = out;
+    }
+}
+
 /// Forward stores to private frame slots into subsequent loads in the same
 /// block and drop stores to local slots that are never read or escaped.
 /// This mostly cleans up local temporaries created by inlined memcpy/memset
@@ -3739,6 +4064,8 @@ pub(crate) fn prepare(
         }
         return None;
     }
+    remove_dead_spill_loads(mir);
+    reuse_spill_loads(mir);
     strip_redundant_converts(mir);
     strip_post_ra_noops(mir);
     // Run copy propagation before the callee-saved register set is collected:
@@ -4582,5 +4909,79 @@ mod copy_prop_tests {
             "spill load not fused: {:?}",
             f.blocks[0].insts
         );
+    }
+    #[test]
+    fn spill_store_forwards_to_load_and_drops_redundant_save() {
+        let r8 = Reg::Phys(PhysReg::gp(8));
+        let r9 = Reg::Phys(PhysReg::gp(9));
+        let mut f = func(vec![block(
+            0,
+            vec![
+                MirInstKind::SpillStore {
+                    slot: 0,
+                    src: Value::Reg(r8),
+                    width: 8,
+                },
+                MirInstKind::SpillLoad {
+                    dst: r9,
+                    slot: 0,
+                    width: 8,
+                    signed: false,
+                },
+                MirInstKind::SpillStore {
+                    slot: 0,
+                    src: Value::Reg(r9),
+                    width: 8,
+                },
+            ],
+            MirTerm::Ret {
+                val: Some(Value::Reg(r9)),
+                ret_ty: Type::Int,
+            },
+        )]);
+        reuse_spill_loads(&mut f);
+        let live: Vec<&MirInst> = f.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| !matches!(i.kind, MirInstKind::Nop))
+            .collect();
+        assert_eq!(live.len(), 2, "duplicate spill save/load should collapse");
+        assert!(matches!(
+            live[1].kind,
+            MirInstKind::Mov {
+                dst,
+                src: Value::Reg(s),
+                width: 8,
+            } if dst == r9 && s == r8
+        ));
+    }
+
+    #[test]
+    fn dead_spill_load_is_removed() {
+        let r9 = Reg::Phys(PhysReg::gp(9));
+        let mut f = func(vec![block(
+            0,
+            vec![
+                MirInstKind::SpillLoad {
+                    dst: r9,
+                    slot: 0,
+                    width: 8,
+                    signed: false,
+                },
+                MirInstKind::SpillLoad {
+                    dst: r9,
+                    slot: 1,
+                    width: 8,
+                    signed: false,
+                },
+            ],
+            MirTerm::Ret {
+                val: Some(Value::Reg(r9)),
+                ret_ty: Type::Int,
+            },
+        )]);
+        remove_dead_spill_loads(&mut f);
+        assert_eq!(f.blocks[0].insts.len(), 1);
+        assert!(matches!(f.blocks[0].insts[0].kind, MirInstKind::SpillLoad { slot: 1, .. }));
     }
 }

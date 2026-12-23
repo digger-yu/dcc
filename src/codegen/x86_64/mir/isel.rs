@@ -43,6 +43,7 @@ pub(crate) fn select(mir: &mut MirFunction, _frame_pointer: bool) {
     cfgopt::optimize(mir);
     cleanup_machine(mir);
     cfgopt::cleanup_cfg(mir);
+    fuse_address_ops(mir);
     fuse_memory_ops(mir);
     strip_redundant_converts_pre_ra(mir);
     mark_branch_only_cmps(mir);
@@ -204,6 +205,136 @@ fn cleanup_machine(mir: &mut MirFunction) {
                 .all(|d| d.virt().is_some() && uses2.get(d).copied().unwrap_or(0) == 0)
         });
         bb.insts = insts;
+    }
+}
+
+/// Fold a single-use `Lea` into the addressing mode of its consuming memory
+/// operation (`Load`, `Store`, `Lea`, or a fused memory-form ALU/compare).
+fn fold_mem_use_lea(
+    inst: &mut MirInst,
+    prev: Reg,
+    base: Reg,
+    index: Option<(Reg, u8)>,
+    off: i64,
+) -> bool {
+    let fits = |d: i64| d >= i32::MIN as i64 && d <= i32::MAX as i64;
+    let ok_index = match index {
+        None => true,
+        Some((r, scale)) => matches!(scale, 1 | 2 | 4 | 8) && r != prev,
+    };
+    if !ok_index {
+        return false;
+    }
+    match &mut inst.kind {
+        MirInstKind::Load {
+            base: b,
+            index: idx,
+            disp,
+            ..
+        }
+        | MirInstKind::Store {
+            base: b,
+            index: idx,
+            disp,
+            ..
+        }
+        | MirInstKind::Lea {
+            base: b,
+            index: idx,
+            disp,
+            ..
+        } if *b == prev && !idx.is_some_and(|(r, _)| r == prev) && fits(*disp + off) => {
+            if index.is_some() {
+                if idx.is_some() {
+                    return false;
+                }
+                *idx = index;
+            }
+            *b = base;
+            *disp += off;
+            true
+        },
+        MirInstKind::AluMem { mem, .. }
+        | MirInstKind::CmpSetMem { mem, .. }
+        | MirInstKind::CmovMem { mem, .. }
+            if mem.base == prev
+                && !mem.index.is_some_and(|(r, _)| r == prev)
+                && fits(mem.disp + off) =>
+        {
+            if index.is_some() {
+                if mem.index.is_some() {
+                    return false;
+                }
+                mem.index = index;
+            }
+            mem.base = base;
+            mem.disp += off;
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Pre-RA address folding: remove single-use `Lea` temporaries by splicing
+/// their base/index/displacement into the consumer's memory operand.  This
+/// works on virtual registers before allocation, so address intermediates do
+/// not consume registers or split memory-fusion opportunities.  FrameAddrs
+/// are resolved and folded post-RA once the frame base is known.
+fn fuse_address_ops(mir: &mut MirFunction) {
+    let (uses, defs) = reg_use_def_counts(mir);
+    for bb in &mut mir.blocks {
+        let mut old = std::mem::take(&mut bb.insts);
+        let len = old.len();
+        for i in 0..len {
+            let (dst, base, index, disp) = match old[i].kind {
+                MirInstKind::Lea {
+                    dst,
+                    base,
+                    index,
+                    disp,
+                    width: 8,
+                } if base != dst && !index.is_some_and(|(r, _)| r == dst) => {
+                    (dst, base, index, disp)
+                },
+                _ => continue,
+            };
+            if old[i].call_group.is_some() || old[i].branch_only {
+                continue;
+            }
+            if defs.get(&dst).copied().unwrap_or(0) != 1
+                || uses.get(&dst).copied().unwrap_or(0) != 1
+            {
+                continue;
+            }
+            let inputs = [Some(base), index.map(|(r, _)| r)];
+            let mut consumer: Option<usize> = None;
+            for j in (i + 1)..len {
+                if matches!(old[j].kind, MirInstKind::Nop) {
+                    continue;
+                }
+                let (u, d) = super::regalloc::inst_uses_defs_raw(&old[j]);
+                if u.contains(&dst) {
+                    consumer = Some(j);
+                    break;
+                }
+                if inputs.iter().flatten().any(|r| d.contains(r)) {
+                    break;
+                }
+            }
+            let Some(j) = consumer else {
+                continue;
+            };
+            if old[j].call_group.is_some() || old[j].branch_only {
+                continue;
+            }
+            if fold_mem_use_lea(&mut old[j], dst, base, index, disp) {
+                old[i].kind = MirInstKind::Nop;
+                old[i].remat = None;
+                old[j].remat = None;
+            }
+        }
+        old.retain(|inst| !matches!(inst.kind, MirInstKind::Nop));
+        bb.insts = old;
     }
 }
 
@@ -2143,5 +2274,71 @@ fn lower_calls(mir: &mut MirFunction) {
             }
         }
         mir.blocks[bid].insts = out;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::Type;
+    use crate::diagnostics::Span;
+
+    fn sp() -> Span {
+        Span::point("isel_test.c", 1, 1)
+    }
+
+    #[test]
+    fn folds_single_use_lea_into_memory_operand() {
+        let mut f = MirFunction::new("t".to_string(), Type::Int, Vec::new(), false);
+        let base = f.new_vreg(RegClass::Gp, 8, None);
+        let idx = f.new_vreg(RegClass::Gp, 8, None);
+        let tmp = f.new_vreg(RegClass::Gp, 8, None);
+        let dst = f.new_vreg(RegClass::Gp, 4, None);
+        let mut bb = MirBlock::new(0, "entry".into(), ".L0".into());
+        bb.insts = vec![
+            MirInst::new(
+                MirInstKind::Lea {
+                    dst: tmp,
+                    base,
+                    index: Some((idx, 4)),
+                    disp: 8,
+                    width: 8,
+                },
+                sp(),
+            ),
+            MirInst::new(
+                MirInstKind::Load {
+                    dst,
+                    base: tmp,
+                    index: None,
+                    disp: 16,
+                    width: 4,
+                    signed: false,
+                    volatile: false,
+                },
+                sp(),
+            ),
+        ];
+        bb.term = MirTerm::Ret {
+            val: Some(Value::Reg(dst)),
+            ret_ty: Type::Int,
+        };
+        f.blocks = vec![bb];
+        f.entry = 0;
+        fuse_address_ops(&mut f);
+        assert_eq!(f.blocks[0].insts.len(), 1);
+        match &f.blocks[0].insts[0].kind {
+            MirInstKind::Load {
+                base: b,
+                index,
+                disp,
+                ..
+            } => {
+                assert_eq!(*b, base);
+                assert_eq!(*index, Some((idx, 4)));
+                assert_eq!(*disp, 24);
+            },
+            other => panic!("expected fused load, got {other:?}"),
+        }
     }
 }

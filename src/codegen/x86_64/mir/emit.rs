@@ -4152,11 +4152,12 @@ pub(crate) fn lower_mir_for_inline(
     if !lower::rewrite_static_locals(&mut cf, sigs) {
         return None;
     }
-    let ssa = crate::ssa::build_from_func_mir_with_tables(
+    let mut ssa = crate::ssa::build_from_func_mir_with_tables(
         &cf,
         Some(&sigs.static_table_labels),
         Some(&sigs.volatile_globals),
     )?;
+    crate::ssa::known_bits::run(&mut ssa);
     let mut mir = lower::lower_function(&cf, &ssa, sigs, cg.target.frame_pointer)?;
     prune_unreachable_blocks(&mut mir);
     Some(mir)
@@ -4312,9 +4313,10 @@ pub(crate) fn try_emit_function(
     let ssa_us = t.elapsed().as_micros();
     mir_budget_check!("ssa");
     mir_rss_check!("ssa");
-    let Some(ssa) = ssa else {
+    let Some(mut ssa) = ssa else {
         mir_bail!("ssa");
     };
+    crate::ssa::known_bits::run(&mut ssa);
     let effective_name = f.name.name.as_str();
     if mir_dump_env("DCC_MIR_SSA_DUMP")
         .as_deref()

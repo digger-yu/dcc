@@ -200,6 +200,12 @@ struct Props {
     /// for canonical width-4 definitions and lets a 32-bit copy alias its
     /// source when the source has the same full-register representation.
     zext32: bool,
+    /// Known-zero and known-one bits in the full 64-bit register image.
+    known_zero: u64,
+    known_one: u64,
+    /// Nontrivial sign-extension property: bits above `sext_width * 8 - 1`
+    /// all equal the sign bit of that width.  Zero means not tracked.
+    sext_width: u8,
 }
 
 struct ValueTable {
@@ -424,6 +430,103 @@ fn mask_width(width: u8) -> u64 {
         0
     } else {
         (1u64 << (width * 8)) - 1
+    }
+}
+
+/// Canonicalise known-bit masks for a width-4/8 GP result: width-4 x86
+/// writes zero the upper 32 bits of the full register image.
+fn canon_known_bits(width: u8, zero: u64, one: u64) -> (u64, u64) {
+    let lane = mask_width(width);
+    let mut z = zero & lane & !one;
+    let o = one & lane & !zero;
+    if width <= 4 {
+        z |= !mask_width(4);
+    }
+    z &= !o;
+    (z, o)
+}
+
+fn known_add_bits(az: u64, ao: u64, bz: u64, bo: u64, width: u8, initial_carry: u64) -> (u64, u64) {
+    let bits = width as u32 * 8;
+    let mut z = 0u64;
+    let mut o = 0u64;
+    let mut carry: Option<bool> = Some(initial_carry != 0);
+    for i in 0..bits {
+        let bit = 1u64 << i;
+        let abit = if ao & bit != 0 {
+            Some(true)
+        } else if az & bit != 0 {
+            Some(false)
+        } else {
+            None
+        };
+        let bbit = if bo & bit != 0 {
+            Some(true)
+        } else if bz & bit != 0 {
+            Some(false)
+        } else {
+            None
+        };
+        match (abit, bbit, carry) {
+            (Some(a), Some(b), Some(c)) => {
+                let sum = a as u32 + b as u32 + c as u32;
+                if sum & 1 != 0 {
+                    o |= bit;
+                } else {
+                    z |= bit;
+                }
+                carry = Some(sum >= 2);
+            },
+            _ => {
+                // Even with an unknown carry, equal known operand bits pin
+                // the carry-out (0+0+c -> 0, 1+1+c -> 1).
+                carry = match (abit, bbit) {
+                    (Some(false), Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                };
+            },
+        }
+    }
+    canon_known_bits(width, z, o)
+}
+
+fn known_shift_bits(op: ShiftOp, lz: u64, lo: u64, count: u64, width: u8) -> (u64, u64) {
+    let bits = width as u32 * 8;
+    let lane = mask_width(width);
+    let c = (count & if bits == 64 { 63 } else { 31 }) as u32;
+    if c == 0 {
+        return canon_known_bits(width, lz & lane, lo & lane);
+    }
+    let top_mask = if c >= bits {
+        lane
+    } else {
+        lane & !((1u64 << (bits - c)) - 1)
+    };
+    match op {
+        ShiftOp::Shl => {
+            let low_zeros = (1u64 << c) - 1;
+            let z = ((lz << c) | low_zeros) & lane;
+            let o = (lo << c) & lane;
+            canon_known_bits(width, z, o)
+        },
+        ShiftOp::Shr => {
+            let z = ((lz >> c) | top_mask) & lane;
+            let o = (lo >> c) & lane;
+            canon_known_bits(width, z, o)
+        },
+        ShiftOp::Sar => {
+            let keep = lane & !top_mask;
+            let mut z = (lz >> c) & keep;
+            let mut o = (lo >> c) & keep;
+            let sign_bit = 1u64 << (bits - 1);
+            if lo & sign_bit != 0 {
+                o |= top_mask;
+            } else if lz & sign_bit != 0 {
+                z |= top_mask;
+            }
+            canon_known_bits(width, z, o)
+        },
     }
 }
 
@@ -867,6 +970,36 @@ impl Optimizer {
         }
     }
 
+    fn bits_opnd(&self, o: Opnd, width: u8) -> (u64, u64) {
+        let mask = mask_width(width);
+        match o {
+            Opnd::Imm(v) => {
+                let bits = v & mask;
+                (mask & !bits, bits)
+            },
+            Opnd::Val(v) => {
+                let p = self.vn.props(v);
+                (p.known_zero & mask & !p.known_one, p.known_one & mask & !p.known_zero)
+            },
+        }
+    }
+
+    fn bits_state(&self, state: &Facts, o: Opnd, width: u8) -> (u64, u64) {
+        let mask = mask_width(width);
+        let (mut z, mut one) = self.bits_opnd(o, width);
+        if let Opnd::Val(v) = o {
+            if let Some(c) = state.path_const.get(&v) {
+                let bits = c & mask;
+                one = bits;
+                z = mask & !bits;
+            } else if state.zero_width.get(&v).is_some_and(|w| *w >= width) {
+                z = mask;
+                one = 0;
+            }
+        }
+        (z & mask & !one, one & mask & !z)
+    }
+
     fn is_immutable_vreg(&self, r: Reg) -> bool {
         matches!(r, Reg::Virt(_))
             && (self.def_counts.get(&r).copied() == Some(1) || self.logical_single.contains(&r))
@@ -919,6 +1052,13 @@ impl Optimizer {
             if state.nonzero_width.get(&vid).is_some_and(|w| *w >= 1) {
                 return Some(1);
             }
+        }
+        let (z, o) = self.bits_state(state, Opnd::Val(vid), width);
+        if z & mask == mask {
+            return Some(0);
+        }
+        if o & mask == mask {
+            return Some(mask);
         }
         None
     }
@@ -993,6 +1133,66 @@ impl Optimizer {
             self.value_const_for_width(state, rhs, width),
         ) {
             return Some(eval_cc(normalize_cc(cc, signed), width, l, r));
+        }
+        let ncc = normalize_cc(cc, signed);
+        if let (Some(lop), Some(rop)) =
+            (self.value_opnd(state, lhs, width), self.value_opnd(state, rhs, width))
+        {
+            let mask = mask_width(width);
+            let (lz, lo) = self.bits_state(state, lop, width);
+            let (rz, ro) = self.bits_state(state, rop, width);
+            let eq_bits = ((lz & rz) | (lo & ro)) & mask;
+            let ne_bits = ((lz & ro) | (lo & rz)) & mask;
+            match ncc {
+                Cc::E if ne_bits != 0 => return Some(false),
+                Cc::Ne if ne_bits != 0 => return Some(true),
+                Cc::E if eq_bits == mask => return Some(true),
+                Cc::Ne if eq_bits == mask => return Some(false),
+                _ => {},
+            }
+            if !signed {
+                let l_unknown = !(lz | lo) & mask;
+                let r_unknown = !(rz | ro) & mask;
+                let lmin = lo & mask;
+                let lmax = (lo | l_unknown) & mask;
+                let rmin = ro & mask;
+                let rmax = (ro | r_unknown) & mask;
+                match ncc {
+                    Cc::B => {
+                        if lmax < rmin {
+                            return Some(true);
+                        }
+                        if lmin >= rmax {
+                            return Some(false);
+                        }
+                    },
+                    Cc::Ae => {
+                        if lmin >= rmax {
+                            return Some(true);
+                        }
+                        if lmax < rmin {
+                            return Some(false);
+                        }
+                    },
+                    Cc::A => {
+                        if lmin > rmax {
+                            return Some(true);
+                        }
+                        if lmax <= rmin {
+                            return Some(false);
+                        }
+                    },
+                    Cc::Be => {
+                        if lmax <= rmin {
+                            return Some(true);
+                        }
+                        if lmin > rmax {
+                            return Some(false);
+                        }
+                    },
+                    _ => {},
+                }
+            }
         }
         let pred = self.predicate_for(state, lhs, rhs, width, signed, cc)?;
         if state.predicates.contains(&pred) {
@@ -1138,9 +1338,8 @@ impl Optimizer {
                     && self.reg_meta(*dst).0 == RegClass::Gp
                     && self.reg_meta(*dst).1 >= 4 =>
                 {
-                    let l = self
-                        .ensure_vid(state, *dst)
-                        .and_then(|v| self.known_const(state, v, *width));
+                    let old_vid = self.ensure_vid(state, *dst);
+                    let l = old_vid.and_then(|v| self.known_const(state, v, *width));
                     let r = self.value_const_for_width(state, src, *width);
                     match (l, r) {
                         (Some(l), Some(r)) => {
@@ -1156,7 +1355,92 @@ impl Optimizer {
                                 width: *width,
                             })
                         },
-                        _ => None,
+                        _ => {
+                            let lane = mask_width(*width);
+                            let old_bits =
+                                old_vid.map(|v| self.bits_state(state, Opnd::Val(v), *width));
+                            let rhs_bits = match src {
+                                Value::Reg(reg) => self
+                                    .ensure_vid(state, *reg)
+                                    .map(|v| self.bits_state(state, Opnd::Val(v), *width)),
+                                Value::Imm(x) => {
+                                    let bits = imm_bits(*x, *width) & lane;
+                                    Some((lane & !bits, bits))
+                                },
+                            };
+                            match (old_bits, rhs_bits) {
+                                (Some((lz, lo)), Some((rz, ro))) => match op {
+                                    AluOp::And => {
+                                        if ((lz | rz) & lane) == lane {
+                                            Some(MirInstKind::Mov {
+                                                dst: *dst,
+                                                src: Value::Imm(0),
+                                                width: *width,
+                                            })
+                                        } else if *width == 8 && ((ro | lz) & lane) == lane {
+                                            Some(MirInstKind::Mov {
+                                                dst: *dst,
+                                                src: Value::Reg(*dst),
+                                                width: *width,
+                                            })
+                                        } else {
+                                            None
+                                        }
+                                    },
+                                    AluOp::Or => {
+                                        if ((lo | ro) & lane) == lane {
+                                            let imm = if *width == 4 {
+                                                lane as u32 as i32 as i64
+                                            } else {
+                                                lane as i64
+                                            };
+                                            Some(MirInstKind::Mov {
+                                                dst: *dst,
+                                                src: Value::Imm(imm),
+                                                width: *width,
+                                            })
+                                        } else if *width == 8 && ((rz | lo) & lane) == lane {
+                                            Some(MirInstKind::Mov {
+                                                dst: *dst,
+                                                src: Value::Reg(*dst),
+                                                width: *width,
+                                            })
+                                        } else {
+                                            None
+                                        }
+                                    },
+                                    AluOp::Xor => {
+                                        if ((lz & rz) | (lo & ro)) & lane == lane {
+                                            Some(MirInstKind::Mov {
+                                                dst: *dst,
+                                                src: Value::Imm(0),
+                                                width: *width,
+                                            })
+                                        } else if *width == 8 && (rz & lane) == lane {
+                                            Some(MirInstKind::Mov {
+                                                dst: *dst,
+                                                src: Value::Reg(*dst),
+                                                width: *width,
+                                            })
+                                        } else {
+                                            None
+                                        }
+                                    },
+                                    AluOp::Add | AluOp::Sub => {
+                                        if *width == 8 && (rz & lane) == lane {
+                                            Some(MirInstKind::Mov {
+                                                dst: *dst,
+                                                src: Value::Reg(*dst),
+                                                width: *width,
+                                            })
+                                        } else {
+                                            None
+                                        }
+                                    },
+                                },
+                                _ => None,
+                            }
+                        },
                     }
                 },
                 MirInstKind::Imul { dst, src, width }
@@ -1217,7 +1501,21 @@ impl Optimizer {
                                 width: *width,
                             })
                         },
-                        _ => None,
+                        _ => {
+                            let bit_mask = (*width as u64) * 8 - 1;
+                            let noop = match count {
+                                Value::Imm(x) => ((*x as u64) & bit_mask) == 0,
+                                Value::Reg(r) => self
+                                    .ensure_vid(state, *r)
+                                    .and_then(|v| self.known_const(state, v, 8))
+                                    .is_some_and(|c| (c & bit_mask) == 0),
+                            };
+                            (noop && *width == 8).then_some(MirInstKind::Mov {
+                                dst: *dst,
+                                src: Value::Reg(*dst),
+                                width: *width,
+                            })
+                        },
                     }
                 },
                 MirInstKind::Unary { op, dst, width }
@@ -1366,6 +1664,9 @@ impl Optimizer {
                             bool01: value <= 1,
                             cmp: None,
                             zext32: *width == 4 || value <= u32::MAX as u64,
+                            known_zero: !value,
+                            known_one: value,
+                            sext_width: 0,
                         };
                         let vid = self.vn.intern(key, props);
                         state.regs.insert(*dst, vid);
@@ -1397,6 +1698,10 @@ impl Optimizer {
                         let src_props = self.props_atom(src_op).cloned();
                         let mut props = Props::default();
                         if dc == RegClass::Gp && matches!(*width, 4 | 8) {
+                            let (sz, so) = self.bits_opnd(src_op, *width);
+                            let (z, o) = canon_known_bits(*width, sz, so);
+                            props.known_zero = z;
+                            props.known_one = o;
                             props.zext32 =
                                 *width == 4 || src_props.as_ref().is_some_and(|sp| sp.zext32);
                             if let Some(sp) = &src_props {
@@ -1406,6 +1711,9 @@ impl Optimizer {
                                 }
                                 if sp.bool01 {
                                     props.bool01 = true;
+                                }
+                                if *width == 8 {
+                                    props.sext_width = sp.sext_width;
                                 }
                             }
                         }
@@ -1507,8 +1815,11 @@ impl Optimizer {
                         width: *width,
                     },
                 };
+                let (z, o) = canon_known_bits(*width, 0, 0);
                 let props = Props {
                     zext32: *width == 4,
+                    known_zero: z,
+                    known_one: o,
                     ..Props::default()
                 };
                 let vid = self.vn.intern(key, props);
@@ -1546,7 +1857,21 @@ impl Optimizer {
                         block: self.cur_block,
                     },
                 };
-                let vid = self.vn.intern(key, Props::default());
+                let (z, o, sext) = if *width >= 8 {
+                    (0, 0, 0)
+                } else if *signed {
+                    (0, 0, if dw >= 8 { *width } else { 0 })
+                } else {
+                    (!mask_width(*width), 0, 0)
+                };
+                let props = Props {
+                    zext32: !*signed && *width <= 4,
+                    known_zero: z,
+                    known_one: o,
+                    sext_width: sext,
+                    ..Props::default()
+                };
+                let vid = self.vn.intern(key, props);
                 state.regs.insert(*dst, vid);
                 Some((*dst, vid))
             },
@@ -1572,8 +1897,21 @@ impl Optimizer {
                         width: *width,
                     },
                 };
+                let lane = mask_width(*width);
+                let (lz, lo) = self.bits_opnd(old, *width);
+                let (rz, ro) = self.bits_opnd(rhs, *width);
+                let (raw_z, raw_o) = match op {
+                    AluOp::And => (lz | rz, lo & ro),
+                    AluOp::Or => (lz & rz, lo | ro),
+                    AluOp::Xor => ((lz & rz) | (lo & ro), (lo & rz) | (ro & lz)),
+                    AluOp::Add => known_add_bits(lz, lo, rz, ro, *width, 0),
+                    AluOp::Sub => known_add_bits(lz, lo, ro & lane, rz & lane, *width, 1),
+                };
+                let (z, o) = canon_known_bits(*width, raw_z & lane, raw_o & lane);
                 let props = Props {
                     zext32: *width == 4,
+                    known_zero: z,
+                    known_one: o,
                     ..Props::default()
                 };
                 let vid = self.vn.intern(key, props);
@@ -1595,8 +1933,17 @@ impl Optimizer {
                         width: *width,
                     },
                 };
+                let lane = mask_width(*width);
+                let (lz, lo) = self.bits_opnd(old, *width);
+                let (raw_z, raw_o) = match op {
+                    UnaryOp::Not | UnaryOp::BitNot => (lo, lz),
+                    UnaryOp::Neg => known_add_bits(lane, 0, lo, lz, *width, 1),
+                };
+                let (z, o) = canon_known_bits(*width, raw_z & lane, raw_o & lane);
                 let props = Props {
                     zext32: *width == 4,
+                    known_zero: z,
+                    known_one: o,
                     ..Props::default()
                 };
                 let vid = self.vn.intern(key, props);
@@ -1620,8 +1967,11 @@ impl Optimizer {
                         width: *width,
                     },
                 };
+                let (z, o) = canon_known_bits(*width, 0, 0);
                 let props = Props {
                     zext32: *width == 4,
+                    known_zero: z,
+                    known_one: o,
                     ..Props::default()
                 };
                 let vid = self.vn.intern(key, props);
@@ -1653,8 +2003,28 @@ impl Optimizer {
                         width: *width,
                     },
                 };
+                let count_opt = match cnt {
+                    Opnd::Imm(v) => Some(v & 0xff),
+                    Opnd::Val(v) => {
+                        let p = self.vn.props(v);
+                        let known = (p.known_zero | p.known_one) & 0xff;
+                        if known == 0xff {
+                            Some(p.known_one & 0xff)
+                        } else {
+                            None
+                        }
+                    },
+                };
+                let (z, o) = if let Some(c) = count_opt {
+                    let (lz, lo) = self.bits_opnd(old, *width);
+                    known_shift_bits(*op, lz, lo, c, *width)
+                } else {
+                    canon_known_bits(*width, 0, 0)
+                };
                 let props = Props {
                     zext32: *width == 4,
+                    known_zero: z,
+                    known_one: o,
                     ..Props::default()
                 };
                 let vid = self.vn.intern(key, props);
@@ -1675,8 +2045,11 @@ impl Optimizer {
                         width: *width,
                     },
                 };
+                let (z, o) = canon_known_bits(*width, 0, 0);
                 let props = Props {
                     zext32: *width == 4,
+                    known_zero: z,
+                    known_one: o,
                     ..Props::default()
                 };
                 let vid = self.vn.intern(key, props);
@@ -1704,8 +2077,39 @@ impl Optimizer {
                         fp_epoch: epoch,
                     },
                 };
+                let (z, o, sext) = if from.is_float || to.is_float {
+                    (0, 0, 0)
+                } else {
+                    let fbits = from.width.max(1);
+                    let tbits = to.width.max(1);
+                    let (sz, so) = self.bits_opnd(src_op, fbits);
+                    if tbits <= fbits {
+                        let mask = mask_width(tbits);
+                        let (cz, co) = canon_known_bits(tbits, sz & mask, so & mask);
+                        (cz, co, 0)
+                    } else if from.signed {
+                        let ext = mask_width(tbits) & !mask_width(fbits);
+                        let sign_bit = 1u64 << (fbits * 8 - 1);
+                        let mut z = sz;
+                        let mut o = so;
+                        if so & sign_bit != 0 {
+                            o |= ext;
+                        } else if sz & sign_bit != 0 {
+                            z |= ext;
+                        }
+                        let (cz, co) = canon_known_bits(tbits, z, o);
+                        (cz, co, if tbits >= 8 { fbits } else { 0 })
+                    } else {
+                        let ext = mask_width(tbits) & !mask_width(fbits);
+                        let (cz, co) = canon_known_bits(tbits, sz | ext, so);
+                        (cz, co, 0)
+                    }
+                };
                 let props = Props {
                     zext32: dc == RegClass::Gp && to.width <= 4,
+                    known_zero: z,
+                    known_one: o,
+                    sext_width: sext,
                     ..Props::default()
                 };
                 let vid = self.vn.intern(key, props);
@@ -1760,6 +2164,9 @@ impl Optimizer {
                     bool01: true,
                     cmp: pred,
                     zext32: true,
+                    known_zero: !1u64,
+                    known_one: 0,
+                    sext_width: 0,
                 };
                 let vid = self.vn.intern(key, props);
                 state.regs.insert(*dst, vid);
@@ -1791,11 +2198,17 @@ impl Optimizer {
                         width: *width,
                     },
                 };
+                let (tz, to) = self.bits_opnd(then_op, *width);
+                let (ez, eo) = self.bits_opnd(else_op, *width);
+                let (z, o) = canon_known_bits(*width, tz & ez, to & eo);
                 let props = Props {
                     gp_const: None,
                     bool01: self.opnd_bool01(then_op) && self.opnd_bool01(else_op),
                     cmp: None,
                     zext32: *width == 4,
+                    known_zero: z,
+                    known_one: o,
+                    sext_width: 0,
                 };
                 let vid = self.vn.intern(key, props);
                 state.regs.insert(*dst, vid);
@@ -1834,11 +2247,17 @@ impl Optimizer {
                         width: *width,
                     },
                 };
+                let (tz, to) = self.bits_opnd(then_op, *width);
+                let (ez, eo) = self.bits_opnd(else_op, *width);
+                let (z, o) = canon_known_bits(*width, tz & ez, to & eo);
                 let props = Props {
                     gp_const: None,
                     bool01: self.opnd_bool01(then_op) && self.opnd_bool01(else_op),
                     cmp: None,
                     zext32: *width == 4,
+                    known_zero: z,
+                    known_one: o,
+                    sext_width: 0,
                 };
                 let vid = self.vn.intern(key, props);
                 state.regs.insert(*dst, vid);
@@ -2272,10 +2691,367 @@ pub(crate) fn optimize(mir: &mut MirFunction) -> bool {
             }
         }
     }
+    if forward_memory_ops(mir) {
+        opt.changed = true;
+    }
     for bb in &mut mir.blocks {
         bb.insts.retain(|i| !matches!(i.kind, MirInstKind::Nop));
     }
     opt.changed
+}
+
+// ---------------------------------------------------------------------------
+// Cross-block memory forwarding
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct MemReadKey {
+    base: Reg,
+    index: Option<(Reg, u8)>,
+    disp: i64,
+    width: u8,
+    signed: bool,
+    dst_class: u8,
+    dst_width: u8,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum AvailVal {
+    Reg(Reg),
+    /// Value resident in a register via a narrow store; the holder is exact
+    /// only for the low bytes, so a same-register load must not be removed.
+    StoredReg(Reg),
+    Imm(i64),
+}
+
+type MemState = HashMap<MemReadKey, AvailVal>;
+
+fn mem_class_tag(c: RegClass) -> u8 {
+    match c {
+        RegClass::Gp => 0,
+        RegClass::Xmm => 1,
+    }
+}
+
+fn mem_reg_meta(vmeta: &[(RegClass, u8)], r: Reg) -> (RegClass, u8) {
+    match r {
+        Reg::Virt(v) => vmeta.get(v as usize).copied().unwrap_or((RegClass::Gp, 8)),
+        Reg::Phys(p) => (p.class, p.class_width()),
+    }
+}
+
+fn mem_key(
+    base: Reg,
+    index: Option<(Reg, u8)>,
+    disp: i64,
+    width: u8,
+    signed: bool,
+    dst_class: RegClass,
+    dst_width: u8,
+) -> MemReadKey {
+    MemReadKey {
+        base,
+        index,
+        disp,
+        width,
+        signed: if width == 8 { false } else { signed },
+        dst_class: mem_class_tag(dst_class),
+        dst_width,
+    }
+}
+
+fn mem_kill_reg(state: &mut MemState, reg: Reg) {
+    state.retain(|k, v| {
+        k.base != reg && !k.index.is_some_and(|(r, _)| r == reg) && *v != AvailVal::Reg(reg)
+    });
+}
+
+fn mem_store_invalidate(
+    state: &mut MemState,
+    base: Reg,
+    index: Option<(Reg, u8)>,
+    disp: i64,
+    width: u8,
+) {
+    let mut different_location = false;
+    for k in state.keys() {
+        if k.base != base || k.index != index {
+            different_location = true;
+            break;
+        }
+    }
+    if different_location {
+        state.clear();
+        return;
+    }
+    let lo = disp;
+    let hi = disp + width as i64;
+    state.retain(|k, _| {
+        let klo = k.disp;
+        let khi = k.disp + k.width as i64;
+        !(klo < hi && lo < khi)
+    });
+}
+
+fn mem_sign_extend_bits(value: i64, width: u8) -> i64 {
+    match width {
+        1 => value as i8 as i64,
+        2 => value as i16 as i64,
+        4 => value as i32 as i64,
+        _ => value,
+    }
+}
+
+fn truncate_bits(value: i64, width: u8) -> i64 {
+    match width {
+        1 => (value & 0xff) as i8 as i64,
+        2 => (value & 0xffff) as i16 as i64,
+        4 => (value & 0xffff_ffff) as i32 as i64,
+        _ => value,
+    }
+}
+
+fn mem_insert_store_facts(
+    vmeta: &[(RegClass, u8)],
+    state: &mut MemState,
+    base: Reg,
+    index: Option<(Reg, u8)>,
+    disp: i64,
+    width: u8,
+    src: &Value,
+) {
+    match (width, src) {
+        (8, Value::Imm(x)) => {
+            state.insert(mem_key(base, index, disp, 8, false, RegClass::Gp, 8), AvailVal::Imm(*x));
+        },
+        (8, Value::Reg(r)) => {
+            let (class, rw) = mem_reg_meta(vmeta, *r);
+            if class == RegClass::Gp && rw >= 8 {
+                state.insert(
+                    mem_key(base, index, disp, 8, false, RegClass::Gp, 8),
+                    AvailVal::Reg(*r),
+                );
+            }
+        },
+        (4, Value::Reg(_)) => {
+            // A width-4 virtual register is only guaranteed to have valid low
+            // 32 bits; its upper half may be stale after coalescing/copy
+            // removal.  Do not substitute it for a widening load.
+        },
+        (w @ (1 | 2), Value::Imm(x)) => {
+            let u = truncate_bits(*x, w) as u32 as i64;
+            let s = mem_sign_extend_bits(*x, w);
+            for dw in [4u8, 8u8] {
+                state.insert(
+                    mem_key(base, index, disp, w, false, RegClass::Gp, dw),
+                    AvailVal::Imm(u),
+                );
+                state.insert(
+                    mem_key(base, index, disp, w, true, RegClass::Gp, dw),
+                    AvailVal::Imm(s),
+                );
+            }
+        },
+        (4, Value::Imm(x)) => {
+            let u = (*x as u32) as i64;
+            let s = (*x as i32) as i64;
+            for dw in [4u8, 8u8] {
+                state.insert(
+                    mem_key(base, index, disp, 4, false, RegClass::Gp, dw),
+                    AvailVal::Imm(u),
+                );
+                state.insert(
+                    mem_key(base, index, disp, 4, true, RegClass::Gp, dw),
+                    AvailVal::Imm(s),
+                );
+            }
+        },
+        _ => {},
+    }
+}
+
+fn mem_step(vmeta: &[(RegClass, u8)], kind: &MirInstKind, state: &mut MemState) {
+    use MirInstKind::*;
+    match kind {
+        Load {
+            dst,
+            base,
+            index,
+            disp,
+            width,
+            signed,
+            volatile,
+        } => {
+            if *volatile {
+                state.clear();
+                return;
+            }
+            mem_kill_reg(state, *dst);
+            let (dc, dw) = mem_reg_meta(vmeta, *dst);
+            if !index.is_some_and(|(r, _)| r == *dst) && *base != *dst {
+                state.insert(
+                    mem_key(*base, *index, *disp, *width, *signed, dc, dw),
+                    AvailVal::Reg(*dst),
+                );
+            }
+        },
+        Store {
+            base,
+            index,
+            disp,
+            src,
+            width,
+            volatile,
+        } => {
+            if *volatile {
+                state.clear();
+                return;
+            }
+            mem_store_invalidate(state, *base, *index, *disp, *width);
+            mem_insert_store_facts(vmeta, state, *base, *index, *disp, *width, src);
+        },
+        Call { .. }
+        | CallRaw { .. }
+        | Fence
+        | InlineAsm(_)
+        | AtomicRmw { .. }
+        | AtomicCas { .. }
+        | GsMem { .. }
+        | StoreOutgoing { .. }
+        | SpillLoad { .. }
+        | SpillStore { .. }
+        | X87Bin { .. }
+        | X87Un { .. }
+        | X87Cmp { .. }
+        | X87Cvt { .. }
+        | X87StoreSt0 { .. }
+        | X87Env { .. } => {
+            state.clear();
+        },
+        _ => {
+            let (_uses, defs) = inst_uses_defs_kind(kind);
+            for d in defs {
+                mem_kill_reg(state, d);
+            }
+        },
+    }
+}
+
+fn mem_replace_width(key: &MemReadKey) -> u8 {
+    if (key.width == 4 && !key.signed) || key.dst_width == 4 {
+        4
+    } else {
+        8
+    }
+}
+
+/// Cross-block store-to-load forwarding and redundant load elimination for
+/// non-volatile scalar memory accesses.
+///
+/// A forward must-availability analysis tracks the latest load (or stored
+/// value) for each `[base + index*scale + disp]` shape.  Stores with the same
+/// base/index only invalidate overlapping ranges; any other store, call,
+/// fence, inline asm or volatile access clears the state conservatively.  A
+/// register definition kills facts that reference or hold it.  At merge points
+/// only facts identical on every incoming edge survive.
+fn forward_memory_ops(mir: &mut MirFunction) -> bool {
+    let nblocks = mir.blocks.len();
+    if nblocks == 0 || mir.vregs.is_empty() && mir.blocks.iter().all(|b| b.insts.is_empty()) {
+        return false;
+    }
+    let vmeta: Vec<(RegClass, u8)> = mir.vregs.iter().map(|i| (i.class, i.width)).collect();
+    let mut block_in: Vec<Option<MemState>> = vec![None; nblocks];
+    if (mir.entry as usize) < nblocks {
+        block_in[mir.entry as usize] = Some(MemState::new());
+    }
+    let mut rounds = 0usize;
+    loop {
+        let mut changed = false;
+        for bid in 0..nblocks {
+            let Some(entry) = block_in[bid].clone() else {
+                continue;
+            };
+            let mut out = entry;
+            for inst in &mir.blocks[bid].insts {
+                mem_step(&vmeta, &inst.kind, &mut out);
+            }
+            for succ in mir.succs(bid as u32) {
+                let si = succ as usize;
+                let merged = match block_in.get(si) {
+                    Some(Some(cur)) => {
+                        let mut m = cur.clone();
+                        m.retain(|k, v| out.get(k) == Some(v));
+                        m
+                    },
+                    _ => out.clone(),
+                };
+                if block_in.get(si) != Some(&Some(merged.clone())) {
+                    if let Some(slot) = block_in.get_mut(si) {
+                        *slot = Some(merged);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+        rounds += 1;
+        if rounds >= 64 {
+            return false;
+        }
+    }
+
+    let mut changed = false;
+    for bid in 0..nblocks {
+        let Some(mut state) = block_in[bid].clone() else {
+            continue;
+        };
+        for inst in &mut mir.blocks[bid].insts {
+            let orig = inst.kind.clone();
+            if let MirInstKind::Load {
+                dst,
+                base,
+                index,
+                disp,
+                width,
+                signed,
+                volatile: false,
+            } = &orig
+            {
+                let (dc, dw) = mem_reg_meta(&vmeta, *dst);
+                let key = mem_key(*base, *index, *disp, *width, *signed, dc, dw);
+                if let Some(val) = state.get(&key).cloned() {
+                    let replacement = match val {
+                        AvailVal::Reg(h) if h == *dst => Some(MirInstKind::Nop),
+                        AvailVal::Reg(h) => Some(MirInstKind::Mov {
+                            dst: *dst,
+                            src: Value::Reg(h),
+                            width: 8,
+                        }),
+                        AvailVal::StoredReg(h) if h == *dst => None,
+                        AvailVal::StoredReg(h) => Some(MirInstKind::Mov {
+                            dst: *dst,
+                            src: Value::Reg(h),
+                            width: 4,
+                        }),
+                        AvailVal::Imm(v) => Some(MirInstKind::Mov {
+                            dst: *dst,
+                            src: Value::Imm(v),
+                            width: mem_replace_width(&key),
+                        }),
+                    };
+                    if let Some(replacement) = replacement {
+                        inst.kind = replacement;
+                        inst.remat = None;
+                        changed = true;
+                    }
+                }
+            }
+            mem_step(&vmeta, &orig, &mut state);
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -2552,7 +3328,18 @@ mod tests {
             .flat_map(|b| b.insts.iter())
             .filter(|i| matches!(i.kind, MirInstKind::Load { .. }))
             .count();
-        assert_eq!(loads2, 2, "store must invalidate earlier loads");
+        let forwarded = f2.blocks[0].insts.iter().any(|i| {
+            matches!(
+                i.kind,
+                MirInstKind::Mov {
+                    dst,
+                    src: Value::Imm(7),
+                    ..
+                } if dst == r2[2]
+            )
+        });
+        assert_eq!(loads2, 1, "store must invalidate the earlier load");
+        assert!(forwarded, "post-store load should be forwarded from the store value");
     }
 
     #[test]
@@ -2775,5 +3562,195 @@ mod tests {
             } => assert_eq!(*x, r[2]),
             other => panic!("unexpected return: {other:?}"),
         }
+    }
+    #[test]
+    fn cross_block_memory_forwarding_and_aliasing() {
+        let load = |dst: Reg, base: Reg, disp: i64, width: u8| MirInstKind::Load {
+            dst,
+            base,
+            index: None,
+            disp,
+            width,
+            signed: false,
+            volatile: false,
+        };
+        // Dominated duplicate load across a block boundary.
+        let (mut f, r) = function(&[8, 4, 4]);
+        f.blocks = vec![
+            block(0, vec![load(r[1], r[0], 0, 4)], MirTerm::Jmp(1)),
+            block(1, vec![load(r[2], r[0], 0, 4)], ret_reg(r[2])),
+        ];
+        f.entry = 0;
+        assert!(optimize(&mut f));
+        let loads = f
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| matches!(i.kind, MirInstKind::Load { .. }))
+            .count();
+        assert_eq!(loads, 1, "dominated duplicate load should be forwarded");
+
+        // Store-to-load forwarding of a full 64-bit immediate.
+        let (mut f2, r2) = function(&[8, 8]);
+        f2.blocks = vec![
+            block(
+                0,
+                vec![MirInstKind::Store {
+                    base: r2[0],
+                    index: None,
+                    disp: 0,
+                    src: Value::Imm(7),
+                    width: 8,
+                    volatile: false,
+                }],
+                MirTerm::Jmp(1),
+            ),
+            block(1, vec![load(r2[1], r2[0], 0, 8)], ret_reg(r2[1])),
+        ];
+        f2.entry = 0;
+        optimize(&mut f2);
+        let loads2 = f2
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| matches!(i.kind, MirInstKind::Load { .. }))
+            .count();
+        assert_eq!(loads2, 0, "load should be forwarded from the store");
+        assert!(f2.blocks[1].insts.iter().any(|i| matches!(
+            i.kind,
+            MirInstKind::Mov {
+                dst,
+                src: Value::Imm(7),
+                width: 8,
+            } if dst == r2[1]
+        )));
+
+        // A non-overlapping same-base store preserves the availability fact.
+        let (mut f3, r3) = function(&[8, 8, 8]);
+        f3.blocks = vec![
+            block(
+                0,
+                vec![
+                    load(r3[1], r3[0], 0, 4),
+                    MirInstKind::Store {
+                        base: r3[0],
+                        index: None,
+                        disp: 4,
+                        src: Value::Imm(1),
+                        width: 4,
+                        volatile: false,
+                    },
+                ],
+                MirTerm::Jmp(1),
+            ),
+            block(1, vec![load(r3[2], r3[0], 0, 4)], ret_reg(r3[2])),
+        ];
+        f3.entry = 0;
+        optimize(&mut f3);
+        let loads3 = f3
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| matches!(i.kind, MirInstKind::Load { .. }))
+            .count();
+        assert_eq!(loads3, 1, "non-overlapping field store must not kill load");
+
+        // An overlapping store does invalidate it.
+        let (mut f4, r4) = function(&[8, 8, 8]);
+        f4.blocks = vec![
+            block(
+                0,
+                vec![
+                    load(r4[1], r4[0], 0, 4),
+                    MirInstKind::Store {
+                        base: r4[0],
+                        index: None,
+                        disp: 2,
+                        src: Value::Imm(1),
+                        width: 4,
+                        volatile: false,
+                    },
+                ],
+                MirTerm::Jmp(1),
+            ),
+            block(1, vec![load(r4[2], r4[0], 0, 4)], ret_reg(r4[2])),
+        ];
+        f4.entry = 0;
+        optimize(&mut f4);
+        let loads4 = f4
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| matches!(i.kind, MirInstKind::Load { .. }))
+            .count();
+        assert_eq!(loads4, 2, "overlapping partial store must kill load");
+    }
+
+    #[test]
+    fn known_bits_removes_redundant_mask() {
+        let (mut f, r) = function(&[8, 8]);
+        let and = |dst: Reg, imm: i64| MirInstKind::Alu {
+            op: AluOp::And,
+            dst,
+            src: Value::Imm(imm),
+            width: 8,
+        };
+        f.blocks = vec![block(
+            0,
+            vec![
+                mov(r[1], Value::Reg(r[0]), 8),
+                and(r[1], 0xff),
+                and(r[1], 0x1ff),
+            ],
+            ret_reg(r[1]),
+        )];
+        f.entry = 0;
+        optimize(&mut f);
+        let ands = f.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i.kind, MirInstKind::Alu { op: AluOp::And, .. }))
+            .count();
+        assert_eq!(ands, 1, "wide mask implied by known zero bits is redundant");
+    }
+
+    #[test]
+    fn known_bits_folds_impossible_compare_branch() {
+        let (mut f, r) = function(&[8, 8, 8]);
+        let and = MirInstKind::Alu {
+            op: AluOp::And,
+            dst: r[1],
+            src: Value::Imm(0xff),
+            width: 8,
+        };
+        let cmp = MirInstKind::CmpSet {
+            dst: r[2],
+            lhs: Value::Reg(r[1]),
+            rhs: Value::Imm(0x100),
+            width: 8,
+            signed: false,
+            is_float: false,
+            cc: Cc::Ne,
+        };
+        f.blocks = vec![
+            block(
+                0,
+                vec![mov(r[1], Value::Reg(r[0]), 8), and, cmp],
+                MirTerm::Branch {
+                    cond: r[2],
+                    width: 4,
+                    t: 1,
+                    f: 2,
+                },
+            ),
+            block(1, vec![], ret_imm(1)),
+            block(2, vec![], ret_imm(0)),
+        ];
+        f.entry = 0;
+        optimize(&mut f);
+        assert!(
+            matches!(f.blocks[0].term, MirTerm::Jmp(1)),
+            "masked value cannot equal 0x100, so branch must fold to true"
+        );
     }
 }

@@ -15,16 +15,18 @@ jmp <loop_sum>
 <nop padding>
 loop_u64:
 mov $0x0,%eax
-movslq %eax,%rdx
-cmp %rdi,%rdx
-jae <loop_u64>
-mov %rdx,%rcx
+cmp %rdi,%rax
+jb <loop_u64>
+mov $0x0,%rdx
+mov %rdx,%rax
+ret
+mov $0x0,%rcx
+mov $0x0,%rdx
 lea (%rcx,%rdx,1),%rdx
 lea 0x1(%rcx),%rcx
 cmp %rdi,%rcx
-jb <loop_u64>
-mov %rdx,%rax
-ret
+jae <loop_u64>
+jmp <loop_u64>
 <nop padding>
 plus_zero:
 mov %rdi,%rax

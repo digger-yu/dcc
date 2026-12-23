@@ -670,6 +670,38 @@ done
       volatile 对象。
     - 回归：新增 `mir_stage_d_volatile_accesses_are_preserved`，在 MIR 与 legacy
       两条路径逐条核对 volatile 读/写次数；`cargo test --release` 全绿。
+  - P3 第十七批（性能，P0–P4 全阶段）：
+    - P0 spill 复用/融合：`reuse_spill_loads` 改为跨基本块 must-forward 数据流
+      （同槽同形状事实在汇合点取交集，call 只淘汰被 clobber 的 caller-saved 事实，
+      跳过 `R10/R11/RSP` 等发射器隐式 scratch），删除重复/可证冗余的
+      `SpillStore`；新增 `remove_dead_spill_loads` 结合物理后向活跃性删除死
+      `SpillLoad`，把跨连续 call 窗口的 save/restore 合并成首存末取；
+      `fuse_spill_loads` 支持非相邻（中间不碰临时量/不写回同槽/无 call）单用
+      reload 折叠及 `SpillLoad+Mov -> Load`，并保留无帧基址/volatile 约束。
+    - P1 跨块内存事实：新增 `gvn::forward_memory_ops` 前向 must-availability
+      数据流，按 `(base,index,disp,width,signed,目的宽度)` 复用重复非 volatile
+      load 与 store→load 转发；同 base/index 仅按字节区间失效（不重叠字段保留），
+      其他基址/store/call/fence/inline asm/atomic/volatile 保守清空；寄存器定义会
+      同时杀死引用该寄存器或以其为值的全部事实。宽度 4 的窄虚拟寄存器不参与
+      需要零扩展的 store→load 替换，避免寄存器合并/去复制后丢高 32 位语义。
+    - P2 known-bits：`ssa::known_bits::run` 接入 MIR SSA 两个入口（含 inline
+      被调方 lowering）；MIR GVN 增加完整 64-bit `known_zero/known_one/sext_width`
+      事实，覆盖常量/Mov/Lea/Load/Alu/Unary/Shift/Convert/CmpSet/Cmov，用于
+      恒等掩码与零/全一化简、冗余移位消除，以及 Eq/Ne 位冲突和无符号范围比较
+      折叠；宽度 4 恒等操作不做自搬移消除，保住 x86 32 位写零扩展语义。
+    - P3 地址融合：isel 新增 `fuse_address_ops`，在 RA 前把单 def 单 use 的
+      `Lea`（`base+index*scale+disp`）折入相邻 `Load/Store/Lea/AluMem/CmpSetMem/
+      CmovMem` 内存操作数；post-RA 的 `FrameAddr/Lea` 折叠保留，volatile load
+      仍禁止任何内存形式融合。
+    - P4 inline 复评：`DCC_MIR_INLINE=1` 在 SQLite main 测集 callgrind 总 Ir
+      22.522B vs 22.590B（-0.30%），编译 9.61s vs 9.11s（+5.6%），峰值 RSS
+      678MB vs 516MB（+31%），收益仍不足以默认开启，保持 opt-in 并记录基线；
+      后续需降低被调方缓存/克隆开销后再评估。
+    - 复测：callgrind main 总 Ir 23.147B → 22.590B（-2.41%）；FIELD_LOAD
+      -342M（-18.18%）、ADDR_CALC -151.6M（-7.07%）、FRAME_LOAD -11.25%、
+      FRAME_STORE -3.83%、REG_COPY -2.46%。新增 gvn 跨块内存/known-bits 单测、
+      isel 地址融合单测、frame spill 转发与死 spill load 单测；SQLite 运行时
+      哈希与 `make opt-eq` 均通过。
 
 ### 复现命令
 

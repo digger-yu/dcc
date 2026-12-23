@@ -7,8 +7,6 @@ mov %rcx,%rax
 ret
 <nop padding>
 atomic_swap:
-mov (%rdi),%rcx
-mov %rsi,(%rdi)
 mov (%rdi),%rax
-mov %rcx,%rax
+mov %rsi,(%rdi)
 ret
