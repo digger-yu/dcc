@@ -433,7 +433,7 @@ fn emit_x87_cmp_set(cg: &mut Codegen, dst: Reg, op: X87CmpKind) {
     };
     emit_setcc(cg, cc_main, dst);
     if need_np {
-        let scratch = Reg::Phys(PhysReg::gp(10));
+        let scratch = Reg::Phys(PhysReg::gp(ENCODER_SCRATCH_GP));
         emit_setcc(cg, Cc::Np, scratch);
         emit_and_reg32(cg, d, 10);
     }
@@ -463,8 +463,16 @@ fn emit_x87_cvt(
             emit_x87_fstp_ld(cg, dst);
         },
         X87CvtKind::FromU64 => {
-            emit_load(cg, Reg::Phys(PhysReg::gp(10)), src.base, None, src.disp, 8, false);
-            emit_test_self(cg, Reg::Phys(PhysReg::gp(10)), 8);
+            emit_load(
+                cg,
+                Reg::Phys(PhysReg::gp(ENCODER_SCRATCH_GP)),
+                src.base,
+                None,
+                src.disp,
+                8,
+                false,
+            );
+            emit_test_self(cg, Reg::Phys(PhysReg::gp(ENCODER_SCRATCH_GP)), 8);
             let pos = cg.fresh_label();
             let done = cg.fresh_label();
             emit_jcc(cg, Cc::Ns, &pos);
@@ -506,8 +514,16 @@ fn emit_x87_cvt(
             emit_x87_mem_op(cg, X87Op::FistpMem { width: 8 }, dst);
             emit_x87_fcw(cg, false, sbase, sc.disp);
             if matches!(kind, X87CvtKind::ToU64) {
-                emit_load(cg, Reg::Phys(PhysReg::gp(10)), dst.base, None, dst.disp, 8, false);
-                emit_test_self(cg, Reg::Phys(PhysReg::gp(10)), 8);
+                emit_load(
+                    cg,
+                    Reg::Phys(PhysReg::gp(ENCODER_SCRATCH_GP)),
+                    dst.base,
+                    None,
+                    dst.disp,
+                    8,
+                    false,
+                );
+                emit_test_self(cg, Reg::Phys(PhysReg::gp(ENCODER_SCRATCH_GP)), 8);
                 let done = cg.fresh_label();
                 emit_jcc(cg, Cc::Ns, &done);
                 emit_x87_fcw(cg, false, sbase, sc.disp + 16);
@@ -519,14 +535,22 @@ fn emit_x87_cvt(
                 emit_x87_fixed(cg, 0xDE, 0xE9);
                 emit_x87_mem_op(cg, X87Op::FistpMem { width: 8 }, dst);
                 emit_x87_fcw(cg, false, sbase, sc.disp);
-                emit_load(cg, Reg::Phys(PhysReg::gp(10)), dst.base, None, dst.disp, 8, false);
+                emit_load(
+                    cg,
+                    Reg::Phys(PhysReg::gp(ENCODER_SCRATCH_GP)),
+                    dst.base,
+                    None,
+                    dst.disp,
+                    8,
+                    false,
+                );
                 emit(cg, &[0x49, 0x0F, 0xBA, 0xEA, 0x3F]);
                 emit_store(
                     cg,
                     dst.base,
                     None,
                     dst.disp,
-                    &Value::Reg(Reg::Phys(PhysReg::gp(10))),
+                    &Value::Reg(Reg::Phys(PhysReg::gp(ENCODER_SCRATCH_GP))),
                     8,
                 );
                 cg.label(&done);
@@ -1808,7 +1832,7 @@ fn emit_cmp_prepared(cg: &mut Codegen, lhs: Value, rhs: Value, width: u8) -> Val
         // Both sides immediate: materialise the left one in the reserved
         // scratch register so flags are actually produced.
         emit_mov_imm(cg, 10, x, if width == 8 { 8 } else { 4 });
-        Value::Reg(Reg::Phys(PhysReg::gp(10)))
+        Value::Reg(Reg::Phys(PhysReg::gp(ENCODER_SCRATCH_GP)))
     } else {
         lhs
     };
@@ -2378,7 +2402,7 @@ fn emit_function_body(
                         // Save the aggregate address in reserved r10 before loading
                         // return registers; r11 is a scratch for odd byte counts.
                         emit_mov_rr(cg, 10, gp_of(src).unwrap_or(RAX), 8);
-                        let base = Reg::Phys(PhysReg::gp(10));
+                        let base = Reg::Phys(PhysReg::gp(ENCODER_SCRATCH_GP));
                         let gp_ret = [RAX, RDX];
                         let mut gp_i = 0usize;
                         let mut xmm_i = 0usize;

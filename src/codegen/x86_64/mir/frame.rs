@@ -17,7 +17,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::ir::*;
 use super::lower::scalar_of;
 use super::regalloc::{
-    inst_uses_defs, inst_uses_defs_kind, inst_uses_defs_raw, term_uses, AllocLoc, RegAllocResult,
+    inst_uses_defs, inst_uses_defs_kind, inst_uses_defs_raw, term_uses, visit_inst_defs,
+    visit_inst_uses, visit_inst_uses_defs, visit_term_uses, AllocLoc, RegAllocResult,
 };
 use crate::diagnostics::Span;
 
@@ -1351,28 +1352,22 @@ fn collect_phys_used(mir: &MirFunction) -> HashSet<PhysReg> {
     let mut out = HashSet::new();
     for bb in &mir.blocks {
         for inst in &bb.insts {
-            let (uses, defs) = inst_uses_defs(mir, inst);
-            for r in uses.into_iter().chain(defs) {
+            visit_inst_uses(&inst.kind, |r| {
                 if let Reg::Phys(p) = r {
                     out.insert(p);
                 }
-            }
+            });
+            visit_inst_defs(&inst.kind, |r| {
+                if let Reg::Phys(p) = r {
+                    out.insert(p);
+                }
+            });
         }
-        let mut tu = Vec::new();
-        match &bb.term {
-            MirTerm::Branch { cond, .. } => tu.push(*cond),
-            MirTerm::Ret {
-                val: Some(Value::Reg(r)),
-                ..
-            } => tu.push(*r),
-            MirTerm::IndirectJump { target, .. } => tu.push(*target),
-            _ => {},
-        }
-        for r in tu {
+        visit_term_uses(&bb.term, |r| {
             if let Reg::Phys(p) = r {
                 out.insert(p);
             }
-        }
+        });
         // Call clobbers are defs (covered), but argument registers are uses
         // (also covered by inst_uses_defs).
     }
@@ -3416,35 +3411,32 @@ fn promote_block_spill_slots(mir: &mut MirFunction, frame_pointer: bool) {
         let mut defined = 0u64;
         let mut all = 0u64;
         for inst in &mir.blocks[bid].insts {
-            let (uses, defs) = super::regalloc::inst_uses_defs_raw(inst);
             let mut um = 0u64;
             let mut dm = 0u64;
-            for r in &uses {
-                if let Some(bit) = phys_reg_bit(*r) {
+            visit_inst_uses(&inst.kind, |r| {
+                if let Some(bit) = phys_reg_bit(r) {
                     um |= bit;
                     if defined & bit == 0 {
                         used |= bit;
                     }
                 }
-            }
-            for r in &defs {
-                if let Some(bit) = phys_reg_bit(*r) {
+            });
+            visit_inst_defs(&inst.kind, |r| {
+                if let Some(bit) = phys_reg_bit(r) {
                     dm |= bit;
                 }
-            }
+            });
             defined |= dm;
             all |= um | dm;
         }
-        let mut tu = Vec::new();
-        super::regalloc::term_uses(&mir.blocks[bid].term, &mut tu);
-        for r in tu {
+        visit_term_uses(&mir.blocks[bid].term, |r| {
             if let Some(bit) = phys_reg_bit(r) {
                 term_use[bid] |= bit;
                 if defined & bit == 0 {
                     used |= bit;
                 }
             }
-        }
+        });
         block_use[bid] = used;
         block_def[bid] = defined;
         block_clobber[bid] = all;
@@ -4350,6 +4342,23 @@ pub(crate) fn prepare(
     alloc: &RegAllocResult,
     frame_pointer: bool,
 ) -> Option<FrameLayout> {
+    let timing = std::env::var_os("DCC_MIR_PASS_TIME").is_some();
+    let fn_name = mir.name.clone();
+    macro_rules! timed_pass {
+        ($label:literal, $body:expr) => {{
+            let t = std::time::Instant::now();
+            let result = $body;
+            if timing {
+                eprintln!(
+                    "MIRPASS fn={} phase=frame pass={} us={}",
+                    fn_name,
+                    $label,
+                    t.elapsed().as_micros()
+                );
+            }
+            result
+        }};
+    }
     let rsp_mode = rsp_frame_enabled() && !frame_pointer;
     let frame_base_phys = PhysReg::gp(if rsp_mode { 4 } else { 13 });
     let frame_base = Reg::Phys(frame_base_phys);
@@ -4360,23 +4369,28 @@ pub(crate) fn prepare(
         .map(|(i, r)| (r, alloc.spill_slot_count + i as u32))
         .collect();
     let mut next_spill_slot = alloc.spill_slot_count + save_slots.len() as u32;
-    if rewrite_spills(mir, alloc, frame_pointer, &save_slots, &mut next_spill_slot).is_none() {
+    if timed_pass!(
+        "rewrite_spills",
+        rewrite_spills(mir, alloc, frame_pointer, &save_slots, &mut next_spill_slot)
+    )
+    .is_none()
+    {
         if std::env::var_os("DCC_MIR_DEBUG").is_some() {
             eprintln!("MIR prepare failed rewrite_spills fn={}", mir.name);
         }
         return None;
     }
-    promote_block_spill_slots(mir, frame_pointer);
-    remove_dead_spill_loads(mir);
-    reuse_spill_loads(mir);
-    strip_redundant_converts(mir);
-    strip_post_ra_noops(mir);
+    timed_pass!("promote_block_spill_slots", promote_block_spill_slots(mir, frame_pointer));
+    timed_pass!("remove_dead_spill_loads", remove_dead_spill_loads(mir));
+    timed_pass!("reuse_spill_loads", reuse_spill_loads(mir));
+    timed_pass!("strip_redundant_converts", strip_redundant_converts(mir));
+    timed_pass!("strip_post_ra_noops", strip_post_ra_noops(mir));
     // Run copy propagation before the callee-saved register set is collected:
     // the set must describe the final code, not a version with extra copies.
-    copy_propagate_post_ra(mir);
-    forward_producer_destinations(mir);
+    timed_pass!("copy_propagate_post_ra", copy_propagate_post_ra(mir));
+    timed_pass!("forward_producer_destinations", forward_producer_destinations(mir));
     if redundant_ext_enabled() {
-        eliminate_redundant_extensions(mir);
+        timed_pass!("eliminate_redundant_extensions", eliminate_redundant_extensions(mir));
     }
     let total_spill_slots = next_spill_slot as usize;
     let used_phys = collect_phys_used(mir);
@@ -4410,16 +4424,40 @@ pub(crate) fn prepare(
         slot_offsets[i] = -d;
     }
     let spill_count = total_spill_slots;
-    let mut spill_offsets = vec![0i64; spill_count];
-    for (i, off) in spill_offsets.iter_mut().enumerate() {
-        cursor = align_up(cursor + 8, 8);
-        *off = -cursor;
-        let _ = i;
+    // Size/align each spill slot from the accesses that survived rewriting.
+    // Packing narrow spills (1/2/4 bytes) instead of forcing every slot to 8
+    // bytes reduces frame size and keeps hot offsets small.  The assignment is
+    // deterministic and independent of slot numbering order.
+    let mut spill_sizes = vec![1u8; spill_count];
+    let mut spill_aligns = vec![1u64; spill_count];
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            let (slot, width) = match &inst.kind {
+                MirInstKind::SpillLoad { slot, width, .. }
+                | MirInstKind::SpillStore { slot, width, .. } => (*slot as usize, *width),
+                _ => continue,
+            };
+            if slot < spill_count {
+                spill_sizes[slot] = spill_sizes[slot].max(width);
+                let align = (width as u64).next_power_of_two().max(1);
+                spill_aligns[slot] = spill_aligns[slot].max(align.min(8));
+            }
+        }
     }
-    fold_single_use_frame_addrs(mir, &slot_offsets, frame_base);
-    forward_frame_store_loads(mir, &slot_offsets, frame_base);
-    fuse_spill_loads(mir, &spill_offsets, frame_base);
-    mark_tail_calls(mir);
+    let mut spill_offsets = vec![0i64; spill_count];
+    for i in 0..spill_count {
+        let size = spill_sizes[i].max(1) as i64;
+        let align = spill_aligns[i].max(1);
+        cursor = align_up(cursor + size, align as i64);
+        spill_offsets[i] = -cursor;
+    }
+    timed_pass!("fold_frame_addrs", fold_single_use_frame_addrs(mir, &slot_offsets, frame_base));
+    timed_pass!(
+        "forward_frame_store_loads",
+        forward_frame_store_loads(mir, &slot_offsets, frame_base)
+    );
+    timed_pass!("fuse_spill_loads", fuse_spill_loads(mir, &spill_offsets, frame_base));
+    timed_pass!("mark_tail_calls", mark_tail_calls(mir));
 
     // Compute which blocks need frame resources.
     let mut reach = reachable_from(mir, mir.entry);
@@ -4706,7 +4744,17 @@ pub(crate) fn prepare(
     emit_order = layout_block_order(mir, &prefix, &alloc.block_weights, &alias_map);
 
     while spill_offsets.len() < total_spill_slots {
-        cursor = align_up(cursor + 8, 8);
+        let size = spill_sizes
+            .get(spill_offsets.len())
+            .copied()
+            .unwrap_or(8)
+            .max(1) as i64;
+        let align = spill_aligns
+            .get(spill_offsets.len())
+            .copied()
+            .unwrap_or(8)
+            .max(1) as i64;
+        cursor = align_up(cursor + size, align);
         spill_offsets.push(-cursor);
     }
     let _ = &mut reach;
@@ -4724,7 +4772,14 @@ pub(crate) fn prepare(
         .map(|(i, s)| (i as u32, s.kind, s.size, s.align))
         .collect();
     for i in 0..total_spill_slots {
-        stack_objects.push(((mir.stack_slots.len() + i) as u32, StackObjectKind::Spill, 8, 8));
+        let size = spill_sizes.get(i).copied().unwrap_or(8).max(1) as i64;
+        let align = spill_aligns.get(i).copied().unwrap_or(8).max(1);
+        stack_objects.push((
+            (mir.stack_slots.len() + i) as u32,
+            StackObjectKind::Spill,
+            size,
+            align,
+        ));
     }
     let stack_align = 16;
     mir.frame_info = Some(FrameInfo {
@@ -5026,14 +5081,14 @@ mod copy_prop_tests {
             0,
             vec![
                 MirInstKind::Mov {
-                    dst: Reg::Phys(PhysReg::gp(10)),
+                    dst: Reg::Phys(PhysReg::gp(ENCODER_SCRATCH_GP)),
                     src: Value::Imm(0xffff_ffff),
                     width: 8,
                 },
                 MirInstKind::Alu {
                     op: AluOp::And,
                     dst: Reg::Phys(PhysReg::gp(1)),
-                    src: Value::Reg(Reg::Phys(PhysReg::gp(10))),
+                    src: Value::Reg(Reg::Phys(PhysReg::gp(ENCODER_SCRATCH_GP))),
                     width: 8,
                 },
             ],
@@ -5058,7 +5113,7 @@ mod copy_prop_tests {
         }
         assert!(
             !f.blocks[0].insts.iter().any(
-                |i| matches!(&i.kind, MirInstKind::Mov { dst: Reg::Phys(d), .. } if d.num == 10)
+                |i| matches!(&i.kind, MirInstKind::Mov { dst: Reg::Phys(d), .. } if is_encoder_scratch_phys(*d))
             ),
             "dead mask mov must be removed"
         );
@@ -5150,7 +5205,7 @@ mod copy_prop_tests {
     fn producer_destination_is_retargeted_to_copy_dest() {
         let r8 = Reg::Phys(PhysReg::gp(8));
         let r9 = Reg::Phys(PhysReg::gp(9));
-        let r10 = Reg::Phys(PhysReg::gp(10));
+        let r10 = Reg::Phys(PhysReg::gp(ENCODER_SCRATCH_GP));
         let lea = MirInstKind::Lea {
             dst: r8,
             base: r9,
@@ -5171,7 +5226,7 @@ mod copy_prop_tests {
         assert!(
             matches!(
                 &f.blocks[0].insts[0].kind,
-                MirInstKind::Lea { dst: Reg::Phys(d), .. } if *d == PhysReg::gp(10)
+                MirInstKind::Lea { dst: Reg::Phys(d), .. } if *d == PhysReg::gp(ENCODER_SCRATCH_GP)
             ),
             "lea destination not retargeted: {:?}",
             f.blocks[0].insts

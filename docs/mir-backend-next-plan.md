@@ -742,6 +742,44 @@ done
       FIELD_RMW/STACK_RMW/FRAME_RMW 约 92M（替代 load+ALU+store）。SQLite
       验证 hash 不变。
 
+### P5 执行记录（四批基础设施与性能收口）
+
+- **第一批：语义与验证基线**
+  - `ir.rs` 扩充 `FlagEffect` 为统一 EFLAGS + 内存效果描述（`reads_memory` /
+    `writes_memory` / `memory_barrier`），并集中定义发射器 scratch
+    `ENCODER_SCRATCH_GP` / `is_encoder_scratch_phys`；GVN、frame 与 emit 不再
+    散落硬编码寄存器号。
+  - `regalloc.rs` 提供固定容量、无堆分配的 `visit_inst_uses` /
+    `visit_inst_defs` / `visit_inst_uses_defs` 描述访问器，原有 Vec 接口改为
+    薄包装，保持单一 use/def 事实源。
+  - `verify.rs` 新增虚拟寄存器支配定义检查（must-defined 数据流，兼容 merge
+    多定义与循环）、栈槽尺寸/对齐检查、post-RA SIB index 禁止 `%rsp`，并补
+    use-before-def、汇合点定义与内存效果的单元测试。
+- **第二批：编译期与 pass 基础设施**
+  - isel 与 frame 增加 `DCC_MIR_PASS_TIME` 子 pass 计时（`MIRPASS fn=...
+    phase=... pass=... us=...`），定位到 `cfgopt` / `gvn` / `rewrite_spills`
+    为 SQLite 编译热点。
+  - `cfgopt.rs` 的 `fold_two_address` 不再构造未使用的 use-site 表；`def_sites`
+    仅收集定义；`compute_live_after` 删除逐指令 `Vec<(Vec,Vec)>` 缓存改为
+    无分配描述遍历，减少重复分析分配。
+  - `gvn.rs` 构造 use/def 计数改用描述访问器；`opaque` / `mem_step` 改用
+    `visit_inst_uses_defs`。
+  - `regalloc.rs` 删除逐指令 `inst_uses` 堆表，在活跃性、call-window 与区间
+    统计阶段复用固定容量描述；frame 的 `collect_phys_used`、
+    `promote_block_spill_slots` 改为无分配访问器。
+- **第三批：运行时与帧优化**
+  - `frame.rs` 按实际 `SpillLoad/SpillStore` 宽度与对齐打包 spill slot（不再
+    一律 8 字节），同步更新 `FrameInfo.stack_objects` 与 shrink-wrap 后偏移
+    扩展，减小栈帧规模；`pr28982a` disasm 快照按新偏移重录。
+  - `lower.rs` 对 2 倍缩放索引改用单条 `Lea`（避免 `Mov + Shl` 两指令），
+    并让 `add_reg_values` 对 0 偏移直接复用基址寄存器，减少冗余地址临时量。
+- **第四批：覆盖与门禁**
+  - 现有严格 fallback、opt-eq 与 SQLite 全函数接受路径保持不变；新增统一
+    描述/verifier/内存效果测试，disasm 快照与 g10 门禁同步。
+  - 门禁：`make test` 全绿、`make opt-eq`（0 OPT-DIFF / 0 COMPILE-FAIL）、
+    `cargo clippy --all-targets -- -D warnings` 全绿；SQLite 3.54.1 `-O2`
+    `DCC_MIR_STATS=1` 2400/2400 函数接受。
+
 ### 复现命令
 
 ```bash

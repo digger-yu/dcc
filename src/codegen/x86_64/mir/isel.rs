@@ -33,22 +33,44 @@ fn new_label(mir: &MirFunction, suffix: &str, id: u32) -> String {
     format!(".Lmir_{}_{}_{}", sanitize(&mir.name), suffix, id)
 }
 
+fn mir_pass_time_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DCC_MIR_PASS_TIME").is_some())
+}
+
 pub(crate) fn select(mir: &mut MirFunction, _frame_pointer: bool) {
-    lower_selects(mir);
-    lower_calls(mir);
-    select_instructions(mir);
-    cleanup_machine(mir);
-    gvn::optimize(mir);
-    cleanup_machine(mir);
-    cfgopt::optimize(mir);
-    cleanup_machine(mir);
-    cfgopt::cleanup_cfg(mir);
-    fuse_memory_ops(mir);
-    fuse_mem_rmw(mir);
-    fuse_address_ops(mir);
-    strip_redundant_converts_pre_ra(mir);
-    mark_branch_only_cmps(mir);
-    finalize_operand_flags(mir);
+    let timing = mir_pass_time_enabled();
+    let fn_name = mir.name.clone();
+    macro_rules! timed_pass {
+        ($label:literal, $body:expr) => {{
+            let t = std::time::Instant::now();
+            let result = $body;
+            if timing {
+                eprintln!(
+                    "MIRPASS fn={} phase=isel pass={} us={}",
+                    fn_name,
+                    $label,
+                    t.elapsed().as_micros()
+                );
+            }
+            result
+        }};
+    }
+    timed_pass!("lower_selects", lower_selects(mir));
+    timed_pass!("lower_calls", lower_calls(mir));
+    timed_pass!("select_instructions", select_instructions(mir));
+    timed_pass!("cleanup_pre_gvn", cleanup_machine(mir));
+    timed_pass!("gvn", gvn::optimize(mir));
+    timed_pass!("cleanup_post_gvn", cleanup_machine(mir));
+    timed_pass!("cfgopt", cfgopt::optimize(mir));
+    timed_pass!("cleanup_post_cfgopt", cleanup_machine(mir));
+    timed_pass!("cfgopt_cleanup", cfgopt::cleanup_cfg(mir));
+    timed_pass!("fuse_memory_ops", fuse_memory_ops(mir));
+    timed_pass!("fuse_mem_rmw", fuse_mem_rmw(mir));
+    timed_pass!("fuse_address_ops", fuse_address_ops(mir));
+    timed_pass!("strip_converts", strip_redundant_converts_pre_ra(mir));
+    timed_pass!("mark_branch_cmps", mark_branch_only_cmps(mir));
+    timed_pass!("finalize_flags", finalize_operand_flags(mir));
 }
 
 fn reg_use_def_counts(

@@ -1772,6 +1772,20 @@ impl<'a> Lowerer<'a> {
         };
         let r = v.reg().unwrap();
         let tmp = self.tmp_reg(RegClass::Gp, 8);
+        if scale == 2 && self.valid_index_reg(r) {
+            // r*2 in one LEA instead of the two-address Mov+Shl pair.
+            self.emit(
+                MirInstKind::Lea {
+                    dst: tmp,
+                    base: r,
+                    index: Some((r, 1)),
+                    disp: 0,
+                    width: 8,
+                },
+                span,
+            );
+            return Some(Value::Reg(tmp));
+        }
         self.emit(
             MirInstKind::Mov {
                 dst: tmp,
@@ -1812,6 +1826,9 @@ impl<'a> Lowerer<'a> {
     /// Safe LEA/address selection helper: one instruction for base+offset when
     /// the offset is an i32 immediate or a legal GP index.
     fn add_reg_values(&mut self, base: Reg, offset: Value, span: &Span) -> Reg {
+        if matches!(offset, Value::Imm(0)) {
+            return base;
+        }
         let dst = self.tmp_reg(RegClass::Gp, 8);
         if self.mir.vreg_class(base) == RegClass::Gp {
             let lea = match &offset {

@@ -39,7 +39,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::ir::*;
-use super::regalloc::{inst_uses_defs_kind, inst_uses_defs_raw, term_uses};
+use super::regalloc::{
+    inst_uses_defs_kind, inst_uses_defs_raw, term_uses, visit_inst_uses_defs, visit_term_uses,
+};
 
 type Vid = u32;
 
@@ -1011,7 +1013,7 @@ impl Optimizer {
 
     fn ensure_vid(&mut self, state: &mut Facts, r: Reg) -> Option<Vid> {
         if let Reg::Phys(p) = r {
-            if p.class == RegClass::Gp && (p.num == 10 || p.num == 4) {
+            if is_encoder_scratch_phys(p) || (p.class == RegClass::Gp && p.num == 4) {
                 return None;
             }
         }
@@ -1682,11 +1684,14 @@ impl Optimizer {
     }
 
     fn opaque(&mut self, kind: &MirInstKind, state: &mut Facts) {
-        let (_uses, defs) = inst_uses_defs_kind(kind);
-        for d in defs {
-            let v = self.vn.fresh();
-            state.regs.insert(d, v);
-        }
+        visit_inst_uses_defs(
+            kind,
+            |_| {},
+            |d| {
+                let v = self.vn.fresh();
+                state.regs.insert(d, v);
+            },
+        );
     }
 
     fn eval(&mut self, kind: &MirInstKind, state: &mut Facts) -> Option<(Reg, Vid)> {
@@ -2480,19 +2485,15 @@ pub(crate) fn optimize(mir: &mut MirFunction) -> bool {
     let mut use_sites: HashMap<Reg, Vec<(u32, usize)>> = HashMap::new();
     for bb in &mir.blocks {
         for (idx, inst) in bb.insts.iter().enumerate() {
-            let (uses, defs) = inst_uses_defs_raw(inst);
-            for d in defs {
-                *def_counts.entry(d).or_insert(0) += 1;
-            }
-            for u in uses {
-                use_sites.entry(u).or_default().push((bb.id, idx));
-            }
+            visit_inst_uses_defs(
+                &inst.kind,
+                |u| use_sites.entry(u).or_default().push((bb.id, idx)),
+                |d| *def_counts.entry(d).or_insert(0) += 1,
+            );
         }
-        let mut tu = Vec::new();
-        term_uses(&bb.term, &mut tu);
-        for u in tu {
+        visit_term_uses(&bb.term, |u| {
             use_sites.entry(u).or_default().push((bb.id, usize::MAX));
-        }
+        });
     }
     // A virtual register written by an adjacent Mov+two-address pair has one
     // logical definition even though it has two static instruction defs.  It
@@ -2987,12 +2988,7 @@ fn mem_step(vmeta: &[(RegClass, u8)], kind: &MirInstKind, state: &mut MemState) 
         | X87Env { .. } => {
             state.clear();
         },
-        _ => {
-            let (_uses, defs) = inst_uses_defs_kind(kind);
-            for d in defs {
-                mem_kill_reg(state, d);
-            }
-        },
+        _ => visit_inst_uses_defs(kind, |_| {}, |d| mem_kill_reg(state, d)),
     }
 }
 

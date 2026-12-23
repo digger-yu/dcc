@@ -84,7 +84,49 @@ fn reg_class(mir: &MirFunction, r: Reg) -> RegClass {
     mir.vreg_class(r)
 }
 
-fn push_value_reg(v: &Value, out: &mut Vec<Reg>) {
+const MAX_EFFECT_REGS: usize = 48;
+
+/// Fixed-capacity register list used by the instruction effect descriptor.
+/// Most instructions have at most four operands and even inline asm is capped
+/// at 31 clobbers, so this avoids a heap allocation on every use/def query.
+#[derive(Clone, Copy)]
+struct RegBuf {
+    regs: [Reg; MAX_EFFECT_REGS],
+    len: usize,
+}
+
+impl RegBuf {
+    fn new() -> Self {
+        Self {
+            regs: [Reg::Virt(0); MAX_EFFECT_REGS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, r: Reg) {
+        if self.len < MAX_EFFECT_REGS {
+            self.regs[self.len] = r;
+            self.len += 1;
+        }
+    }
+
+    fn contains(&self, r: &Reg) -> bool {
+        self.regs[..self.len].contains(r)
+    }
+
+    fn extend_mem(&mut self, m: &MemOperand) {
+        self.push(m.base);
+        if let Some((idx, _)) = m.index {
+            self.push(idx);
+        }
+    }
+
+    fn as_slice(&self) -> &[Reg] {
+        &self.regs[..self.len]
+    }
+}
+
+fn push_value_reg(v: &Value, out: &mut RegBuf) {
     if let Value::Reg(r) = v {
         out.push(*r);
     }
@@ -100,12 +142,41 @@ pub(crate) fn inst_uses_defs_raw(inst: &MirInst) -> (Vec<Reg>, Vec<Reg>) {
     inst_uses_defs_kind(&inst.kind)
 }
 
-/// Same as `inst_uses_defs_raw`, but for an instruction kind without
-/// constructing a full `MirInst`.
-pub(crate) fn inst_uses_defs_kind(kind: &MirInstKind) -> (Vec<Reg>, Vec<Reg>) {
+/// Visit all uses and definitions of an instruction without allocating.
+/// This is the canonical operand descriptor; the `Vec` returning helpers are
+/// thin wrappers for callers that need to own the lists.
+pub(crate) fn visit_inst_uses_defs(
+    kind: &MirInstKind,
+    mut on_use: impl FnMut(Reg),
+    mut on_def: impl FnMut(Reg),
+) {
+    let (uses, defs) = collect_uses_defs(kind);
+    for &r in uses.as_slice() {
+        on_use(r);
+    }
+    for &r in defs.as_slice() {
+        on_def(r);
+    }
+}
+
+pub(crate) fn visit_inst_uses(kind: &MirInstKind, mut on_use: impl FnMut(Reg)) {
+    let (uses, _) = collect_uses_defs(kind);
+    for &r in uses.as_slice() {
+        on_use(r);
+    }
+}
+
+pub(crate) fn visit_inst_defs(kind: &MirInstKind, mut on_def: impl FnMut(Reg)) {
+    let (_, defs) = collect_uses_defs(kind);
+    for &r in defs.as_slice() {
+        on_def(r);
+    }
+}
+
+fn collect_uses_defs(kind: &MirInstKind) -> (RegBuf, RegBuf) {
     use MirInstKind::*;
-    let mut uses = Vec::new();
-    let mut defs = Vec::new();
+    let mut uses = RegBuf::new();
+    let mut defs = RegBuf::new();
     match kind {
         Mov { dst, src, .. } => {
             push_value_reg(src, &mut uses);
@@ -146,16 +217,16 @@ pub(crate) fn inst_uses_defs_kind(kind: &MirInstKind) -> (Vec<Reg>, Vec<Reg>) {
         },
         AluMem { dst, mem, .. } => {
             uses.push(*dst);
-            uses.extend(mem.regs());
+            uses.extend_mem(mem);
             defs.push(*dst);
         },
         MemAlu { mem, src, .. } => {
-            uses.extend(mem.regs());
+            uses.extend_mem(mem);
             push_value_reg(src, &mut uses);
         },
         CmpSetMem { dst, lhs, mem, .. } => {
             push_value_reg(lhs, &mut uses);
-            uses.extend(mem.regs());
+            uses.extend_mem(mem);
             defs.push(*dst);
         },
         CmovMem {
@@ -166,7 +237,7 @@ pub(crate) fn inst_uses_defs_kind(kind: &MirInstKind) -> (Vec<Reg>, Vec<Reg>) {
             ..
         } => {
             push_value_reg(cond, &mut uses);
-            uses.extend(mem.regs());
+            uses.extend_mem(mem);
             push_value_reg(else_, &mut uses);
             defs.push(*dst);
         },
@@ -309,32 +380,32 @@ pub(crate) fn inst_uses_defs_kind(kind: &MirInstKind) -> (Vec<Reg>, Vec<Reg>) {
             push_value_reg(src, &mut uses);
         },
         X87Bin { dst, lhs, rhs, .. } => {
-            uses.extend(dst.regs());
-            uses.extend(lhs.regs());
-            uses.extend(rhs.regs());
+            uses.extend_mem(dst);
+            uses.extend_mem(lhs);
+            uses.extend_mem(rhs);
         },
         X87Un { dst, src, .. } => {
-            uses.extend(dst.regs());
-            uses.extend(src.regs());
+            uses.extend_mem(dst);
+            uses.extend_mem(src);
         },
         X87Cmp { dst, lhs, rhs, .. } => {
-            uses.extend(lhs.regs());
-            uses.extend(rhs.regs());
+            uses.extend_mem(lhs);
+            uses.extend_mem(rhs);
             defs.push(*dst);
         },
         X87Cvt {
             dst, src, scratch, ..
         } => {
-            uses.extend(dst.regs());
-            uses.extend(src.regs());
+            uses.extend_mem(dst);
+            uses.extend_mem(src);
             if let Some(sc) = scratch {
-                uses.extend(sc.regs());
+                uses.extend_mem(sc);
             }
         },
-        X87StoreSt0 { dst } => uses.extend(dst.regs()),
+        X87StoreSt0 { dst } => uses.extend_mem(dst),
         X87Env { op, dst, mem } => {
             if let Some(m) = mem {
-                uses.extend(m.regs());
+                uses.extend_mem(m);
             }
             if let Some(d) = dst {
                 defs.push(*d);
@@ -384,13 +455,27 @@ pub(crate) fn inst_uses_defs_kind(kind: &MirInstKind) -> (Vec<Reg>, Vec<Reg>) {
     (uses, defs)
 }
 
-pub(crate) fn term_uses(term: &MirTerm, out: &mut Vec<Reg>) {
+/// Same as `inst_uses_defs_raw`, but for an instruction kind without
+/// constructing a full `MirInst`.
+pub(crate) fn inst_uses_defs_kind(kind: &MirInstKind) -> (Vec<Reg>, Vec<Reg>) {
+    let (u, d) = collect_uses_defs(kind);
+    (u.as_slice().to_vec(), d.as_slice().to_vec())
+}
+
+pub(crate) fn visit_term_uses(term: &MirTerm, mut on_use: impl FnMut(Reg)) {
     match term {
-        MirTerm::Branch { cond, .. } => out.push(*cond),
-        MirTerm::Ret { val: Some(v), .. } => push_value_reg(v, out),
-        MirTerm::IndirectJump { target, .. } => out.push(*target),
-        MirTerm::Jmp(_) | MirTerm::Ret { val: None, .. } | MirTerm::Unreachable => {},
+        MirTerm::Branch { cond, .. } => on_use(*cond),
+        MirTerm::Ret {
+            val: Some(Value::Reg(r)),
+            ..
+        } => on_use(*r),
+        MirTerm::IndirectJump { target, .. } => on_use(*target),
+        MirTerm::Jmp(_) | MirTerm::Ret { .. } | MirTerm::Unreachable => {},
     }
+}
+
+pub(crate) fn term_uses(term: &MirTerm, out: &mut Vec<Reg>) {
+    visit_term_uses(term, |r| out.push(r));
 }
 
 /// Max-heap key ordered as "lowest spill score first, then lowest Reg".
@@ -708,35 +793,31 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
     let block_weights = compute_block_weights(mir);
     let mut block_use: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
     let mut block_def: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
-    let mut inst_uses: Vec<Vec<(Vec<Reg>, Vec<Reg>)>> = vec![Vec::new(); nblocks];
 
-    // 1. Per-block use/def for liveness.
+    // 1. Per-block use/def for liveness.  Recompute instruction effects with
+    // the fixed-capacity descriptor instead of storing two heap Vecs for every
+    // instruction in the function.
     for (bid, bb) in mir.blocks.iter().enumerate() {
         let mut defined: BTreeSet<Reg> = BTreeSet::new();
         let mut uses_set: BTreeSet<Reg> = BTreeSet::new();
-        let mut iu = Vec::with_capacity(bb.insts.len());
         for inst in &bb.insts {
-            let (uses, defs) = inst_uses_defs(mir, inst);
-            for u in &uses {
-                if !defined.contains(u) {
-                    uses_set.insert(*u);
+            let (uses, defs) = collect_uses_defs(&inst.kind);
+            for &u in uses.as_slice() {
+                if !defined.contains(&u) {
+                    uses_set.insert(u);
                 }
             }
-            for d in &defs {
-                defined.insert(*d);
-            }
-            iu.push((uses, defs));
-        }
-        let mut tu = Vec::new();
-        term_uses(&bb.term, &mut tu);
-        for u in &tu {
-            if !defined.contains(u) {
-                uses_set.insert(*u);
+            for &d in defs.as_slice() {
+                defined.insert(d);
             }
         }
+        visit_term_uses(&bb.term, |u| {
+            if !defined.contains(&u) {
+                uses_set.insert(u);
+            }
+        });
         block_use[bid] = uses_set;
         block_def[bid] = defined;
-        inst_uses[bid] = iu;
     }
 
     // 2. Backward dataflow to fixed point.
@@ -786,15 +867,15 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
             let e = group_ranges.entry(g).or_insert((bid, idx, idx));
             e.1 = e.1.min(idx);
             e.2 = e.2.max(idx);
-            let (uses, defs) = &inst_uses[bid][idx];
-            for r in uses {
+            let (uses, defs) = collect_uses_defs(&inst.kind);
+            for &r in uses.as_slice() {
                 if r.virt().is_some() {
-                    used_in_group.entry(g).or_default().insert(*r);
+                    used_in_group.entry(g).or_default().insert(r);
                 }
             }
-            for r in defs {
+            for &r in defs.as_slice() {
                 if r.virt().is_some() {
-                    defined_in_group.entry(g).or_default().insert(*r);
+                    defined_in_group.entry(g).or_default().insert(r);
                 }
             }
         }
@@ -813,31 +894,29 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         for bid in 0..nblocks {
             let bb = &mir.blocks[bid];
             let mut live = live_out[bid].clone();
-            let mut tu = Vec::new();
-            term_uses(&bb.term, &mut tu);
-            for u in tu {
+            visit_term_uses(&bb.term, |u| {
                 live.insert(u);
-            }
+            });
             for idx in (0..bb.insts.len()).rev() {
                 if let Some(&g) = end_at.get(&(bid, idx)) {
                     group_after.insert(g, live.iter().copied().collect());
                 }
+                let inst = &bb.insts[idx];
+                let (uses_s, defs_s) = collect_uses_defs(&inst.kind);
                 if let Some(&g) = start_at.get(&(bid, idx)) {
-                    let (uses_s, defs_s) = &inst_uses[bid][idx];
-                    let mut before: HashSet<Reg> = uses_s.iter().copied().collect();
+                    let mut before: HashSet<Reg> = uses_s.as_slice().iter().copied().collect();
                     for r in &live {
-                        if !defs_s.contains(r) {
+                        if !defs_s.as_slice().contains(r) {
                             before.insert(*r);
                         }
                     }
                     group_before.insert(g, before);
                 }
-                let (uses, defs) = &inst_uses[bid][idx];
-                for d in defs {
-                    live.remove(d);
+                for &d in defs_s.as_slice() {
+                    live.remove(&d);
                 }
-                for u in uses {
-                    live.insert(*u);
+                for &u in uses_s.as_slice() {
+                    live.insert(u);
                 }
             }
         }
@@ -883,17 +962,15 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         // Terminator operands are live after the last instruction of the
         // block; seed the backward walk with them so definitions in the block
         // interfere with values consumed by branch/ret.
-        {
-            let mut tu0 = Vec::new();
-            term_uses(&bb.term, &mut tu0);
-            for u in tu0 {
-                live.insert(u);
-            }
-        }
+        visit_term_uses(&bb.term, |u| {
+            live.insert(u);
+        });
         let bw = block_weights[bid];
         for idx in (0..bb.insts.len()).rev() {
             let inst = &bb.insts[idx];
-            let (uses, defs) = &inst_uses[bid][idx];
+            let (uses_buf, defs_buf) = collect_uses_defs(&inst.kind);
+            let uses = uses_buf.as_slice();
+            let defs = defs_buf.as_slice();
             for u in uses {
                 if let Reg::Phys(p) = u {
                     let _ = p;
@@ -969,12 +1046,10 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
                 live.insert(*u);
             }
         }
-        let mut tu = Vec::new();
-        term_uses(&bb.term, &mut tu);
-        for u in tu {
+        visit_term_uses(&bb.term, |u| {
             *spill_cost.entry(u).or_insert(0.0) += bw;
             live.insert(u);
-        }
+        });
         // A live-in register naturally belongs to the predecessor edge; the
         // interference graph is complete because every def point adds edges
         // against the live-after set, and a value live-in to a block conflicts
@@ -1431,15 +1506,17 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
     };
     for bid in 0..nblocks {
         let bw = block_weights[bid];
-        for (idx, (u, d)) in inst_uses[bid].iter().enumerate() {
-            for &r in u.iter().chain(d.iter()) {
+        for (idx, inst) in mir.blocks[bid].insts.iter().enumerate() {
+            let (u, d) = collect_uses_defs(&inst.kind);
+            for &r in u.as_slice().iter().chain(d.as_slice().iter()) {
                 touch(r, bid as u32, idx, bw);
             }
         }
-        let mut tu = Vec::new();
-        term_uses(&mir.blocks[bid].term, &mut tu);
-        for r in tu {
-            touch(r, bid as u32, mir.blocks[bid].insts.len(), bw);
+        let term_len = mir.blocks[bid].insts.len();
+        let mut term_regs = Vec::new();
+        visit_term_uses(&mir.blocks[bid].term, |r| term_regs.push(r));
+        for r in term_regs {
+            touch(r, bid as u32, term_len, bw);
         }
     }
     let live_intervals: Vec<LiveInterval> = interval_ranges

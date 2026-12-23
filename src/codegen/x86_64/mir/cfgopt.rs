@@ -23,7 +23,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::ir::*;
-use super::regalloc::{inst_uses_defs, inst_uses_defs_kind, term_uses};
+use super::regalloc::{
+    inst_uses_defs, inst_uses_defs_kind, term_uses, visit_inst_defs, visit_inst_uses_defs,
+    visit_term_uses,
+};
 
 /// Maximum number of CFG fixpoint rounds.  Real functions settle in two or
 /// three rounds; the bound only guards against a pathological rewrite cycle.
@@ -112,10 +115,7 @@ fn def_counts(mir: &MirFunction) -> HashMap<Reg, usize> {
     let mut defs: HashMap<Reg, usize> = HashMap::new();
     for bb in &mir.blocks {
         for inst in &bb.insts {
-            let (_, d) = inst_uses_defs(mir, inst);
-            for r in d {
-                *defs.entry(r).or_insert(0) += 1;
-            }
+            visit_inst_uses_defs(&inst.kind, |_| {}, |r| *defs.entry(r).or_insert(0) += 1);
         }
     }
     defs
@@ -673,52 +673,53 @@ fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &LiveAfter) -> bool {
 
     for (bi, bb) in mir.blocks.iter().enumerate() {
         for (ii, inst) in bb.insts.iter().enumerate() {
-            let (uses, defs) = inst_uses_defs(mir, inst);
-            for u in uses {
-                if let Reg::Virt(v) = u {
-                    let vi = v as usize;
-                    if vi >= nv {
-                        continue;
+            let call_group = inst.call_group.is_some();
+            visit_inst_uses_defs(
+                &inst.kind,
+                |u| {
+                    if let Reg::Virt(v) = u {
+                        let vi = v as usize;
+                        if vi >= nv {
+                            return;
+                        }
+                        use_count[vi] += 1;
+                        if use_count[vi] == 1 {
+                            use_site[vi] = Some((bi, ii));
+                        } else {
+                            use_bad[vi] = true;
+                        }
+                        if call_group {
+                            use_bad[vi] = true;
+                        }
                     }
-                    use_count[vi] += 1;
-                    if use_count[vi] == 1 {
-                        use_site[vi] = Some((bi, ii));
-                    } else {
-                        use_bad[vi] = true;
-                    }
-                    if inst.call_group.is_some() {
-                        use_bad[vi] = true;
-                    }
-                }
-            }
-            for d in defs {
-                if let Reg::Virt(v) = d {
-                    let vi = v as usize;
-                    if vi >= nv {
-                        continue;
-                    }
-                    def_count[vi] += 1;
-                    let slot = def_pos.len() as u32;
-                    def_pos.push((bi, ii));
-                    def_next.push(def_head[vi]);
-                    def_head[vi] = slot;
-                    if inst.call_group.is_some() {
-                        def_bad[vi] = true;
-                    }
-                    match &inst.kind {
-                        MirInstKind::Mov {
-                            dst: Reg::Virt(dd), ..
-                        } if *dd == v => {},
-                        _ => {
+                },
+                |d| {
+                    if let Reg::Virt(v) = d {
+                        let vi = v as usize;
+                        if vi >= nv {
+                            return;
+                        }
+                        def_count[vi] += 1;
+                        let slot = def_pos.len() as u32;
+                        def_pos.push((bi, ii));
+                        def_next.push(def_head[vi]);
+                        def_head[vi] = slot;
+                        if call_group {
                             def_bad[vi] = true;
-                        },
+                        }
+                        match &inst.kind {
+                            MirInstKind::Mov {
+                                dst: Reg::Virt(dd), ..
+                            } if *dd == v => {},
+                            _ => {
+                                def_bad[vi] = true;
+                            },
+                        }
                     }
-                }
-            }
+                },
+            );
         }
-        let mut tu = Vec::new();
-        term_uses(&bb.term, &mut tu);
-        for u in tu {
+        visit_term_uses(&bb.term, |u| {
             if let Reg::Virt(v) = u {
                 let vi = v as usize;
                 if vi < nv {
@@ -726,7 +727,7 @@ fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &LiveAfter) -> bool {
                     use_bad[vi] = true;
                 }
             }
-        }
+        });
     }
 
     let mut cands: Vec<PhiCopyCandidate> = Vec::new();
@@ -1007,7 +1008,6 @@ fn compute_live_after(mir: &MirFunction) -> LiveAfter {
     }
     let mut block_use: Vec<Vec<u64>> = vec![vec![0u64; words]; nblocks];
     let mut block_def: Vec<Vec<u64>> = vec![vec![0u64; words]; nblocks];
-    let mut inst_uses: Vec<Vec<(Vec<Reg>, Vec<Reg>)>> = vec![Vec::new(); nblocks];
     let set_bit = |bits: &mut [u64], v: u32| {
         bits[(v as usize) >> 6] |= 1u64 << ((v as usize) & 63);
     };
@@ -1016,37 +1016,32 @@ fn compute_live_after(mir: &MirFunction) -> LiveAfter {
     for (bid, bb) in mir.blocks.iter().enumerate() {
         let mut defined = vec![0u64; words];
         let mut uses_set = vec![0u64; words];
-        let mut iu = Vec::with_capacity(bb.insts.len());
         for inst in &bb.insts {
-            let (mut uses, mut defs) = inst_uses_defs(mir, inst);
-            uses.retain(|r| r.virt().is_some());
-            defs.retain(|r| r.virt().is_some());
-            for u in &uses {
-                if let Reg::Virt(v) = *u {
+            // Read uses against the definitions seen so far, then extend the
+            // local definition set.  Effect traversal is allocation-free and
+            // avoids retaining a duplicate use/def vector for every instruction.
+            super::regalloc::visit_inst_uses(&inst.kind, |u| {
+                if let Reg::Virt(v) = u {
                     if !has_bit(&defined, v) {
                         set_bit(&mut uses_set, v);
                     }
                 }
-            }
-            for d in &defs {
-                if let Reg::Virt(v) = *d {
+            });
+            super::regalloc::visit_inst_defs(&inst.kind, |d| {
+                if let Reg::Virt(v) = d {
                     set_bit(&mut defined, v);
                 }
-            }
-            iu.push((uses, defs));
+            });
         }
-        let mut tu = Vec::new();
-        term_uses(&bb.term, &mut tu);
-        for u in tu {
+        visit_term_uses(&bb.term, |u| {
             if let Reg::Virt(v) = u {
                 if !has_bit(&defined, v) {
                     set_bit(&mut uses_set, v);
                 }
             }
-        }
+        });
         block_use[bid] = uses_set;
         block_def[bid] = defined;
-        inst_uses[bid] = iu;
     }
     let mut live_in: Vec<Vec<u64>> = vec![vec![0u64; words]; nblocks];
     let mut live_out: Vec<Vec<u64>> = vec![vec![0u64; words]; nblocks];
@@ -1086,28 +1081,26 @@ fn compute_live_after(mir: &MirFunction) -> LiveAfter {
     for bid in 0..nblocks {
         let bb = &mir.blocks[bid];
         live.copy_from_slice(&live_out[bid]);
-        let mut tu = Vec::new();
-        term_uses(&bb.term, &mut tu);
-        for u in tu {
+        visit_term_uses(&bb.term, |u| {
             if let Reg::Virt(v) = u {
                 set_bit(&mut live, v);
             }
-        }
+        });
         let mut flat = vec![0u64; bb.insts.len() * words];
         for idx in (0..bb.insts.len()).rev() {
             let base = idx * words;
             flat[base..base + words].copy_from_slice(&live);
-            let (uses, defs) = &inst_uses[bid][idx];
-            for d in defs {
-                if let Reg::Virt(v) = *d {
+            let kind = &bb.insts[idx].kind;
+            super::regalloc::visit_inst_defs(kind, |d| {
+                if let Reg::Virt(v) = d {
                     live[(v as usize) >> 6] &= !(1u64 << ((v as usize) & 63));
                 }
-            }
-            for u in uses {
-                if let Reg::Virt(v) = *u {
+            });
+            super::regalloc::visit_inst_uses(kind, |u| {
+                if let Reg::Virt(v) = u {
                     live[(v as usize) >> 6] |= 1u64 << ((v as usize) & 63);
                 }
-            }
+            });
         }
         blocks.push(flat);
     }
@@ -1173,28 +1166,16 @@ fn is_commutative(op: AluOp) -> bool {
 /// operand `u` dies at the ALU and has a single definition.  This is the
 /// canonical SSA pattern for a loop-carried update (`y = x ^ y`) and removes
 /// both the copy and the edge-block phi copy that follows it.
-fn use_def_sites(
-    mir: &MirFunction,
-) -> (HashMap<Reg, Vec<(u32, usize)>>, HashMap<Reg, Vec<(u32, usize)>>) {
-    let mut uses: HashMap<Reg, Vec<(u32, usize)>> = HashMap::new();
+fn def_sites(mir: &MirFunction) -> HashMap<Reg, Vec<(u32, usize)>> {
     let mut defs: HashMap<Reg, Vec<(u32, usize)>> = HashMap::new();
     for bb in &mir.blocks {
         for (idx, inst) in bb.insts.iter().enumerate() {
-            let (u, d) = super::regalloc::inst_uses_defs_raw(inst);
-            for r in u {
-                uses.entry(r).or_default().push((bb.id, idx));
-            }
-            for r in d {
+            visit_inst_defs(&inst.kind, |r| {
                 defs.entry(r).or_default().push((bb.id, idx));
-            }
-        }
-        let mut tu = Vec::new();
-        term_uses(&bb.term, &mut tu);
-        for r in tu {
-            uses.entry(r).or_default().push((bb.id, bb.insts.len()));
+            });
         }
     }
-    (uses, defs)
+    defs
 }
 
 fn is_copy_to(inst: &MirInst, dst: Reg, src: Reg) -> bool {
@@ -1219,7 +1200,7 @@ fn fold_two_address(
     live_after: &LiveAfter,
     defs: &HashMap<Reg, usize>,
 ) -> bool {
-    let (use_sites, def_sites) = use_def_sites(mir);
+    let def_sites = def_sites(mir);
     let mut reach_cache: HashMap<u32, HashSet<u32>> = HashMap::new();
     let mut renames: HashMap<Reg, Reg> = HashMap::new();
     let mut changed = false;
@@ -1249,7 +1230,9 @@ fn fold_two_address(
             }
             // The logical definition of `d` is exactly this move plus its
             // two-address continuation at i+1.
-            let d_defs = def_sites.get(&d_reg).cloned().unwrap_or_default();
+            let Some(d_defs) = def_sites.get(&d_reg) else {
+                continue;
+            };
             if d_defs.len() != 2
                 || !d_defs.iter().any(|&(b, idx)| b == bid && idx == i)
                 || !d_defs.iter().any(|&(b, idx)| b == bid && idx == i + 1)
@@ -1321,7 +1304,6 @@ fn fold_two_address(
             // by the ALU.  After the rewrite `t` carries the same value and the
             // only reachable redefinitions of `t` are the removable `Mov t,d`
             // copies, so renaming `d` to `t` is safe on every path.
-            let _ = &use_sites;
             // Rewrite `d = s op t` to `t = t op s`; `d` is renamed to `t`
             // everywhere after the ALU.
             mir.blocks[bid as usize].insts[i + 1].kind = MirInstKind::Alu {
@@ -1359,8 +1341,13 @@ fn fold_two_address(
 /// dead after the copy.  The source value is unchanged on every path, so all
 /// uses of `d` can read `s` directly.
 fn inst_def_is_zero_extended(mir: &MirFunction, kind: &MirInstKind, dst: Reg) -> bool {
-    let (_, defs) = super::regalloc::inst_uses_defs_kind(kind);
-    if defs.len() != 1 || defs[0] != dst {
+    let mut count = 0usize;
+    let mut only = None;
+    visit_inst_defs(kind, |r| {
+        count += 1;
+        only = Some(r);
+    });
+    if count != 1 || only != Some(dst) {
         return false;
     }
     let width4 = |r: Reg| mir.vreg_width(r) == 4;
@@ -1416,14 +1403,13 @@ fn collect_zero_ext_defs(mir: &MirFunction) -> HashMap<Reg, bool> {
     let mut def_zero: HashMap<Reg, bool> = HashMap::new();
     for bb in &mir.blocks {
         for inst in &bb.insts {
-            let (_, defs) = inst_uses_defs_kind(&inst.kind);
-            for d in defs {
+            visit_inst_defs(&inst.kind, |d| {
                 if matches!(d, Reg::Virt(_)) {
                     let ok = inst_def_is_zero_extended(mir, &inst.kind, d);
                     let slot = def_zero.entry(d).or_insert(true);
                     *slot &= ok;
                 }
-            }
+            });
         }
     }
     def_zero

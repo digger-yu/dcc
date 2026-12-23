@@ -171,13 +171,24 @@ impl MemOperand {
     }
 }
 
-/// Explicit EFLAGS effect metadata used by verifier / machine passes.
+/// Explicit EFLAGS / memory effect metadata used by verifier / machine passes.
+/// Having one descriptor keeps GVN, frame forwarding, DCE and isel from
+/// independently guessing which instructions may read, write or reorder
+/// memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlagEffect {
     pub reads_eflags: bool,
     pub writes_eflags: bool,
     pub may_trap: bool,
     pub side_effect: bool,
+    /// Instruction reads program memory (including stack/spill slots).
+    pub reads_memory: bool,
+    /// Instruction writes program memory (including stack/spill slots).
+    pub writes_memory: bool,
+    /// Memory access acts as an ordering barrier (call, fence, volatile,
+    /// atomic, inline asm).  Optimisation passes must not move other memory
+    /// operations across it.
+    pub memory_barrier: bool,
     /// Pure (no memory/volatile/flag side effects) and safe to DCE when all
     /// defined values are dead.
     pub pure: bool,
@@ -189,6 +200,9 @@ impl FlagEffect {
         writes_eflags: false,
         may_trap: false,
         side_effect: false,
+        reads_memory: false,
+        writes_memory: false,
+        memory_barrier: false,
         pure: true,
     };
 }
@@ -1098,6 +1112,16 @@ pub(crate) fn frame_base_gp_num(frame_pointer: bool) -> u8 {
 /// pointer is requested.  All caller-saved registers are included; values live
 /// across a call window either avoid them or get saved/restored around that
 /// window.
+/// Reserved encoder scratch register.  It is deliberately outside the
+/// allocatable GP pool; passes must consult `is_encoder_scratch_phys` instead
+/// of hard-coding `10` and silently relying on emitter internals.
+pub const ENCODER_SCRATCH_GP: u8 = 10;
+
+/// Whether a physical GP register is owned by the encoder as a hidden scratch.
+pub fn is_encoder_scratch_phys(p: PhysReg) -> bool {
+    p.class == RegClass::Gp && p.num == ENCODER_SCRATCH_GP
+}
+
 pub fn gp_alloc_pool(frame_pointer: bool) -> Vec<u8> {
     // %r10 stays reserved for the few encoder-internal scratch uses (unsigned
     // int-to-float conversion, large cmp immediates, cmov materialisation);
@@ -1281,11 +1305,63 @@ impl MirInstKind {
                 | Select { .. }
                 | Nop
         );
+        let reads_memory = matches!(
+            self,
+            Load { .. }
+                | AluMem { .. }
+                | MemAlu { .. }
+                | CmpSetMem { .. }
+                | CmovMem { .. }
+                | CallRaw { .. }
+                | Call { .. }
+                | X87Bin { .. }
+                | X87Un { .. }
+                | X87Cmp { .. }
+                | X87Cvt { .. }
+                | X87Env { .. }
+                | AtomicRmw { .. }
+                | AtomicCas { .. }
+                | InlineAsm(..)
+                | GsMem { .. }
+                | SpillLoad { .. }
+                | Prefetch { .. }
+        );
+        let writes_memory = matches!(
+            self,
+            Store { .. }
+                | MemAlu { .. }
+                | CallRaw { .. }
+                | Call { .. }
+                | StoreOutgoing { .. }
+                | SpillStore { .. }
+                | X87Bin { .. }
+                | X87Un { .. }
+                | X87Cvt { .. }
+                | X87StoreSt0 { .. }
+                | X87Env { .. }
+                | AtomicRmw { .. }
+                | AtomicCas { .. }
+                | InlineAsm(..)
+                | GsMem { .. }
+        );
+        let memory_barrier =
+            matches!(
+                self,
+                CallRaw { .. }
+                    | Call { .. }
+                    | Fence
+                    | AtomicRmw { .. }
+                    | AtomicCas { .. }
+                    | InlineAsm(..)
+            ) || matches!(self, Load { volatile: true, .. } | Store { volatile: true, .. });
         FlagEffect {
             reads_eflags: matches!(self, Select { .. } | Cmov { .. } | CmovMem { .. }),
             writes_eflags,
             may_trap: matches!(self, Div { .. }),
             side_effect,
+            reads_memory,
+            writes_memory,
+            memory_barrier,
             pure,
         }
     }
