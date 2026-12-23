@@ -149,8 +149,10 @@ fn fmt_kind(k: &MirInstKind, locs: Option<&[AllocLoc]>) -> String {
             disp,
             width,
             signed,
+            volatile,
         } => format!(
-            "load{}{}({}, {})",
+            "{}load{}{}({}, {})",
+            if *volatile { "v" } else { "" },
             width * 8,
             if *signed { "s" } else { "u" },
             reg(*dst, locs),
@@ -162,7 +164,14 @@ fn fmt_kind(k: &MirInstKind, locs: Option<&[AllocLoc]>) -> String {
             disp,
             src,
             width,
-        } => format!("store{}({}, {})", width * 8, mem(*base, *index, *disp, locs), val(src, locs)),
+            volatile,
+        } => format!(
+            "{}store{}({}, {})",
+            if *volatile { "v" } else { "" },
+            width * 8,
+            mem(*base, *index, *disp, locs),
+            val(src, locs)
+        ),
         MirInstKind::AluMem { op, dst, mem: m } => format!(
             "alu{}mem.{:?}({}, {})",
             m.width * 8,

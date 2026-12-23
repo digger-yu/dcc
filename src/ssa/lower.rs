@@ -46,6 +46,19 @@ type IntHashSet = std::collections::HashSet<usize, std::hash::BuildHasherDefault
 type StrHashMap<V> =
     std::collections::HashMap<String, V, std::hash::BuildHasherDefault<IdentityHasher>>;
 
+fn volatile_scalar_value_ty(ty: &Type) -> bool {
+    !matches!(
+        ty,
+        Type::Array(_, _)
+            | Type::Struct(_, _, _, _, _)
+            | Type::Union(_, _, _, _, _)
+            | Type::Vector(_, _)
+            | Type::Complex(_)
+            | Type::Imaginary(_)
+            | Type::LongDouble
+    )
+}
+
 pub(super) fn lower_lvalue(
     l: &Expr,
     _op: &BinOp,
@@ -132,10 +145,8 @@ pub(super) fn lower_lvalue(
             }
         }
         let addr = b.lower_expr(inner);
-        let store_volatile = match inner.ty() {
-            Type::Ptr(qt) => qt.is_volatile(),
-            _ => false,
-        };
+        let store_volatile = crate::ast::type_has_volatile(&inner.ty());
+        let src_value = src.clone();
         b.emit(Inst {
             dest: None,
             kind: InstKind::Store {
@@ -145,6 +156,21 @@ pub(super) fn lower_lvalue(
             },
             span: span.clone(),
         });
+        if store_volatile && volatile_scalar_value_ty(ty) {
+            // 赋值语句丢弃结果时不能为取值再读一次 volatile 对象；用源值按
+            // 左值类型转换即可（与 `store_to_named_object` 同口径）。
+            let dest = b.fresh("vstore", ty.clone(), span);
+            b.emit(Inst {
+                dest: Some(dest.clone()),
+                kind: InstKind::Cast {
+                    ty: ty.clone(),
+                    e: src_value,
+                },
+                span: span.clone(),
+            });
+            b.define(dest.clone());
+            return Some(dest);
+        }
         // C11 6.5.16p3: 赋值表达式的**值**是左值转换后的左操作数 —— 类型、宽度、
         // 符号性都取左值那一侧。旧实现只发了写、然后把一个**没有任何指令写过**的
         // 临时变量当结果返回, 重建后端给它的栈槽因此是栈垃圾: -O2/-O3 下
@@ -178,10 +204,10 @@ pub(super) fn lower_lvalue(
         // 元素类型 `ty` 定标（`IndexStore{ty: Int}` ⇒ 行首地址 + j*4），不会按行步长算错。
         let a = b.lower_lvalue_base_addr(arr);
         let i = b.lower_expr(idx);
-        let store_volatile = match arr.ty() {
-            Type::Array(elem_qt, _) => elem_qt.is_volatile(),
-            _ => false,
-        };
+        let store_volatile = crate::ast::type_has_volatile(&arr.ty())
+            || matches!(arr.as_ref(), Expr::Ident { name, .. }
+                if b.is_volatile_object_name(&name.name));
+        let src_value = src.clone();
         b.emit(Inst {
             dest: None,
             kind: InstKind::IndexStore {
@@ -193,6 +219,19 @@ pub(super) fn lower_lvalue(
             },
             span: span.clone(),
         });
+        if store_volatile && volatile_scalar_value_ty(ty) {
+            let dest = b.fresh("vidxstore", ty.clone(), span);
+            b.emit(Inst {
+                dest: Some(dest.clone()),
+                kind: InstKind::Cast {
+                    ty: ty.clone(),
+                    e: src_value,
+                },
+                span: span.clone(),
+            });
+            b.define(dest.clone());
+            return Some(dest);
+        }
         // 赋值结果 = 左值转换后的左操作数 (C11 6.5.16p3)，与 `Expr::Deref` 分支同一条
         // 补法: 紧跟元素地址读回一次。`ty` 是本条指令自己的**元素类型**，所以读回宽度
         // 与写宽度一致；步长/偏移仍由 codegen 按 `ty` 算（见上面对基址取地址形态的注释）。
@@ -218,16 +257,14 @@ pub(super) fn lower_lvalue(
     } = l
     {
         let obj_ty = expr.ty();
-        let member_volatile = match (&obj_ty, expr.as_ref()) {
-            (Type::Ptr(qt), _) if *is_arrow => qt.is_volatile(),
-            (_, Expr::Ident { name, .. }) if !*is_arrow => b
-                .func
-                .local_quals
-                .get(name.name.as_str())
-                .map(|q| q.is_volatile())
-                .unwrap_or(false),
-            _ => false,
-        };
+        let member_volatile = crate::ast::type_has_volatile(&obj_ty)
+            || match expr.as_ref() {
+                Expr::Ident { name, .. } => b.is_volatile_object_name(&name.name),
+                Expr::Deref { e, .. } => {
+                    matches!(e.ty(), Type::Ptr(qt) if qt.is_volatile())
+                },
+                _ => false,
+            };
         // 成员写的**基址必须是对象地址**。`b.lower_expr(expr)` 给的是右值形态：基址是
         // struct/union 时发一条聚合拷贝（实测 -O2 下 `g[0].z = p` 变成
         // `rep movsq` 32 字节到 `-0x70(%r13)` 再写字段），于是写进的是帧临时里的副本、
@@ -251,6 +288,7 @@ pub(super) fn lower_lvalue(
                 span: span.clone(),
                 ty: Type::Ptr(TyBox::new(QualType::new(ty.clone()))),
             });
+            let src_value = src.clone();
             b.emit(Inst {
                 dest: None,
                 kind: InstKind::Store {
@@ -260,6 +298,19 @@ pub(super) fn lower_lvalue(
                 },
                 span: span.clone(),
             });
+            if member_volatile && volatile_scalar_value_ty(ty) {
+                let dest = b.fresh("vmemstore", ty.clone(), span);
+                b.emit(Inst {
+                    dest: Some(dest.clone()),
+                    kind: InstKind::Cast {
+                        ty: ty.clone(),
+                        e: src_value,
+                    },
+                    span: span.clone(),
+                });
+                b.define(dest.clone());
+                return Some(dest);
+            }
             // 赋值结果 = 左值转换后的左操作数（C11 6.5.16p3），与 `Expr::Deref` 分支
             // 同一条补法：紧跟同址同类型读回一次，宽度/符号性由后端按 `ty` 发。
             let dest = b.fresh("memstore", ty.clone(), span);

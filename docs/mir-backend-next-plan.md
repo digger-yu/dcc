@@ -652,6 +652,24 @@ done
   - 下一步：转向热循环 spill/调用窗口代价校准与跨块 spill reload 复用；帧流量仍是
     dcc 与 gcc 的第一差距（约 3×），并更新 SQLite 运行时门禁基线（当前约 1.35×
     gcc）。
+  - P3 第十六批（正确性缺口）：**跨 SSA/MIR 的 volatile 语义**
+    - 问题：`MirInstKind::Load/Store` 没有 volatile 位，SSA 的 `is_volatile`
+      在 MIR lowering 被丢弃；GVN 把两次 volatile load 当成同一 memory generation
+      的值合并，`f` 从两次读变成一次；frame 的 store→load 转发也会删掉 volatile
+      局部栈槽访问。此外 SSA 构建器对 `p[i]`（指向 volatile 的指针下标）、
+      volatile 全局字段与全局读写的 `is_volatile` 也不完整，legacy 的
+      `func_refs_volatile` 漏掉指针/引用类型。
+    - 修复：MIR `Load/Store` 增加 `volatile` 字段并在 SSA lowering 透传（含
+      aggregate/128-bit helper 与 SymAddr 全局读写）；GVN 对 volatile load 不编号
+      （返回 opaque 且推进 memory generation，volatile store 亦为屏障）；isel
+      禁止把 volatile load 融合进内存形式；frame 转发/死 store 删除跳过 volatile
+      并把它作为 pending 清空屏障；SSA Builder 增加 volatile globals 集合（MIR 入口
+      由 `ProgramSigs` 传入）并把指针-to-volatile 的 Index/Member/Deref 与全局
+      读写标成 volatile；legacy `func_refs_volatile` 识别指针/引用中的 volatile；
+      volatile 标量赋值表达式结果改为 Cast 源值，不再为丢弃的赋值读回一次
+      volatile 对象。
+    - 回归：新增 `mir_stage_d_volatile_accesses_are_preserved`，在 MIR 与 legacy
+      两条路径逐条核对 volatile 读/写次数；`cargo test --release` 全绿。
 
 ### 复现命令
 

@@ -238,6 +238,9 @@ pub(super) struct Builder {
     analysis_only: bool,
     /// MIR 专用：允许用显式标量初始化降级聚合局部声明（不生成 PreservedDecl）。
     mir_mode: bool,
+    /// 模块级 volatile 全局名集：MIR 路径直接由 AST 建 SSA 时用来给全局
+    /// volatile 的读写补 `is_volatile`（legacy SSA 对含 volatile 全局的函数整函数跳过）。
+    volatile_globals: HashSet<String>,
     /// Active `__attribute__((cleanup))` variables, grouped by lexical scope.
     cleanup_scopes: Vec<Vec<(String, String, Type)>>,
     break_cleanup_depth: Vec<usize>,
@@ -276,6 +279,7 @@ impl Builder {
             bail_cond: false,
             analysis_only,
             mir_mode: false,
+            volatile_globals: HashSet::new(),
             cleanup_scopes: Vec::new(),
             break_cleanup_depth: Vec::new(),
             continue_cleanup_depth: Vec::new(),
@@ -1122,6 +1126,20 @@ impl Builder {
     /// switch case) 的局部、要么是参数、要么是文件作用域对象, 因此
     /// `original_locals ∪ params` 就是「局部」的完整真源; 前提是
     /// [`collect_local_decls`] 对语句形态的遍历是穷举的 (见其注释)。
+    pub(super) fn is_volatile_object_name(&self, name: &str) -> bool {
+        self.volatile_globals.contains(name)
+            || self
+                .func
+                .local_quals
+                .get(name)
+                .is_some_and(|q| q.is_volatile())
+            || self
+                .func
+                .param_quals
+                .get(name)
+                .is_some_and(|q| q.is_volatile())
+    }
+
     pub(super) fn is_local_object(&self, name: &str) -> bool {
         if self.func.original_locals.contains(name) {
             return true;
@@ -1714,19 +1732,22 @@ impl Builder {
     fn lvalue_is_volatile(&self, lv: &Expr) -> bool {
         match lv {
             Expr::Deref { e, .. } => matches!(&e.ty(), Type::Ptr(qt) if qt.is_volatile()),
-            Expr::Index { arr, .. } => matches!(arr.ty(), Type::Array(qt, _) if qt.is_volatile()),
+            Expr::Index { arr, .. } => {
+                crate::ast::type_has_volatile(&arr.ty())
+                    || matches!(arr.as_ref(), Expr::Ident { name, .. }
+                        if self.is_volatile_object_name(&name.name))
+            },
             Expr::Member { expr, is_arrow, .. } => {
-                if *is_arrow {
-                    matches!(&expr.ty(), Type::Ptr(qt) if qt.is_volatile())
-                } else if let Expr::Ident { name, .. } = expr.as_ref() {
-                    self.func
-                        .local_quals
-                        .get(name.name.as_str())
-                        .map(|q| q.is_volatile())
-                        .unwrap_or(false)
-                } else {
-                    false
-                }
+                let obj_ty = expr.ty();
+                crate::ast::type_has_volatile(&obj_ty)
+                    || if *is_arrow {
+                        matches!(&obj_ty, Type::Ptr(qt) if qt.is_volatile())
+                    } else if let Expr::Ident { name, .. } = expr.as_ref() {
+                        self.is_volatile_object_name(&name.name)
+                    } else {
+                        matches!(expr.as_ref(), Expr::Deref { e, .. }
+                            if matches!(e.ty(), Type::Ptr(qt) if qt.is_volatile()))
+                    }
             },
             _ => false,
         }
@@ -2301,9 +2322,14 @@ impl Builder {
                     // 遮蔽它的本地声明 (根因见 `is_local_object`)。
                     if !self.is_local_object(&name.name) {
                         let ro = self.lower_expr(r);
-                        // 含 volatile 全局的函数在 `run_ssa_passes` 入口已被
-                        // `func_refs_volatile` 跳过, 且 `Type` 不携带 quals, 故恒非 volatile。
-                        return self.store_to_named_object(&name.name, var_ty, ro, span, false);
+                        let is_volatile = self.is_volatile_object_name(&name.name);
+                        return self.store_to_named_object(
+                            &name.name,
+                            var_ty,
+                            ro,
+                            span,
+                            is_volatile,
+                        );
                     }
                     // 被取址的标量局部: 写必须落到内存, 否则指针读不到它。
                     if self.is_mem_only_object(&name.name, var_ty) {
@@ -2695,8 +2721,9 @@ impl Builder {
                 let i = self.lower_expr(idx);
                 let dest = target.unwrap_or_else(|| self.fresh("idx", ty.clone(), span));
                 // 数组元素访问的 volatile: 取 arr 类型 (Array(Ptr(QT))) 中 QT 的 volatile.
-                let is_volatile =
-                    matches!(&arr.ty(), Type::Array(elem_qt, _) if elem_qt.is_volatile());
+                let is_volatile = crate::ast::type_has_volatile(&arr.ty())
+                    || matches!(arr.as_ref(), Expr::Ident { name, .. }
+                        if self.is_volatile_object_name(&name.name));
                 self.emit(Inst {
                     dest: Some(dest.clone()),
                     kind: InstKind::IndexLoad {
@@ -2770,16 +2797,14 @@ impl Builder {
                 // `pX = pDb->pBt` 被编成 `movslq (%pDb),%rax`，sqlite3BtreeCursor 收到
                 // 垃圾指针而段错误。
                 // 结构体字段访问: 若对象本身带 volatile, 则访问沿用.
-                let obj_is_volatile = match (&obj_ty, expr.as_ref()) {
-                    (Type::Ptr(qt), _) if *is_arrow => qt.is_volatile(),
-                    (_, Expr::Ident { name, .. }) if !*is_arrow => self
-                        .func
-                        .local_quals
-                        .get(name.name.as_str())
-                        .map(|q| q.is_volatile())
-                        .unwrap_or(false),
-                    _ => false,
-                };
+                let obj_is_volatile = crate::ast::type_has_volatile(&obj_ty)
+                    || match expr.as_ref() {
+                        Expr::Ident { name, .. } => self.is_volatile_object_name(&name.name),
+                        Expr::Deref { e, .. } => {
+                            matches!(e.ty(), Type::Ptr(qt) if qt.is_volatile())
+                        },
+                        _ => false,
+                    };
                 self.emit(Inst {
                     dest: Some(dest.clone()),
                     kind: InstKind::MemberLoad {
@@ -5831,7 +5856,7 @@ pub fn build_from_func_analysis(f: &FuncDecl) -> Option<Function> {
 /// impure `&&`/`||`/`?:` with explicit CFG lowering (and allows loops) because
 /// MIR consumes the CFG directly instead of rebuilding a structured AST.
 pub fn build_from_func_mir(f: &FuncDecl) -> Option<Function> {
-    build_from_func_mir_with_tables(f, None)
+    build_from_func_mir_with_tables(f, None, None)
 }
 
 /// MIR entry with optional static jump-table label map (mangled symbol ->
@@ -5840,6 +5865,7 @@ pub fn build_from_func_mir(f: &FuncDecl) -> Option<Function> {
 pub fn build_from_func_mir_with_tables(
     f: &FuncDecl,
     table_labels: Option<&HashMap<String, Vec<String>>>,
+    volatile_globals: Option<&HashSet<String>>,
 ) -> Option<Function> {
     let addr_taken: HashSet<String> = f
         .body
@@ -5850,9 +5876,16 @@ pub fn build_from_func_mir_with_tables(
     // bail out on: build impure ?:/&&/|| as explicit CFG on the first pass
     // instead of paying for a failed strict build and a second lowering.
     let mut bail_cond = false;
-    if let Some(func) =
-        build_ssa_once(f, addr_taken.clone(), false, true, true, table_labels, &mut bail_cond)
-    {
+    if let Some(func) = build_ssa_once(
+        f,
+        addr_taken.clone(),
+        false,
+        true,
+        true,
+        table_labels,
+        volatile_globals,
+        &mut bail_cond,
+    ) {
         return Some(func);
     }
     // Retry on a private clone after fixing shapes that only the structured
@@ -5892,9 +5925,16 @@ pub fn build_from_func_mir_with_tables(
         return None;
     }
     let mut bail_cond = false;
-    if let Some(func) =
-        build_ssa_once(&owned, addr_taken, false, true, true, table_labels, &mut bail_cond)
-    {
+    if let Some(func) = build_ssa_once(
+        &owned,
+        addr_taken,
+        false,
+        true,
+        true,
+        table_labels,
+        volatile_globals,
+        &mut bail_cond,
+    ) {
         return Some(func);
     }
     None
@@ -5905,7 +5945,7 @@ pub fn build_from_func_mir_with_tables(
 #[cfg(test)]
 pub(crate) fn build_from_func_cond_cfg(f: &FuncDecl) -> Option<Function> {
     let mut cond_bail = false;
-    build_ssa_once(f, HashSet::new(), false, true, false, None, &mut cond_bail)
+    build_ssa_once(f, HashSet::new(), false, true, false, None, None, &mut cond_bail)
 }
 
 fn build_from_func_mode(f: &FuncDecl, analysis_only: bool) -> Option<Function> {
@@ -5923,7 +5963,7 @@ fn build_from_func_mode(f: &FuncDecl, analysis_only: bool) -> Option<Function> {
     // Volatile local names are added after `collect_local_decls` inside
     // `build_ssa_once` (same traversal fills `func.local_quals`), avoiding a
     // second whole-AST declarations pass per function.
-    build_ssa(f, addr_taken, analysis_only)
+    build_ssa(f, addr_taken, analysis_only, None)
 }
 
 /// 给「没能降级的表达式」一个可读的形态名（只用于诊断文本，不参与判据）。
@@ -5941,11 +5981,23 @@ fn expr_shape(e: &Expr) -> &'static str {
     }
 }
 
-fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> Option<Function> {
+fn build_ssa(
+    f: &FuncDecl,
+    addr_taken: HashSet<String>,
+    analysis_only: bool,
+    volatile_globals: Option<&HashSet<String>>,
+) -> Option<Function> {
     let mut bail_cond = false;
-    if let Some(func) =
-        build_ssa_once(f, addr_taken.clone(), analysis_only, false, false, None, &mut bail_cond)
-    {
+    if let Some(func) = build_ssa_once(
+        f,
+        addr_taken.clone(),
+        analysis_only,
+        false,
+        false,
+        None,
+        volatile_globals,
+        &mut bail_cond,
+    ) {
         return Some(func);
     }
     if !analysis_only && bail_cond && if_cond_cfg_retry_for(f) {
@@ -5965,9 +6017,16 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
             || crate::ssa::structure::dispatch_struct_rebuild_enabled();
         if allowed && (!loops || allow_loops) {
             let mut retry_cond = false;
-            if let Some(mut func) =
-                build_ssa_once(f, addr_taken, analysis_only, true, false, None, &mut retry_cond)
-            {
+            if let Some(mut func) = build_ssa_once(
+                f,
+                addr_taken,
+                analysis_only,
+                true,
+                false,
+                None,
+                volatile_globals,
+                &mut retry_cond,
+            ) {
                 // 短路/三元现在是真 CFG（结果落在真局部 + 汇合 phi），结构化重建能
                 // 表达。只有显式实验档才退回平面化直译（用于 A/B 与定位）。
                 if std::env::var("DCC_IF_COND_FLAT").as_deref() == Ok("1") {
@@ -6069,6 +6128,7 @@ fn build_ssa_once(
     if_cond_cfg: bool,
     mir_mode: bool,
     table_labels: Option<&HashMap<String, Vec<String>>>,
+    volatile_globals: Option<&HashSet<String>>,
     bail_cond: &mut bool,
 ) -> Option<Function> {
     // 诊断探针：`DCC_SSA_BUILD_COUNT=1` 时按函数名统计本函数被构建了几次 IR
@@ -6220,6 +6280,9 @@ fn build_ssa_once(
         }
     }
     let mut builder = Builder::new(func, addr_taken, analysis_only);
+    if let Some(vg) = volatile_globals {
+        builder.volatile_globals = vg.clone();
+    }
     builder.if_cond_cfg = if_cond_cfg;
     builder.mir_mode = mir_mode;
     for p in &f.params {

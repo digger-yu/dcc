@@ -1303,7 +1303,15 @@ impl Optimizer {
 
     fn note_side_effects(&mut self, kind: &MirInstKind) {
         let fe = kind.flag_effect();
-        let read_only = matches!(kind, MirInstKind::Load { .. } | MirInstKind::SpillLoad { .. });
+        // A volatile load is an observable read and a memory barrier: it is not
+        // read-only for CSE purposes (it starts a new memory generation).
+        let read_only = matches!(
+            kind,
+            MirInstKind::Load {
+                volatile: false,
+                ..
+            } | MirInstKind::SpillLoad { .. }
+        );
         let mem_write = matches!(
             kind,
             MirInstKind::Store { .. }
@@ -1334,6 +1342,10 @@ impl Optimizer {
     }
 
     fn eval(&mut self, kind: &MirInstKind, state: &mut Facts) -> Option<(Reg, Vid)> {
+        if kind.is_volatile_mem() {
+            // Never intern/CSE a volatile load; the caller records it as opaque.
+            return None;
+        }
         match kind {
             MirInstKind::Mov { dst, src, width } => {
                 let (dc, dw) = self.reg_meta(*dst);
@@ -1510,6 +1522,7 @@ impl Optimizer {
                 disp,
                 width,
                 signed,
+                volatile: _,
             } => {
                 let (dc, dw) = self.reg_meta(*dst);
                 if !matches!(dw, 4 | 8) {
@@ -2492,6 +2505,7 @@ mod tests {
             disp: 0,
             width: 4,
             signed: true,
+            volatile: false,
         };
         f.blocks = vec![block(0, vec![load(r[1]), load(r[2])], ret_reg(r[2]))];
         f.entry = 0;
@@ -2512,6 +2526,7 @@ mod tests {
             disp: 0,
             width: 4,
             signed: true,
+            volatile: false,
         };
         f2.blocks = vec![block(
             0,
@@ -2523,6 +2538,7 @@ mod tests {
                     disp: 0,
                     src: Value::Imm(7),
                     width: 4,
+                    volatile: false,
                 },
                 load2(r2[2]),
             ],
@@ -2555,6 +2571,7 @@ mod tests {
             disp: 0,
             width: 4,
             signed: true,
+            volatile: false,
         };
         f.blocks = vec![
             block(
@@ -2576,6 +2593,7 @@ mod tests {
                     disp: 0,
                     src: Value::Imm(7),
                     width: 4,
+                    volatile: false,
                 }],
                 MirTerm::Jmp(1),
             ),

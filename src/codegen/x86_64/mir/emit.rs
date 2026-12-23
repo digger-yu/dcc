@@ -3135,6 +3135,7 @@ fn emit_inst(
             disp,
             width,
             signed,
+            volatile: _,
         } => emit_load_mem(cg, *dst, &MemOperand::new(*base, *index, *disp, *width, *signed)),
         Store {
             base,
@@ -3142,6 +3143,7 @@ fn emit_inst(
             disp,
             src,
             width,
+            volatile: _,
         } => emit_store_mem(cg, &MemOperand::new(*base, *index, *disp, *width, false), src),
         AluMem { op, dst, mem } => emit_alu_mem(cg, *op, *dst, mem),
         CmpSetMem {
@@ -4150,7 +4152,11 @@ pub(crate) fn lower_mir_for_inline(
     if !lower::rewrite_static_locals(&mut cf, sigs) {
         return None;
     }
-    let ssa = crate::ssa::build_from_func_mir_with_tables(&cf, Some(&sigs.static_table_labels))?;
+    let ssa = crate::ssa::build_from_func_mir_with_tables(
+        &cf,
+        Some(&sigs.static_table_labels),
+        Some(&sigs.volatile_globals),
+    )?;
     let mut mir = lower::lower_function(&cf, &ssa, sigs, cg.target.frame_pointer)?;
     prune_unreachable_blocks(&mut mir);
     Some(mir)
@@ -4281,7 +4287,11 @@ pub(crate) fn try_emit_function(
     let clone_us = t.elapsed().as_micros();
     mir_budget_check!("clone");
     let t = std::time::Instant::now();
-    let mut ssa = crate::ssa::build_from_func_mir_with_tables(&cf, Some(&sigs.static_table_labels));
+    let mut ssa = crate::ssa::build_from_func_mir_with_tables(
+        &cf,
+        Some(&sigs.static_table_labels),
+        Some(&sigs.volatile_globals),
+    );
     if ssa.is_none() {
         let mut sw = cf.clone();
         let mut lowered = crate::ssa::structure::lower_switches_in_func(&mut sw);
@@ -4289,9 +4299,11 @@ pub(crate) fn try_emit_function(
             lowered = crate::ssa::structure::lower_fallthrough_switches_for_ssa_in_func(&mut sw);
         }
         if lowered {
-            if let Some(s) =
-                crate::ssa::build_from_func_mir_with_tables(&sw, Some(&sigs.static_table_labels))
-            {
+            if let Some(s) = crate::ssa::build_from_func_mir_with_tables(
+                &sw,
+                Some(&sigs.static_table_labels),
+                Some(&sigs.volatile_globals),
+            ) {
                 cf = sw;
                 ssa = Some(s);
             }

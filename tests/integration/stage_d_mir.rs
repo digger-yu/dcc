@@ -489,3 +489,81 @@ int main(void) {
         &[],
     );
 }
+
+/// volatile 访问是 C 的可观察副作用：不能被 GVN 合并，也不能被帧转发/拷贝传播删掉。
+/// 尤其要覆盖 SSA 旧闸门漏掉的「指向 volatile 的指针下标」与全局 volatile 字段。
+#[test]
+fn mir_stage_d_volatile_accesses_are_preserved() {
+    const SRC: &str = r#"
+volatile int gv;
+struct S { int x; };
+volatile struct S gs;
+volatile int ga[4];
+int two_global(void) { int a = gv; int b = gv; return a + b; }
+int two_ptr(volatile int *p, int i) { int a = p[i]; int b = p[i]; return a + b; }
+int two_member(void) { int a = gs.x; int b = gs.x; return a + b; }
+int two_index(void) { int a = ga[1]; int b = ga[1]; return a + b; }
+int roundtrip(int v) { gs.x = v; return gs.x; }
+void store_global(int v) { gv = v; }
+"#;
+    let mem_reads = |body: &str| -> usize {
+        body.lines()
+            .filter(|line| {
+                let t = line.trim();
+                t.starts_with("mov")
+                    && t.split_once(|c: char| c.is_whitespace())
+                        .is_some_and(|(_, rest)| {
+                            rest.split(',').next().is_some_and(|op| {
+                                op.contains('(')
+                                    && !op.contains("(%r13)")
+                                    && !op.contains("(%rsp)")
+                                    && !op.contains("(%rbp)")
+                            })
+                        })
+            })
+            .count()
+    };
+    for (tag, envs) in [
+        ("stage-d-mir-volatile", vec![("DCC_MIR", "1")]),
+        ("stage-d-legacy-volatile", vec![("DCC_MIR", "0")]),
+    ] {
+        let (asm, err) = compile_asm_text_with_env(tag, SRC, &["-O2"], &envs);
+        assert!(!asm.is_empty(), "{tag}: dcc -S 失败: {err}");
+        for (name, expect_loads) in [
+            ("two_global", 2),
+            ("two_ptr", 2),
+            ("two_member", 2),
+            ("two_index", 2),
+            ("roundtrip", 1),
+        ] {
+            let body = extract_function_body(&asm, name);
+            assert_eq!(
+                mem_reads(&body),
+                expect_loads,
+                "{tag}/{name}: volatile 读计数错误:\n{body}"
+            );
+        }
+        let mem_writes = |body: &str| -> usize {
+            body.lines()
+                .filter(|line| {
+                    let t = line.trim();
+                    t.starts_with("mov")
+                        && t.split_once(|c: char| c.is_whitespace())
+                            .is_some_and(|(_, rest)| {
+                                rest.split_once(',').is_some_and(|(_, dst)| {
+                                    let dst = dst.trim();
+                                    dst.contains('(')
+                                        && !dst.contains("(%r13)")
+                                        && !dst.contains("(%rsp)")
+                                        && !dst.contains("(%rbp)")
+                                })
+                            })
+                })
+                .count()
+        };
+        for name in ["roundtrip", "store_global"] {
+            let body = extract_function_body(&asm, name);
+            assert_eq!(mem_writes(&body), 1, "{tag}/{name}: volatile 写丢失:\n{body}");
+        }
+    }
+}

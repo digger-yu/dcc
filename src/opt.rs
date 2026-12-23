@@ -2109,7 +2109,10 @@ pub(crate) fn func_refs_volatile(
     volatile_globals: &std::collections::HashSet<String>,
 ) -> bool {
     // volatile 形参: 读它同样必须真的访存, 不能被 SSA 复用。
-    if f.params.iter().any(|p| p.quals.is_volatile()) {
+    if f.params
+        .iter()
+        .any(|p| p.quals.is_volatile() || crate::ast::type_has_volatile(&p.ty))
+    {
         return true;
     }
     if let Some(body) = &f.body {
@@ -2128,7 +2131,7 @@ fn block_item_refs_volatile(item: &BlockItem, vol: &std::collections::HashSet<St
         BlockItem::Decl(Decl::Var(v)) => {
             // 声明的对象本身就是 volatile: 即便初值里没出现 volatile 名字,
             // 后续对它的读也不许被 SSA 复用。
-            if v.quals.is_volatile() {
+            if v.quals.is_volatile() || crate::ast::type_has_volatile(&v.ty) {
                 return true;
             }
             if let Some(init) = &v.init {
@@ -2196,6 +2199,9 @@ fn stmt_refs_volatile(s: &Stmt, vol: &std::collections::HashSet<String>) -> bool
 }
 
 fn expr_refs_volatile(e: &Expr, vol: &std::collections::HashSet<String>) -> bool {
+    if crate::ast::type_has_volatile(&e.ty()) {
+        return true;
+    }
     match e {
         Expr::Ident { name, .. } => vol.contains(name.name.as_str()),
         Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {

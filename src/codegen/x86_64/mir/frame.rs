@@ -3287,6 +3287,11 @@ fn forward_frame_store_loads(mir: &mut MirFunction, slot_offsets: &[i64], frame_
         let mut out: Vec<MirInst> = Vec::with_capacity(old.len());
         let mut pending: HashMap<i64, (u8, Value)> = HashMap::new();
         for mut inst in old {
+            if inst.kind.is_volatile_mem() {
+                // A volatile access is an observable operation and an ordering
+                // barrier: never forward a value across it.
+                pending.clear();
+            }
             let mut handled_store = false;
             match &inst.kind {
                 MirInstKind::Call { .. }
@@ -3309,7 +3314,8 @@ fn forward_frame_store_loads(mir: &mut MirFunction, slot_offsets: &[i64], frame_
                     disp,
                     src,
                     width,
-                } if *base == r13 && index.is_none() => {
+                    volatile,
+                } if *base == r13 && index.is_none() && !*volatile => {
                     let lo = *disp;
                     let hi = lo + *width as i64;
                     pending.retain(|&off, (w, _)| {
@@ -3334,7 +3340,8 @@ fn forward_frame_store_loads(mir: &mut MirFunction, slot_offsets: &[i64], frame_
                     disp,
                     width,
                     signed,
-                } if dp.class == RegClass::Gp && *base == r13 && index.is_none() => {
+                    volatile,
+                } if dp.class == RegClass::Gp && *base == r13 && index.is_none() && !*volatile => {
                     let dst = Reg::Phys(*dp);
                     if let Some((pw, pv)) = pending.get(disp).cloned() {
                         if pw == *width {
@@ -3579,6 +3586,7 @@ fn forward_frame_store_loads(mir: &mut MirFunction, slot_offsets: &[i64], frame_
                 index,
                 disp,
                 width,
+                volatile: false,
                 ..
             } = &inst.kind
             {
@@ -4259,6 +4267,7 @@ mod copy_prop_tests {
                     disp: 0,
                     width: 8,
                     signed: false,
+                    volatile: false,
                 },
             ],
             ret(),
@@ -4368,6 +4377,7 @@ mod copy_prop_tests {
             disp: -8,
             width,
             signed,
+            volatile: false,
         }
     }
 

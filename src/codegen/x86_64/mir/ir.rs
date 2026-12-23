@@ -542,6 +542,9 @@ pub enum MirInstKind {
         disp: i64,
         width: u8,
         signed: bool,
+        /// C `volatile` access: must not be CSE'd, forwarded, fused or
+        /// removed; it also acts as an ordering barrier for memory passes.
+        volatile: bool,
     },
     Store {
         base: Reg,
@@ -549,6 +552,8 @@ pub enum MirInstKind {
         disp: i64,
         src: Value,
         width: u8,
+        /// C `volatile` access (see `Load::volatile`).
+        volatile: bool,
     },
     /// Fused load+ALU memory form: `dst = dst op [mem]` (x86 `alu r, r/m`).
     AluMem {
@@ -1178,6 +1183,14 @@ impl MirInstKind {
             MirInstKind::Call { clobbers, .. } => Some(CallRegMask::from_clobbers(clobbers)),
             _ => None,
         }
+    }
+
+    /// Whether this instruction is a volatile memory access.
+    pub fn is_volatile_mem(&self) -> bool {
+        matches!(
+            self,
+            MirInstKind::Load { volatile: true, .. } | MirInstKind::Store { volatile: true, .. }
+        )
     }
 
     /// Unified EFLAGS/implicit-register effect table.  Kept as a standalone

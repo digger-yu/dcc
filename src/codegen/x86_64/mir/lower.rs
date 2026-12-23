@@ -422,6 +422,7 @@ struct Lowerer<'a> {
     func_names: &'a HashSet<String>,
     defined_funcs: &'a HashSet<String>,
     global_names: &'a HashSet<String>,
+    volatile_globals: &'a HashSet<String>,
     func_params: &'a HashMap<String, Vec<Type>>,
     struct_defs: &'a HashMap<String, (Vec<crate::ast::Field>, bool)>,
     reachable: &'a HashSet<String>,
@@ -465,11 +466,20 @@ impl<'a> Lowerer<'a> {
             || self.param_types.contains_key(name)
     }
 
-    /// Whether an SSA version has already been materialised as a scalar
-    /// virtual register.  A syntactic array type can come from an
-    /// imprecise SSA result type (for example pointer arithmetic keeps the
-    /// lhs array type); those values have a vreg and must not decay to the
-    /// address of a fabricated stack temporary.
+    fn is_volatile_name(&self, name: &str) -> bool {
+        self.volatile_globals.contains(name)
+            || self
+                .ssa
+                .local_quals
+                .get(name)
+                .is_some_and(|q| q.is_volatile())
+            || self
+                .ssa
+                .param_quals
+                .get(name)
+                .is_some_and(|q| q.is_volatile())
+    }
+
     fn var_has_vreg(&self, v: &crate::ssa::ir::SsaVar) -> bool {
         self.vregs
             .get(v.base.as_str())
@@ -580,6 +590,19 @@ impl<'a> Lowerer<'a> {
         size: i64,
         span: &Span,
     ) {
+        self.copy_aggregate_between_v(dst_base, dst_disp, src_base, src_disp, size, span, false);
+    }
+
+    fn copy_aggregate_between_v(
+        &mut self,
+        dst_base: Reg,
+        dst_disp: i64,
+        src_base: Reg,
+        src_disp: i64,
+        size: i64,
+        span: &Span,
+        volatile: bool,
+    ) {
         if size > 128 {
             let ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
             let adjust = |lw: &mut Self, base: Reg, disp: i64| -> Reg {
@@ -630,6 +653,7 @@ impl<'a> Lowerer<'a> {
                         disp: src_disp + off,
                         width: w as u8,
                         signed: false,
+                        volatile,
                     },
                     span,
                 );
@@ -640,6 +664,7 @@ impl<'a> Lowerer<'a> {
                         disp: dst_disp + off,
                         src: Value::Reg(tmp),
                         width: w as u8,
+                        volatile,
                     },
                     span,
                 );
@@ -666,6 +691,7 @@ impl<'a> Lowerer<'a> {
                     disp,
                     src: Value::Reg(src),
                     width: len,
+                    volatile: false,
                 },
                 span,
             );
@@ -694,6 +720,7 @@ impl<'a> Lowerer<'a> {
                         disp: disp + off,
                         src: Value::Reg(tmp),
                         width: w,
+                        volatile: false,
                     },
                     span,
                 );
@@ -1076,6 +1103,8 @@ impl<'a> Lowerer<'a> {
                                 disp: 0,
                                 width: sc.width,
                                 signed: false,
+                                volatile: self.is_volatile_name(name)
+                                    || crate::ast::type_has_volatile(ty),
                             },
                             span,
                         );
@@ -1090,6 +1119,8 @@ impl<'a> Lowerer<'a> {
                             disp: 0,
                             width: sc.width,
                             signed: sc.signed,
+                            volatile: self.is_volatile_name(name)
+                                || crate::ast::type_has_volatile(ty),
                         },
                         span,
                     );
@@ -1149,6 +1180,8 @@ impl<'a> Lowerer<'a> {
                                 disp: 0,
                                 width: sc.width,
                                 signed: false,
+                                volatile: self.is_volatile_name(name)
+                                    || crate::ast::type_has_volatile(ty),
                             },
                             span,
                         );
@@ -1163,6 +1196,8 @@ impl<'a> Lowerer<'a> {
                             disp: 0,
                             width: sc.width,
                             signed: sc.signed,
+                            volatile: self.is_volatile_name(name)
+                                || crate::ast::type_has_volatile(ty),
                         },
                         span,
                     );
@@ -2022,6 +2057,7 @@ impl<'a> Lowerer<'a> {
                         disp,
                         width,
                         signed: false,
+                        volatile: false,
                     },
                     span,
                 );
@@ -2059,6 +2095,7 @@ impl<'a> Lowerer<'a> {
                         disp,
                         width: 8,
                         signed: false,
+                        volatile: false,
                     },
                     span,
                 );
@@ -2071,6 +2108,7 @@ impl<'a> Lowerer<'a> {
                         disp: disp + 8,
                         width: 2,
                         signed: false,
+                        volatile: false,
                     },
                     span,
                 );
@@ -3397,6 +3435,7 @@ impl<'a> Lowerer<'a> {
                 disp: 0,
                 src: Value::Reg(src),
                 width: sc.width,
+                volatile: false,
             },
             span,
         );
@@ -3409,6 +3448,7 @@ impl<'a> Lowerer<'a> {
                 disp: 0,
                 width: sc.width,
                 signed: false,
+                volatile: false,
             },
             span,
         );
@@ -3436,6 +3476,7 @@ impl<'a> Lowerer<'a> {
                     disp: 8,
                     width: 8,
                     signed: false,
+                    volatile: false,
                 },
                 span,
             );
@@ -3484,6 +3525,7 @@ impl<'a> Lowerer<'a> {
                     disp: 8,
                     width: 4,
                     signed: false,
+                    volatile: false,
                 },
                 span,
             );
@@ -3577,6 +3619,7 @@ impl<'a> Lowerer<'a> {
                     disp: 0,
                     width: 8,
                     signed: false,
+                    volatile: false,
                 },
                 span,
             );
@@ -3589,6 +3632,7 @@ impl<'a> Lowerer<'a> {
                     disp: 8,
                     width: 8,
                     signed: false,
+                    volatile: false,
                 },
                 span,
             );
@@ -3748,6 +3792,7 @@ impl<'a> Lowerer<'a> {
                     disp: 0,
                     width: 8,
                     signed: false,
+                    volatile: false,
                 },
                 span,
             );
@@ -3760,6 +3805,7 @@ impl<'a> Lowerer<'a> {
                     disp: 8,
                     width: 4,
                     signed: false,
+                    volatile: false,
                 },
                 span,
             );
@@ -4029,6 +4075,7 @@ impl<'a> Lowerer<'a> {
                 disp: 0,
                 src: val,
                 width,
+                volatile: false,
             },
             span,
         );
@@ -4348,6 +4395,7 @@ impl<'a> Lowerer<'a> {
                     disp: (i * mask_elsz) as i64,
                     width: mask_elsz as u8,
                     signed: !mask_const && mask_sc.signed,
+                    volatile: false,
                 },
                 span,
             );
@@ -4432,6 +4480,7 @@ impl<'a> Lowerer<'a> {
                             disp: 0,
                             width: elem_size as u8,
                             signed: false,
+                            volatile: false,
                         },
                         span,
                     );
@@ -4442,6 +4491,7 @@ impl<'a> Lowerer<'a> {
                             disp,
                             src: Value::Reg(tmp),
                             width: elem_size as u8,
+                            volatile: false,
                         },
                         span,
                     );
@@ -4602,6 +4652,7 @@ impl<'a> Lowerer<'a> {
                             disp: 8,
                             width: 8,
                             signed: false,
+                            volatile: false,
                         },
                         span,
                     );
@@ -4773,6 +4824,7 @@ impl<'a> Lowerer<'a> {
                             disp: off,
                             width: 4,
                             signed: false,
+                            volatile: false,
                         },
                         span,
                     );
@@ -4831,6 +4883,7 @@ impl<'a> Lowerer<'a> {
                             disp: off,
                             width: 4,
                             signed: false,
+                            volatile: false,
                         },
                         span,
                     );
@@ -4915,6 +4968,7 @@ impl<'a> Lowerer<'a> {
                         disp: off,
                         width: 4,
                         signed: false,
+                        volatile: false,
                     },
                     span,
                 );
@@ -4957,6 +5011,7 @@ impl<'a> Lowerer<'a> {
                             disp: 0,
                             src: Value::Reg(env),
                             width: 8,
+                            volatile: false,
                         },
                         span,
                     );
@@ -4984,6 +5039,7 @@ impl<'a> Lowerer<'a> {
                             disp: 0,
                             width: 8,
                             signed: false,
+                            volatile: false,
                         },
                         span,
                     );
@@ -5267,6 +5323,7 @@ impl<'a> Lowerer<'a> {
                             disp: (idx * 8) as i64,
                             src: Value::Reg(Reg::Phys(PhysReg::gp(reg))),
                             width: 8,
+                            volatile: false,
                         },
                         span,
                     );
@@ -5279,6 +5336,7 @@ impl<'a> Lowerer<'a> {
                             disp: (48 + k * 16) as i64,
                             src: Value::Reg(Reg::Phys(PhysReg::xmm(k as u8))),
                             width: 16,
+                            volatile: false,
                         },
                         span,
                     );
@@ -5341,6 +5399,7 @@ impl<'a> Lowerer<'a> {
                             disp: (idx * 8) as i64,
                             width: 8,
                             signed: false,
+                            volatile: false,
                         },
                         span,
                     );
@@ -5367,6 +5426,7 @@ impl<'a> Lowerer<'a> {
                         disp: 0,
                         src: Value::Reg(ret_reg),
                         width: 8,
+                        volatile: false,
                     },
                     span,
                 );
@@ -5377,6 +5437,7 @@ impl<'a> Lowerer<'a> {
                         disp: 8,
                         src: Value::Imm(0),
                         width: 8,
+                        volatile: false,
                     },
                     span,
                 );
@@ -5417,6 +5478,7 @@ impl<'a> Lowerer<'a> {
                         disp: 0,
                         width: 8,
                         signed: false,
+                        volatile: false,
                     },
                     span,
                 );
@@ -5460,6 +5522,7 @@ impl<'a> Lowerer<'a> {
                         disp: 0,
                         width: 4,
                         signed: false,
+                        volatile: false,
                     },
                     span,
                 );
@@ -5570,6 +5633,7 @@ impl<'a> Lowerer<'a> {
                                 disp: 0,
                                 width: 4,
                                 signed: false,
+                                volatile: false,
                             },
                             span,
                         );
@@ -5598,6 +5662,7 @@ impl<'a> Lowerer<'a> {
                                 disp: 0,
                                 src: Value::Reg(cur),
                                 width: 4,
+                                volatile: false,
                             },
                             span,
                         );
@@ -5645,6 +5710,7 @@ impl<'a> Lowerer<'a> {
                                 disp: 0,
                                 width: 4,
                                 signed: false,
+                                volatile: false,
                             },
                             span,
                         );
@@ -5664,6 +5730,7 @@ impl<'a> Lowerer<'a> {
                                 disp: 0,
                                 src: Value::Reg(cur),
                                 width: 4,
+                                volatile: false,
                             },
                             span,
                         );
@@ -5711,6 +5778,7 @@ impl<'a> Lowerer<'a> {
                                 disp: 0,
                                 width: 4,
                                 signed: false,
+                                volatile: false,
                             },
                             span,
                         );
@@ -5730,6 +5798,7 @@ impl<'a> Lowerer<'a> {
                                 disp: 0,
                                 src: Value::Reg(cur),
                                 width: 4,
+                                volatile: false,
                             },
                             span,
                         );
@@ -5777,6 +5846,7 @@ impl<'a> Lowerer<'a> {
                                 disp: 0,
                                 width: 4,
                                 signed: false,
+                                volatile: false,
                             },
                             span,
                         );
@@ -5872,6 +5942,7 @@ impl<'a> Lowerer<'a> {
                         disp: 0,
                         src: Value::Imm(gp_off),
                         width: 4,
+                        volatile: false,
                     },
                     span,
                 );
@@ -5882,6 +5953,7 @@ impl<'a> Lowerer<'a> {
                         disp: 4,
                         src: Value::Imm(fp_off),
                         width: 4,
+                        volatile: false,
                     },
                     span,
                 );
@@ -5903,6 +5975,7 @@ impl<'a> Lowerer<'a> {
                         disp: 8,
                         src: Value::Reg(ovf),
                         width: 8,
+                        volatile: false,
                     },
                     span,
                 );
@@ -5913,6 +5986,7 @@ impl<'a> Lowerer<'a> {
                         disp: 16,
                         src: Value::Reg(reg_save),
                         width: 8,
+                        volatile: false,
                     },
                     span,
                 );
@@ -6191,6 +6265,7 @@ impl<'a> Lowerer<'a> {
                         disp: 0,
                         src: Value::Reg(result),
                         width: sc.width,
+                        volatile: false,
                     },
                     span,
                 );
@@ -6351,6 +6426,7 @@ impl<'a> Lowerer<'a> {
                         disp: 0,
                         src: Value::Reg(c1),
                         width: carry_sc.width,
+                        volatile: false,
                     },
                     span,
                 );
@@ -6737,6 +6813,7 @@ impl<'a> Lowerer<'a> {
                         disp: 0,
                         src: Value::Reg(result),
                         width: sc.width,
+                        volatile: false,
                     },
                     span,
                 );
@@ -6916,6 +6993,7 @@ impl<'a> Lowerer<'a> {
                         disp: 0,
                         width: sc.width,
                         signed: sc.signed,
+                        volatile: false,
                     },
                     span,
                 );
@@ -6944,6 +7022,7 @@ impl<'a> Lowerer<'a> {
                         disp: 0,
                         src: val,
                         width: sc.width,
+                        volatile: false,
                     },
                     span,
                 );
@@ -7137,6 +7216,16 @@ impl<'a> Lowerer<'a> {
     }
 
     fn load_u128_from_addr(&mut self, addr: Reg, disp: i64, span: &Span) -> (Reg, Reg) {
+        self.load_u128_from_addr_v(addr, disp, span, false)
+    }
+
+    fn load_u128_from_addr_v(
+        &mut self,
+        addr: Reg,
+        disp: i64,
+        span: &Span,
+        volatile: bool,
+    ) -> (Reg, Reg) {
         let lo = self.tmp_reg(RegClass::Gp, 8);
         self.emit(
             MirInstKind::Load {
@@ -7146,6 +7235,7 @@ impl<'a> Lowerer<'a> {
                 disp,
                 width: 8,
                 signed: false,
+                volatile,
             },
             span,
         );
@@ -7158,6 +7248,7 @@ impl<'a> Lowerer<'a> {
                 disp: disp + 8,
                 width: 8,
                 signed: false,
+                volatile,
             },
             span,
         );
@@ -7165,6 +7256,18 @@ impl<'a> Lowerer<'a> {
     }
 
     fn store_u128_to_addr(&mut self, addr: Reg, disp: i64, lo: Reg, hi: Reg, span: &Span) {
+        self.store_u128_to_addr_v(addr, disp, lo, hi, span, false)
+    }
+
+    fn store_u128_to_addr_v(
+        &mut self,
+        addr: Reg,
+        disp: i64,
+        lo: Reg,
+        hi: Reg,
+        span: &Span,
+        volatile: bool,
+    ) {
         self.emit(
             MirInstKind::Store {
                 base: addr,
@@ -7172,6 +7275,7 @@ impl<'a> Lowerer<'a> {
                 disp,
                 src: Value::Reg(lo),
                 width: 8,
+                volatile,
             },
             span,
         );
@@ -7182,6 +7286,7 @@ impl<'a> Lowerer<'a> {
                 disp: disp + 8,
                 src: Value::Reg(hi),
                 width: 8,
+                volatile,
             },
             span,
         );
@@ -7385,6 +7490,7 @@ impl<'a> Lowerer<'a> {
                 disp: 0,
                 src: Value::Reg(lo),
                 width: 8,
+                volatile: false,
             },
             span,
         );
@@ -7395,6 +7501,7 @@ impl<'a> Lowerer<'a> {
                 disp: 8,
                 src: Value::Reg(hi),
                 width: 8,
+                volatile: false,
             },
             span,
         );
@@ -9169,6 +9276,7 @@ impl<'a> Lowerer<'a> {
                 disp: off_disp,
                 width: 4,
                 signed: false,
+                volatile: false,
             },
             span,
         );
@@ -9216,6 +9324,7 @@ impl<'a> Lowerer<'a> {
                 disp: 16,
                 width: 8,
                 signed: false,
+                volatile: false,
             },
             span,
         );
@@ -9229,6 +9338,7 @@ impl<'a> Lowerer<'a> {
                 disp: 8,
                 width: 8,
                 signed: false,
+                volatile: false,
             },
             span,
         );
@@ -9301,6 +9411,7 @@ impl<'a> Lowerer<'a> {
                 disp: off_disp,
                 src: Value::Reg(new_off),
                 width: 4,
+                volatile: false,
             },
             span,
         );
@@ -9322,6 +9433,7 @@ impl<'a> Lowerer<'a> {
                 disp: 8,
                 src: Value::Reg(new_ovf),
                 width: 8,
+                volatile: false,
             },
             span,
         );
@@ -9339,6 +9451,7 @@ impl<'a> Lowerer<'a> {
                 disp: 0,
                 width: sc.width,
                 signed: sc.signed,
+                volatile: false,
             },
             span,
         );
@@ -9356,6 +9469,7 @@ impl<'a> Lowerer<'a> {
                 disp: 0,
                 width: 8,
                 signed: false,
+                volatile: false,
             },
             span,
         );
@@ -9368,6 +9482,7 @@ impl<'a> Lowerer<'a> {
                 disp: 8,
                 width: 8,
                 signed: false,
+                volatile: false,
             },
             span,
         );
@@ -9409,6 +9524,7 @@ impl<'a> Lowerer<'a> {
                 disp: 0,
                 width: 4,
                 signed: false,
+                volatile: false,
             },
             span,
         );
@@ -9421,6 +9537,7 @@ impl<'a> Lowerer<'a> {
                 disp: 4,
                 width: 4,
                 signed: false,
+                volatile: false,
             },
             span,
         );
@@ -9520,6 +9637,7 @@ impl<'a> Lowerer<'a> {
                 disp: 16,
                 width: 8,
                 signed: false,
+                volatile: false,
             },
             span,
         );
@@ -9532,6 +9650,7 @@ impl<'a> Lowerer<'a> {
                 disp: 8,
                 width: 8,
                 signed: false,
+                volatile: false,
             },
             span,
         );
@@ -9571,6 +9690,7 @@ impl<'a> Lowerer<'a> {
                     disp: 8,
                     src: Value::Reg(new_ovf),
                     width: 8,
+                    volatile: false,
                 },
                 span,
             );
@@ -9633,6 +9753,7 @@ impl<'a> Lowerer<'a> {
                     disp: 8,
                     src: Value::Reg(new_ovf),
                     width: 8,
+                    volatile: false,
                 },
                 span,
             );
@@ -9672,6 +9793,7 @@ impl<'a> Lowerer<'a> {
                     disp: 0,
                     src: Value::Reg(gp_new),
                     width: 4,
+                    volatile: false,
                 },
                 span,
             );
@@ -9710,6 +9832,7 @@ impl<'a> Lowerer<'a> {
                     disp: 4,
                     src: Value::Reg(fp_new),
                     width: 4,
+                    volatile: false,
                 },
                 span,
             );
@@ -9731,6 +9854,7 @@ impl<'a> Lowerer<'a> {
                     disp: 8,
                     src: Value::Reg(ovf_new),
                     width: 8,
+                    volatile: false,
                 },
                 span,
             );
@@ -10136,6 +10260,7 @@ impl<'a> Lowerer<'a> {
                     disp,
                     src: Value::Reg(src),
                     width: len,
+                    volatile: false,
                 },
                 span,
             );
@@ -10153,6 +10278,7 @@ impl<'a> Lowerer<'a> {
                 disp: 0,
                 src: Value::Reg(src),
                 width: 16,
+                volatile: false,
             },
             span,
         );
@@ -10323,6 +10449,7 @@ impl<'a> Lowerer<'a> {
                             disp: off,
                             width: elem_sc.width,
                             signed: false,
+                            volatile: false,
                         },
                         span,
                     );
@@ -10337,6 +10464,7 @@ impl<'a> Lowerer<'a> {
                             disp: off,
                             width: elem_sc.width,
                             signed: elem_sc.signed,
+                            volatile: false,
                         },
                         span,
                     );
@@ -10430,6 +10558,7 @@ impl<'a> Lowerer<'a> {
                     disp: off,
                     src: Value::Reg(work),
                     width: elem_sc.width,
+                    volatile: false,
                 },
                 span,
             );
@@ -10870,6 +10999,7 @@ impl<'a> Lowerer<'a> {
                         disp: off,
                         width: elem_sc.width,
                         signed: false,
+                        volatile: false,
                     },
                     span,
                 );
@@ -10901,6 +11031,7 @@ impl<'a> Lowerer<'a> {
                         disp: off,
                         width: elem_sc.width,
                         signed: elem_sc.signed,
+                        volatile: false,
                     },
                     span,
                 );
@@ -10939,6 +11070,7 @@ impl<'a> Lowerer<'a> {
                     disp: off,
                     src: Value::Reg(work),
                     width: elem_sc.width,
+                    volatile: false,
                 },
                 span,
             );
@@ -10987,6 +11119,7 @@ impl<'a> Lowerer<'a> {
                         disp: 0,
                         src: v,
                         width: sc.width,
+                        volatile: false,
                     },
                     span,
                 );
@@ -11011,6 +11144,7 @@ impl<'a> Lowerer<'a> {
                         disp: 0,
                         src: v,
                         width: 8,
+                        volatile: false,
                     },
                     span,
                 );
@@ -11040,6 +11174,7 @@ impl<'a> Lowerer<'a> {
                 disp: 0,
                 width: sc.width,
                 signed: !sc.is_float && sc.signed,
+                volatile: false,
             },
             span,
         );
@@ -11074,6 +11209,7 @@ impl<'a> Lowerer<'a> {
                 disp: 0,
                 src: Value::Reg(lo),
                 width: 8,
+                volatile: false,
             },
             span,
         );
@@ -11093,6 +11229,7 @@ impl<'a> Lowerer<'a> {
                 disp: 8,
                 src: Value::Reg(hi),
                 width: 2,
+                volatile: false,
             },
             span,
         );
@@ -11119,6 +11256,7 @@ impl<'a> Lowerer<'a> {
                     disp: (idx * 8) as i64,
                     src: Value::Reg(r),
                     width: 8,
+                    volatile: false,
                 },
                 span,
             );
@@ -11194,6 +11332,7 @@ impl<'a> Lowerer<'a> {
                     disp: 0,
                     src: Value::Reg(r),
                     width: sc.width,
+                    volatile: false,
                 },
                 span,
             );
@@ -11237,6 +11376,7 @@ impl<'a> Lowerer<'a> {
                 disp: 0,
                 src: Value::Reg(wreg),
                 width: 8,
+                volatile: false,
             },
             span,
         );
@@ -11341,6 +11481,7 @@ impl<'a> Lowerer<'a> {
                 disp: 0,
                 width: to.width,
                 signed: !to.is_float && to.signed,
+                volatile: false,
             },
             span,
         );
@@ -11486,6 +11627,7 @@ impl<'a> Lowerer<'a> {
                 disp: 0,
                 width: 8,
                 signed: false,
+                volatile: false,
             },
             span,
         );
@@ -11498,6 +11640,7 @@ impl<'a> Lowerer<'a> {
                 disp: 8,
                 width: 8,
                 signed: false,
+                volatile: false,
             },
             span,
         );
@@ -11559,6 +11702,7 @@ impl<'a> Lowerer<'a> {
                 disp: 0,
                 src: Value::Reg(lo),
                 width: 8,
+                volatile: false,
             },
             span,
         );
@@ -11569,6 +11713,7 @@ impl<'a> Lowerer<'a> {
                 disp: 8,
                 src: Value::Reg(hi),
                 width: 8,
+                volatile: false,
             },
             span,
         );
@@ -11689,6 +11834,7 @@ impl<'a> Lowerer<'a> {
                 disp,
                 width: sc.width,
                 signed: !sc.is_float && sc.signed,
+                volatile: false,
             },
             span,
         );
@@ -11711,6 +11857,7 @@ impl<'a> Lowerer<'a> {
                 disp,
                 src: val,
                 width: sc.width,
+                volatile: false,
             },
             span,
         );
@@ -12996,6 +13143,7 @@ impl<'a> Lowerer<'a> {
                 disp: 0,
                 src: v,
                 width,
+                volatile: false,
             },
             span,
         );
@@ -13045,6 +13193,7 @@ impl<'a> Lowerer<'a> {
                         disp: 0,
                         src: val,
                         width: vsc.width.max(1),
+                        volatile: false,
                     },
                     span,
                 );
@@ -13866,6 +14015,7 @@ impl<'a> Lowerer<'a> {
                             disp: 0,
                             width: load_width,
                             signed: !is_xmm && !is_cc && sc.signed,
+                            volatile: false,
                         },
                         span,
                     );
@@ -13888,6 +14038,7 @@ impl<'a> Lowerer<'a> {
                             disp: 0,
                             width: sc.width.max(1),
                             signed: !is_xmm && sc.signed,
+                            volatile: false,
                         },
                         span,
                     );
@@ -13898,6 +14049,7 @@ impl<'a> Lowerer<'a> {
                             disp: 0,
                             src: Value::Reg(tmp),
                             width: sc.width.max(1),
+                            volatile: false,
                         },
                         span,
                     );
@@ -13913,6 +14065,7 @@ impl<'a> Lowerer<'a> {
                             disp: 0,
                             width: sc.width.max(1),
                             signed: !sc.is_float && sc.signed,
+                            volatile: false,
                         },
                         span,
                     );
@@ -14374,19 +14527,20 @@ impl<'a> Lowerer<'a> {
                 }
                 Some(())
             },
-            InstKind::Load { e, ty, .. } => {
+            InstKind::Load { e, ty, is_volatile } => {
+                let vol = *is_volatile;
                 if aggregate_ty(ty) {
                     let dest = inst.dest.as_ref()?;
                     let dst_addr = self.aggregate_dest_addr(dest, ty, span)?;
                     let src_addr = self.aggregate_operand_addr(e, ty, span)?;
                     let size = ty.size().max(1) as i64;
-                    self.copy_aggregate_between(dst_addr, 0, src_addr, 0, size, span);
+                    self.copy_aggregate_between_v(dst_addr, 0, src_addr, 0, size, span, vol);
                     return Some(());
                 }
                 if is_128_ty(ty) {
                     let dest = inst.dest.as_ref()?;
                     let base = self.operand_as_address(e, span)?;
-                    let (lo, hi) = self.load_u128_from_addr(base, 0, span);
+                    let (lo, hi) = self.load_u128_from_addr_v(base, 0, span, vol);
                     self.write_u128_slot(dest, ty, lo, hi, span)?;
                     return Some(());
                 }
@@ -14424,18 +14578,24 @@ impl<'a> Lowerer<'a> {
                         disp: 0,
                         width: sc.width,
                         signed: sc.signed,
+                        volatile: vol,
                     },
                     span,
                 );
                 Some(())
             },
-            InstKind::Store { e, src, .. } => {
+            InstKind::Store {
+                e,
+                src,
+                is_volatile,
+            } => {
+                let vol = *is_volatile;
                 let base = self.operand_as_address(e, span)?;
                 let ty = Self::pointee_type_of_operand(e).unwrap_or(Type::Long);
                 if aggregate_ty(&ty) {
                     let src_addr = self.value_addr_for_type(src, &ty, span)?;
                     let size = ty.size().max(1) as i64;
-                    self.copy_aggregate_between(base, 0, src_addr, 0, size, span);
+                    self.copy_aggregate_between_v(base, 0, src_addr, 0, size, span, vol);
                     return Some(());
                 }
                 if is_128_ty(&ty) {
@@ -14447,6 +14607,7 @@ impl<'a> Lowerer<'a> {
                                 disp: 0,
                                 src: Value::Reg(lo),
                                 width: 8,
+                                volatile: vol,
                             },
                             span,
                         );
@@ -14457,6 +14618,7 @@ impl<'a> Lowerer<'a> {
                                 disp: 8,
                                 src: Value::Reg(hi),
                                 width: 8,
+                                volatile: vol,
                             },
                             span,
                         );
@@ -14473,6 +14635,7 @@ impl<'a> Lowerer<'a> {
                             disp: 0,
                             src: Value::Reg(lo),
                             width: sc.width,
+                            volatile: vol,
                         },
                         span,
                     );
@@ -14488,12 +14651,18 @@ impl<'a> Lowerer<'a> {
                         disp: 0,
                         src: v,
                         width: sc.width,
+                        volatile: vol,
                     },
                     span,
                 );
                 Some(())
             },
-            InstKind::IndexLoad { arr, idx, ty, .. } => {
+            InstKind::IndexLoad {
+                arr,
+                idx,
+                ty,
+                is_volatile,
+            } => {
                 if Self::static_index_out_of_bounds(arr, idx) {
                     let dest = inst.dest.as_ref()?;
                     let sc = scalar_of(&dest.ty)?;
@@ -14509,6 +14678,7 @@ impl<'a> Lowerer<'a> {
                     return Some(());
                 }
                 let dest = inst.dest.as_ref()?;
+                let vol = *is_volatile;
                 let base = self.array_base_addr(arr, span)?;
                 let elem = ty.size().max(1) as i64;
                 let iv = self.scale_index_to_i64(idx, span)?;
@@ -14540,7 +14710,7 @@ impl<'a> Lowerer<'a> {
                         base
                     };
                     let size = elem;
-                    self.copy_aggregate_between(dst_addr, 0, src_addr, 0, size, span);
+                    self.copy_aggregate_between_v(dst_addr, 0, src_addr, 0, size, span, vol);
                     return Some(());
                 }
                 if is_128_ty(ty) {
@@ -14562,7 +14732,7 @@ impl<'a> Lowerer<'a> {
                     } else {
                         base
                     };
-                    let (lo, hi) = self.load_u128_from_addr(addr, 0, span);
+                    let (lo, hi) = self.load_u128_from_addr_v(addr, 0, span, vol);
                     self.write_u128_slot(dest, ty, lo, hi, span)?;
                     return Some(());
                 }
@@ -14576,17 +14746,23 @@ impl<'a> Lowerer<'a> {
                         disp,
                         width: sc.width,
                         signed: sc.signed,
+                        volatile: vol,
                     },
                     span,
                 );
                 Some(())
             },
             InstKind::IndexStore {
-                arr, idx, src, ty, ..
+                arr,
+                idx,
+                src,
+                ty,
+                is_volatile,
             } => {
                 if Self::static_index_out_of_bounds(arr, idx) {
                     return Some(());
                 }
+                let vol = *is_volatile;
                 let base = self.array_base_addr(arr, span)?;
                 let elem = ty.size().max(1) as i64;
                 let iv = self.scale_index_to_i64(idx, span)?;
@@ -14617,7 +14793,7 @@ impl<'a> Lowerer<'a> {
                         base
                     };
                     let src_addr = self.value_addr_for_type(src, ty, span)?;
-                    self.copy_aggregate_between(dst_addr, 0, src_addr, 0, elem, span);
+                    self.copy_aggregate_between_v(dst_addr, 0, src_addr, 0, elem, span, vol);
                     return Some(());
                 }
                 if is_128_ty(ty) {
@@ -14640,7 +14816,7 @@ impl<'a> Lowerer<'a> {
                         base
                     };
                     let (lo, hi) = self.read_u128_operand(src, span)?;
-                    self.store_u128_to_addr(addr, 0, lo, hi, span);
+                    self.store_u128_to_addr_v(addr, 0, lo, hi, span, vol);
                     return Some(());
                 }
                 let sc = scalar_of(ty)?;
@@ -14653,6 +14829,7 @@ impl<'a> Lowerer<'a> {
                         disp,
                         src: v,
                         width: sc.width,
+                        volatile: vol,
                     },
                     span,
                 );
@@ -14695,8 +14872,10 @@ impl<'a> Lowerer<'a> {
                 field,
                 ty,
                 is_arrow,
+                is_volatile,
                 ..
             } => {
+                let vol = *is_volatile;
                 let dest = inst.dest.as_ref()?;
                 if field == "__real__" || field == "__imag__" {
                     if let Some((_inner, disp)) =
@@ -14706,7 +14885,7 @@ impl<'a> Lowerer<'a> {
                         if matches!(ty, Type::LongDouble) {
                             let dst_addr = self.aggregate_dest_addr(dest, ty, span)?;
                             let src = self.complex_comp_addr(base, disp, span);
-                            self.copy_aggregate_between(dst_addr, 0, src, 0, 16, span);
+                            self.copy_aggregate_between_v(dst_addr, 0, src, 0, 16, span, vol);
                         } else {
                             let dst = self.dest_vreg(dest)?;
                             let sc = scalar_of(ty)?;
@@ -14718,6 +14897,7 @@ impl<'a> Lowerer<'a> {
                                     disp,
                                     width: sc.width,
                                     signed: !sc.is_float && sc.signed,
+                                    volatile: false,
                                 },
                                 span,
                             );
@@ -14746,7 +14926,7 @@ impl<'a> Lowerer<'a> {
                     }
                     let dst_addr = self.aggregate_dest_addr(dest, ty, span)?;
                     let size = ty.size().max(1) as i64;
-                    self.copy_aggregate_between(dst_addr, 0, base, disp, size, span);
+                    self.copy_aggregate_between_v(dst_addr, 0, base, disp, size, span, vol);
                     return Some(());
                 }
                 if is_128_ty(ty) {
@@ -14755,7 +14935,7 @@ impl<'a> Lowerer<'a> {
                             return None;
                         }
                     }
-                    let (lo, hi) = self.load_u128_from_addr(base, disp, span);
+                    let (lo, hi) = self.load_u128_from_addr_v(base, disp, span, vol);
                     self.write_u128_slot(dest, ty, lo, hi, span)?;
                     return Some(());
                 }
@@ -14773,6 +14953,7 @@ impl<'a> Lowerer<'a> {
                             disp,
                             width: unit as u8,
                             signed: false,
+                            volatile: vol,
                         },
                         span,
                     );
@@ -14838,6 +15019,7 @@ impl<'a> Lowerer<'a> {
                             disp,
                             width: sc.width,
                             signed: sc.signed,
+                            volatile: vol,
                         },
                         span,
                     );
@@ -14851,8 +15033,10 @@ impl<'a> Lowerer<'a> {
                 src,
                 ty,
                 is_arrow,
+                is_volatile,
                 ..
             } => {
+                let vol = *is_volatile;
                 if field == "__real__" || field == "__imag__" {
                     if let Some((_inner, disp)) =
                         Self::complex_member_layout(obj_ty, *is_arrow, field)
@@ -14861,7 +15045,7 @@ impl<'a> Lowerer<'a> {
                         if matches!(ty, Type::LongDouble) {
                             let src_addr = self.long_double_value_addr(src, span)?;
                             let dst = self.complex_comp_addr(base, disp, span);
-                            self.copy_aggregate_between(dst, 0, src_addr, 0, 16, span);
+                            self.copy_aggregate_between_v(dst, 0, src_addr, 0, 16, span, vol);
                         } else {
                             let sc = scalar_of(ty)?;
                             let v = self.lower_operand_value(src, Some(sc), span)?;
@@ -14873,6 +15057,7 @@ impl<'a> Lowerer<'a> {
                                     disp,
                                     src: v,
                                     width: sc.width,
+                                    volatile: vol,
                                 },
                                 span,
                             );
@@ -14894,7 +15079,7 @@ impl<'a> Lowerer<'a> {
                     }
                     let src_addr = self.value_addr_for_type(src, ty, span)?;
                     let size = ty.size().max(1) as i64;
-                    self.copy_aggregate_between(base, disp, src_addr, 0, size, span);
+                    self.copy_aggregate_between_v(base, disp, src_addr, 0, size, span, vol);
                     return Some(());
                 }
                 if is_128_ty(ty) {
@@ -14904,7 +15089,7 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                     let (lo, hi) = self.read_u128_operand(src, span)?;
-                    self.store_u128_to_addr(base, disp, lo, hi, span);
+                    self.store_u128_to_addr_v(base, disp, lo, hi, span, vol);
                     return Some(());
                 }
                 let sc = scalar_of(ty)?;
@@ -14921,6 +15106,7 @@ impl<'a> Lowerer<'a> {
                             disp,
                             width: unit as u8,
                             signed: false,
+                            volatile: vol,
                         },
                         span,
                     );
@@ -14981,6 +15167,7 @@ impl<'a> Lowerer<'a> {
                             disp,
                             src: Value::Reg(tmp),
                             width: unit as u8,
+                            volatile: vol,
                         },
                         span,
                     );
@@ -14992,6 +15179,7 @@ impl<'a> Lowerer<'a> {
                             disp,
                             src: v,
                             width: sc.width,
+                            volatile: vol,
                         },
                         span,
                     );
@@ -15986,6 +16174,7 @@ pub struct ProgramSigs {
     pub(crate) func_names: HashSet<String>,
     pub(crate) defined_funcs: HashSet<String>,
     pub(crate) global_names: HashSet<String>,
+    pub(crate) volatile_globals: HashSet<String>,
     pub(crate) func_params: HashMap<String, Vec<Type>>,
     /// Function name -> (source name, mangled symbol, line, col) for static
     /// locals.  The MIR path rewrites static-local declarations/references in
@@ -16086,6 +16275,21 @@ impl ProgramSigs {
             }
             static_locals.insert(fname, entries);
         }
+        let mut volatile_globals: HashSet<String> = crate::frame_guard::volatile_global_names(prog);
+        for d in &prog.decls {
+            if let crate::ast::Decl::Var(v) = d {
+                if crate::ast::type_has_volatile(&v.ty) {
+                    volatile_globals.insert(v.name.name.to_string());
+                }
+            }
+        }
+        for list in sl.by_function.values() {
+            for info in list {
+                if info.quals.is_volatile() || crate::ast::type_has_volatile(&info.ty) {
+                    volatile_globals.insert(info.mangled_name.clone());
+                }
+            }
+        }
         let mut struct_defs: HashMap<String, (Vec<crate::ast::Field>, bool)> = HashMap::new();
         fn scan_decls(
             decls: &[crate::ast::Decl],
@@ -16120,6 +16324,7 @@ impl ProgramSigs {
             func_names: names,
             defined_funcs: defined,
             global_names: globals,
+            volatile_globals,
             func_params: params,
             static_locals,
             runtime_init_static_locals,
@@ -16282,6 +16487,7 @@ impl<'a> Lowerer<'a> {
                                 disp: off,
                                 width: w as u8,
                                 signed: false,
+                                volatile: false,
                             },
                             span,
                         );
@@ -16292,6 +16498,7 @@ impl<'a> Lowerer<'a> {
                                 disp: off,
                                 src: Value::Reg(tmp),
                                 width: w as u8,
+                                volatile: false,
                             },
                             span,
                         );
@@ -16390,6 +16597,7 @@ impl<'a> Lowerer<'a> {
                                 disp: off,
                                 src,
                                 width: w as u8,
+                                volatile: false,
                             },
                             span,
                         );
@@ -17667,6 +17875,7 @@ pub(crate) fn lower_function(
         func_names: &sigs.func_names,
         defined_funcs: &sigs.defined_funcs,
         global_names: &sigs.global_names,
+        volatile_globals: &sigs.volatile_globals,
         func_params: &sigs.func_params,
         struct_defs: &sigs.struct_defs,
         reachable: &reachable,
@@ -17832,6 +18041,7 @@ pub(crate) fn lower_function(
                     disp: (i as i64) * 8,
                     src: Value::Reg(Reg::Phys(PhysReg::gp(*r))),
                     width: 8,
+                    volatile: false,
                 },
                 &va_span,
             );
@@ -17844,6 +18054,7 @@ pub(crate) fn lower_function(
                     disp: 48 + (i as i64) * 16,
                     src: Value::Reg(Reg::Phys(PhysReg::xmm(i))),
                     width: 16,
+                    volatile: false,
                 },
                 &va_span,
             );
@@ -17950,6 +18161,7 @@ pub(crate) fn lower_function(
                         disp: stack_off,
                         width: sc.width,
                         signed: false,
+                        volatile: false,
                     },
                     &p.span,
                 );
@@ -17976,6 +18188,7 @@ pub(crate) fn lower_function(
                     disp: stack_off,
                     width: sc.width,
                     signed: sc.signed,
+                    volatile: false,
                 },
                 &p.span,
             );
@@ -18007,6 +18220,7 @@ pub(crate) fn lower_function(
                     disp: 0,
                     src: Value::Reg(src),
                     width: sc.width,
+                    volatile: false,
                 },
                 &p.span,
             );

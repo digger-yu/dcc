@@ -241,6 +241,7 @@ fn fuse_memory_ops(mir: &mut MirFunction) {
                             disp,
                             width: lw,
                             signed: lsigned,
+                            volatile: false,
                         },
                         MirInstKind::Convert {
                             dst: cdst,
@@ -328,6 +329,7 @@ fn fuse_memory_ops(mir: &mut MirFunction) {
                             disp,
                             width: lw,
                             signed,
+                            volatile: false,
                         },
                         MirInstKind::Alu {
                             op,
@@ -365,6 +367,7 @@ fn fuse_memory_ops(mir: &mut MirFunction) {
                             disp,
                             width: lw,
                             signed,
+                            volatile: false,
                         },
                         MirInstKind::CmpSet {
                             dst,
@@ -453,6 +456,7 @@ fn fuse_memory_ops(mir: &mut MirFunction) {
                             disp,
                             width: lw,
                             signed,
+                            volatile: false,
                         },
                         MirInstKind::Cmov {
                             dst,
@@ -1180,6 +1184,7 @@ fn emit_call_load_gp_bytes(
                     disp,
                     width: len,
                     signed: false,
+                    volatile: false,
                 },
                 span.clone(),
             )
@@ -1202,6 +1207,7 @@ fn emit_call_load_gp_bytes(
                         disp,
                         width: w,
                         signed: false,
+                        volatile: false,
                     },
                     span.clone(),
                 )
@@ -1218,6 +1224,7 @@ fn emit_call_load_gp_bytes(
                         disp: disp + off,
                         width: w,
                         signed: false,
+                        volatile: false,
                     },
                     span.clone(),
                 )
@@ -1273,6 +1280,7 @@ fn emit_call_store_gp_bytes(
                     disp,
                     src: Value::Reg(src),
                     width: len,
+                    volatile: false,
                 },
                 span.clone(),
             )
@@ -1307,6 +1315,7 @@ fn emit_call_store_gp_bytes(
                         disp: disp + off,
                         src: Value::Reg(tmp),
                         width: w,
+                        volatile: false,
                     },
                     span.clone(),
                 )
@@ -1356,6 +1365,7 @@ fn emit_call_store_mem_to_outgoing(
                         disp: src_disp + off,
                         width: w as u8,
                         signed: false,
+                        volatile: false,
                     },
                     span.clone(),
                 )
@@ -1404,6 +1414,7 @@ fn emit_call_copy_mem_bytes(
                         disp: src_disp + off,
                         width: w as u8,
                         signed: false,
+                        volatile: false,
                     },
                     span.clone(),
                 )
@@ -1417,6 +1428,7 @@ fn emit_call_copy_mem_bytes(
                         disp: dst_disp + off,
                         src: Value::Reg(tmp),
                         width: w as u8,
+                        volatile: false,
                     },
                     span.clone(),
                 )
@@ -1453,6 +1465,7 @@ fn emit_call_store_mem_to_base(
                         disp: src_disp + off,
                         width: w as u8,
                         signed: false,
+                        volatile: false,
                     },
                     span.clone(),
                 )
@@ -1466,6 +1479,7 @@ fn emit_call_store_mem_to_base(
                         disp: dst_disp + off,
                         src: Value::Reg(tmp),
                         width: w as u8,
+                        volatile: false,
                     },
                     span.clone(),
                 )
@@ -1496,6 +1510,7 @@ fn emit_call_store_xmm_bytes(
                     disp,
                     src: Value::Reg(Reg::Phys(src)),
                     width: len,
+                    volatile: false,
                 },
                 span.clone(),
             )
@@ -1527,6 +1542,7 @@ fn emit_call_store_xmm_bytes(
                 disp: 0,
                 src: Value::Reg(Reg::Phys(src)),
                 width: 16,
+                volatile: false,
             },
             span.clone(),
         )
@@ -1555,6 +1571,7 @@ fn emit_call_load_xmm_bytes(
                     disp,
                     width: len,
                     signed: false,
+                    volatile: false,
                 },
                 span.clone(),
             )
@@ -1599,6 +1616,7 @@ fn emit_call_load_xmm_bytes(
                     disp: d,
                     src: Value::Reg(zero),
                     width: 8,
+                    volatile: false,
                 },
                 span.clone(),
             )
@@ -1615,6 +1633,7 @@ fn emit_call_load_xmm_bytes(
                 disp: 0,
                 width: 16,
                 signed: false,
+                volatile: false,
             },
             span.clone(),
         )
@@ -1905,6 +1924,7 @@ fn lower_calls(mir: &mut MirFunction) {
                                         disp: 0,
                                         src: val.clone(),
                                         width: if sc.is_float { sc.width } else { 8 },
+                                        volatile: false,
                                     },
                                     span.clone(),
                                 )
