@@ -6,6 +6,7 @@ pub(crate) mod gvn;
 pub(crate) mod inline;
 pub(crate) mod ir;
 pub(crate) mod isel;
+pub(crate) mod licm;
 pub(crate) mod lower;
 pub(crate) mod print;
 pub(crate) mod regalloc;

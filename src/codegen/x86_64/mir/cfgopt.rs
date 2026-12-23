@@ -229,7 +229,7 @@ fn reachable(mir: &MirFunction) -> Vec<bool> {
 
 /// Drop blocks that cannot be reached from the entry, renumbering the rest.
 /// Returns `true` when at least one block was removed.
-fn remove_unreachable(mir: &mut MirFunction) -> bool {
+pub(crate) fn remove_unreachable(mir: &mut MirFunction) -> bool {
     let keep = reachable(mir);
     if keep.iter().all(|&k| k) {
         return false;

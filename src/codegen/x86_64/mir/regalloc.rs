@@ -58,6 +58,9 @@ pub struct LiveInterval {
     pub start: (u32, usize),
     pub end: (u32, usize),
     pub weight: f64,
+    /// Hotness derived from `weight` (block weights); preserved separately so
+    /// that profile-guided data can replace it later without changing the struct.
+    pub hotness: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -1649,6 +1652,7 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
                 start: (sb, si),
                 end: (eb, ei),
                 weight: w,
+                hotness: w,
             })
         })
         .collect();
@@ -1665,15 +1669,25 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         calls: call_windows.len(),
     };
     if std::env::var_os("DCC_MIR_RA_STATS").is_some() {
+        let hotness_vals: Vec<f64> = live_intervals.iter().map(|li| li.hotness).collect();
+        let avg_hotness: f64 = hotness_vals.iter().sum::<f64>() / hotness_vals.len() as f64;
+        let min_hotness = hotness_vals.iter().cloned().fold(f64::INFINITY, f64::min);
+        let max_hotness = hotness_vals
+            .iter()
+            .cloned()
+            .fold(f64::NEG_INFINITY, f64::max);
         eprintln!(
-            "mir-ra fn={} vregs={} coalesced={} spilled={} remat={} spill_slots={} calls={}",
+            "mir-ra fn={} vregs={} coalesced={} spilled={} remat={} spill_slots={} calls={} avg_hotness={:.2} min_hotness={:.2} max_hotness={:.2}",
             mir.name,
             stats.vregs,
             stats.coalesced_moves,
             stats.spilled,
             stats.rematerialized,
             stats.spill_slots,
-            stats.calls
+            stats.calls,
+            avg_hotness,
+            min_hotness,
+            max_hotness
         );
     }
     RegAllocResult {

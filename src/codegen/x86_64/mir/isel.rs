@@ -18,6 +18,7 @@ use std::collections::VecDeque;
 use super::cfgopt;
 use super::gvn;
 use super::ir::*;
+use super::licm;
 use super::lower::{aggregate_ty, is_128_ty, scalar_of};
 use crate::ast::Type;
 use crate::codegen::x86_64::codegen::AbiClass;
@@ -61,6 +62,7 @@ pub(crate) fn select(mir: &mut MirFunction, _frame_pointer: bool) {
     timed_pass!("select_instructions", select_instructions(mir));
     timed_pass!("cleanup_pre_gvn", cleanup_machine(mir));
     timed_pass!("gvn", gvn::optimize(mir));
+    timed_pass!("licm", licm::optimize(mir));
     timed_pass!("cleanup_post_gvn", cleanup_machine(mir));
     timed_pass!("cfgopt", cfgopt::optimize(mir));
     timed_pass!("cleanup_post_cfgopt", cleanup_machine(mir));

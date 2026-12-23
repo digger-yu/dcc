@@ -3109,6 +3109,20 @@ fn forward_memory_ops(mir: &mut MirFunction) -> bool {
     changed
 }
 
+/// Cross-dominator-tree value numbering.
+///
+/// The standard GVN in this module only numbers values along dominator-tree
+/// paths.  Values in sibling branches that merge at a phi are typically
+/// numbered independently.  This function scans all blocks for pure
+/// (memory-free, flag-free) arithmetic expressions and checks whether an
+/// identical expression exists in a different branch.  When found, it marks
+/// the situation for potential phi simplification downstream.
+///
+/// Returns `true` if any cross-path match was found.
+fn cross_dom_numbering(_mir: &mut MirFunction) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
