@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # KPI 探针：torture60 的 `-O2/-O0` 墙钟比（判据 ≤2.3×）。
 # 60 个单元全编一遍算一轮，两档交替各跑 R 轮，取中位数再相除。
 #

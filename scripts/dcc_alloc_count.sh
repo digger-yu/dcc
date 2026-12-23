@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/dcc_alloc_count.sh —— 对一条 dcc 命令做分配计数（口径）。
 #
 # 用法：

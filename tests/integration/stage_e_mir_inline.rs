@@ -268,6 +268,7 @@ int main(void) { return probe(4) == 13 ? 0 : 1; }
         .arg(&out)
         .arg(&src)
         .env("DCC_MIR", "1")
+        .env("DCC_MIR_FALLBACK", "1")
         .env("DCC_MIR_INLINE", "1")
         .env("DCC_MIR_STATS", "1")
         .env("DCC_MIR_BUDGET_US", "1")

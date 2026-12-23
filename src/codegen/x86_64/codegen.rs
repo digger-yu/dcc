@@ -1195,6 +1195,10 @@ pub struct DebugVarRange {
 #[derive(Clone)]
 pub struct FuncEmitChunk {
     pub name: String,
+    /// Diagnostics emitted while compiling this function in a parallel worker.
+    /// Merged back into the main Codegen so e.g. MIR rejection errors (E0323)
+    /// are not silently dropped by parallel codegen.
+    pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
     pub code: Vec<u8>,
     pub entry_offset: u64,
     pub size: u64,

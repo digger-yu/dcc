@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # 可复现的 cc1/cc1plus bootstrap 门禁.
 #
 # 用 dcc 作为 CC/CXX 配置并构建 GCC 的 cc1/cc1plus 目标, 输出进度

@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/check_sqlite_compile_perf.sh — SQLite 四档（-O0..-O3）编译期回归门禁。
 #
 # 口径来自 docs/dcc-sqlite-build-verify-report.md：

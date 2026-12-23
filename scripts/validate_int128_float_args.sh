@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 set -e
 
 echo "=== Full workflow for int128 + float args validation ==="

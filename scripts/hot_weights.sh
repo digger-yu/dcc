@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/hot_weights.sh — 「哪条 VM 指令被执行了多少次」的权重采集（阶段6 批0c）
 #
 # 为什么需要它：本机 PMU 硬件计数器全部不可用（`perf_event_paranoid=4`，

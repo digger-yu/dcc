@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/ir_category.sh —— 动态指令分类：把 Callgrind 的「地址 → 执行次数」
 # 与 objdump 的「地址 → 助记符/操作数」接起来，按**指令形态**聚合。
 #

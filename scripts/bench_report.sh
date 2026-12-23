@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/bench_report.sh — 把 bench-results/ 的原始数据渲染成 Markdown 报告
 #
 # 判据说明: 报告里的比较数一律由 **中位数** 得出 (不是均值), 因为宿主降频是长尾

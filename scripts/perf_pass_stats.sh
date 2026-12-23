@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/perf_pass_stats.sh —— 优化 pass 体检：-O2 vs -O1 的**命中率**与**耗时**。
 #
 # `-O1` 相对 `-O0` 的编译时间差距（内核全树实测 ≈10×）要落到具体 pass 上，

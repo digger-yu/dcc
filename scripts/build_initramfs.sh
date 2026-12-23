@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # 构建最小 initramfs：busybox (static) + /init shell 脚本
 # 产物：$DCC_REPO/initramfs/initramfs.cpio.gz
 set -euo pipefail

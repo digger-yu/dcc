@@ -54,6 +54,15 @@ impl Backend for Codegen {
         // 再输出汇编文本; 不构建 DWARF / ELF。
         apply_emit_options(self, input);
         self.compile_module(input.module);
+        let mir_reject: Vec<Diagnostic> = self
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "E0323")
+            .cloned()
+            .collect();
+        if !mir_reject.is_empty() {
+            return Err(mir_reject);
+        }
         self.render_asm_from_state(input.module)
     }
 

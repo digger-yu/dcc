@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # dcc 内核编译包装: 对基础设施文件用 gcc, 其余用 dcc
 # 顺便过滤掉传给 gcc 的 clang 专属 -f 标志 (否则 gcc 会失败)
 set -euo pipefail

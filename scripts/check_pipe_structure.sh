@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/check_pipe_structure.sh - P16 软件流水的产物级核对（两个独立读数）
 #
 # 为什么必须有它：流水有两类失败，而**正确性测试对其中一类完全无感**：

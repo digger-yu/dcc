@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # 阶段 E 性能冒烟：mmap + 分块 codegen + -O2
 set -euo pipefail
 source ~/.cargo/env

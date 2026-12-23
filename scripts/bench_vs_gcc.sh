@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/bench_vs_gcc.sh — gcc 与 dcc 的运行时 / 编译期 / 体积基准
 #
 # 为什么要交错测量而不是连续跑同一份产物:

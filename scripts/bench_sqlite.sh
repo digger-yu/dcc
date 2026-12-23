@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/bench_sqlite.sh — SQLite amalgamation 的 gcc vs dcc 基准（编译期 + 运行时）
 #
 # 这是 SQLite 侧**唯一**的基准脚本，两份报告共用它的输出：

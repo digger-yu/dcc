@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # gate0_probe.sh — 三个只读探针（0a 影子槽表 / 0b raw 归因 / 0c 分桶）
 #
 # 探针给出后续工作方向所需的量, 因此要能在任何一次改动之后重跑复核;

@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/check_opt_equivalence.sh — 优化档位执行等价不变式检查
 #
 # 判据: 同一份源码用 dcc 自己编 -O0 / -O1 / -O2 / -O3, 四档的 **stdout 与退出码必须

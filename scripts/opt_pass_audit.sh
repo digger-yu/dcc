@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # 中端管线体检：逐个 pass 量两件事实 —— **命中率**（跳过它，产物字节变不变）与
 # **边际耗时**（跳过它，编译快多少）。
 #

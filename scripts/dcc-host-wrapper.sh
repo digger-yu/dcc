@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # Kbuild HOSTCC 包装：编译与链接都交给 dcc（链接由 dcc 自己驱动 `ld`，全程不起 gcc）。
 # 翻译白名单 -Wp 子选项；依赖文件的目标名由 `-MT` 直接定成最终输出。
 #

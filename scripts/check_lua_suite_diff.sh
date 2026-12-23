@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/check_lua_suite_diff.sh — Lua 5.5 官方测试套件：gcc 基线 vs dcc 各档
 #
 # 判据（全部通过才 PASS）：

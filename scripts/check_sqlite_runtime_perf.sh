@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/check_sqlite_runtime_perf.sh — SQLite speedtest1 运行时回归门禁。
 #
 # 口径：同一 SQLite 源码树、-O2、speedtest1 --verify --testset main,cte,orm,fp。

@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/gen_coverage_index.sh — 测试覆盖索引全量生成器（L-C 的核心）
 #
 # 权威规格: docs/test_coverage.md（本文的结构 / 索引的维护契约 / 主题划分口径 /

@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # 缺陷的可执行复现：命名 "+m" 输出与不可见 "=@ccz" 输出同处一条 asm 时，
 # dcc 在 -O2 下把内存操作的地址绑到了条件码变量的帧槽上。
 #

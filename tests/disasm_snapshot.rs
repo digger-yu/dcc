@@ -241,6 +241,9 @@ fn run_case(name: &str) -> Result<(), String> {
             cmd.env_remove(&k);
         }
     }
+    // Snapshot cases compile at -O2 with DCC_MIR=1; rejected functions
+    // deliberately fall back to the legacy emitter, so opt in explicitly.
+    cmd.env("DCC_MIR_FALLBACK", "1");
     let compile = cmd
         .args(flags.split_whitespace())
         .envs(envs)

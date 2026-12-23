@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # check_facts_vs_objdump.sh — S1 facts 层的外部 oracle（S1：不以自证为真）
 #
 # 为什么必须有它：`blockopt.rs` 里的单测全部是「拿本仓构造子的字节问本仓解码器」，

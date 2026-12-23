@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/check_shared_object.sh — dcc `-shared` 产物：ELF 结构断言 + 真实加载
 #
 # 为什么单列一个脚本：docs/dcc-lua-build-verify-report.md 对五个

@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/check_disasm_coverage.sh - 自家反汇编读数（`-S`）的逐字命中率
 #
 # 为什么需要它：`# UNKNOWN` 是反汇编器的兜底出口，它**不影响产物**，所以没有任何

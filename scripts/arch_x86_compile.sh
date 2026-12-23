@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # Batch compile arch/x86/ C files using dcc, reusing command template from
 # a previous kernel build.
 # Usage: bash scripts/arch_x86_compile.sh [kernel_dir]

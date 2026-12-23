@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/kernel_perf_baseline.sh —— 跨 PR 编译性能基线。
 #
 # 与 `perf_pass_stats.sh` 的分工：后者是 pass 级诊断（-O2 vs -O1 的命中率/耗时），

@@ -200,6 +200,7 @@ int main(void) { return budget_probe(4) == 13 ? 0 : 1; }
             .arg(&out)
             .arg(&src)
             .env("DCC_MIR", "1")
+            .env("DCC_MIR_FALLBACK", "1")
             .env("DCC_MIR_STATS", "1")
             .env(key, val);
         for k in [
@@ -236,6 +237,111 @@ int main(void) { return budget_probe(4) == 13 ? 0 : 1; }
         );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
+    }
+}
+
+/// MIR rejection is a hard error (E0323) by default; DCC_MIR_FALLBACK=1 is
+/// the explicit opt-in used by test and kernel-build paths.
+#[test]
+fn mir_rejection_is_hard_error_by_default_and_fallback_is_opt_in() {
+    const SRC: &str = r#"
+static int probe(int x) {
+    int nested(int y) { return y + x; }
+    return nested(4);
+}
+int main(void) { return probe(1) == 5 ? 0 : 1; }
+"#;
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let src = dir.join(format!("dcc-mir-strict-{pid}.c"));
+    std::fs::write(&src, SRC).expect("write source");
+
+    let out_err = dir.join(format!("dcc-mir-strict-err-{pid}.s"));
+    let strict = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .arg("-S")
+        .arg("-O2")
+        .arg("-o")
+        .arg(&out_err)
+        .arg(&src)
+        .env("DCC_MIR", "1")
+        .env_remove("DCC_MIR_FALLBACK")
+        .env_remove("DCC_MIR_ONLY")
+        .env_remove("DCC_MIR_SKIP")
+        .env_remove("DCC_MIR_DIAG")
+        .output()
+        .expect("run dcc");
+    assert!(
+        !strict.status.success(),
+        "strict MIR rejection must fail: {}",
+        String::from_utf8_lossy(&strict.stderr)
+    );
+    let err = String::from_utf8_lossy(&strict.stderr);
+    assert!(err.contains("E0323"), "expected E0323 in stderr: {err}");
+    assert!(err.contains("DCC_MIR_FALLBACK=1"), "hint missing opt-in knob: {err}");
+
+    let out_ok = dir.join(format!("dcc-mir-strict-ok-{pid}.s"));
+    let fallback = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .arg("-S")
+        .arg("-O2")
+        .arg("-o")
+        .arg(&out_ok)
+        .arg(&src)
+        .env("DCC_MIR", "1")
+        .env("DCC_MIR_FALLBACK", "1")
+        .env_remove("DCC_MIR_ONLY")
+        .env_remove("DCC_MIR_SKIP")
+        .output()
+        .expect("run dcc");
+    assert!(
+        fallback.status.success(),
+        "DCC_MIR_FALLBACK=1 must allow legacy fallback: {}",
+        String::from_utf8_lossy(&fallback.stderr)
+    );
+    let asm = std::fs::read_to_string(&out_ok).unwrap_or_default();
+    assert!(asm.contains("main:"), "fallback did not emit legacy function: {asm}");
+
+    // Explicitly disabling MIR (DCC_MIR=0) is not a MIR failure.
+    let out_legacy = dir.join(format!("dcc-mir-strict-legacy-{pid}.s"));
+    let legacy = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .arg("-S")
+        .arg("-O2")
+        .arg("-o")
+        .arg(&out_legacy)
+        .arg(&src)
+        .env("DCC_MIR", "0")
+        .env_remove("DCC_MIR_FALLBACK")
+        .output()
+        .expect("run dcc");
+    assert!(
+        legacy.status.success(),
+        "DCC_MIR=0 legacy path must not fail: {}",
+        String::from_utf8_lossy(&legacy.stderr)
+    );
+
+    // -c at -O2 uses the parallel function emitter; the worker's E0323
+    // diagnostic must propagate back to the main Codegen.
+    let out_obj = dir.join(format!("dcc-mir-strict-{pid}.o"));
+    let strict_obj = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .arg("-c")
+        .arg("-O2")
+        .arg("-o")
+        .arg(&out_obj)
+        .arg(&src)
+        .env("DCC_MIR", "1")
+        .env_remove("DCC_MIR_FALLBACK")
+        .env_remove("DCC_MIR_ONLY")
+        .env_remove("DCC_MIR_SKIP")
+        .output()
+        .expect("run dcc");
+    assert!(
+        !strict_obj.status.success(),
+        "strict MIR rejection must also fail in parallel -c path"
+    );
+    let err_obj = String::from_utf8_lossy(&strict_obj.stderr);
+    assert!(err_obj.contains("E0323"), "expected E0323 in parallel -c: {err_obj}");
+
+    for path in [&src, &out_err, &out_ok, &out_legacy, &out_obj] {
+        let _ = std::fs::remove_file(path);
     }
 }
 

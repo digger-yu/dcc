@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/check_sqlite_verify.sh — SQLite 的「可完整跑完」子集验证 + speedtest1 内容哈希对拍
 #
 # 为什么单独有这一个脚本：`check_sqlite_suite.sh` 跑的是官方 quick.test 全量，

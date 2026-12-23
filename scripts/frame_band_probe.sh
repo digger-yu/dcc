@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # 帧带漏扫探针（docs/dcc-kernel-build-verify-report.md）
 #
 # 帧底那几条带（complex / 位域 RMW / 向量临时槽 / trampoline）现在是**按需**给的：

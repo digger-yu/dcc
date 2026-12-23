@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # meta_gate.sh — 的 S−1 元判据：代理量到底能不能预测墙钟
 #
 # 为什么必须先跑这个再谈任何机制：本机没有 PMU，我们只有三类静态代理（体量 KB、

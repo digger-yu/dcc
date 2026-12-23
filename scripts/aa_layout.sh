@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/aa_layout.sh — A/A 空臂：同一份语义、只有布局不同的产物族（阶段6 批0c）
 #
 # 要解决的问题：本机没有 PMU（`cycles`/`instructions`/`branch-misses` 全

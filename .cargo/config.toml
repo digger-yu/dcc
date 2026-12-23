@@ -10,6 +10,12 @@
 # The resulting binary will be in:
 #   target/x86_64-unknown-linux-musl/release/dcc
 
+# Test suites exercise MIR at -O2; opt into legacy fallback explicitly here so
+# the compiler's default (MIR rejection = hard E0323) stays strict for users.
+# Tests that check the strict default can override this per child process.
+[env]
+DCC_MIR_FALLBACK = "1"
+
 [target.x86_64-unknown-linux-musl]
 rustflags = ["-C", "target-feature=+crt-static"]
 

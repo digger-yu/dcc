@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/torture_test.sh — GCC C Torture Suite 测试驱动
 #
 # 用法:

@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/lua_suite_norm.sh — Lua 官方测试套件输出：噪声归一化对拍器（纯 bash）
 #
 # 为什么需要它

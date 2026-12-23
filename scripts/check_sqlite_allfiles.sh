@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/check_sqlite_allfiles.sh — SQLite 测试树逐文件全量对拍（gcc 参照 vs dcc）
 #
 # 为什么需要这个脚本：

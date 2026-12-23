@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # 构建 dcc 自带的 MemorySanitizer 运行时。
 #
 # dcc 的 `-fsanitize=memory` 发射的是自有 ABI（__msan_check_load_N /

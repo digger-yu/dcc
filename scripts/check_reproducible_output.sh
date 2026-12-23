@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/check_reproducible_output.sh - 编译产物稳定性门禁
 #
 # 编译器的两条独立性质必须分别可验证，且**判据不能混用**——

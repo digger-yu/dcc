@@ -48,35 +48,45 @@ impl crate::codegen::x86_64::Codegen {
         // the function twice under L1; on failure we roll back the header
         // bytes and run the normal legacy L1 dry/replay path (preserving
         // byte-identical legacy fallback output).
-        if crate::codegen::x86_64::mir::is_enabled_at(self.opt_level)
-            && !self.mir_suppress
-            && crate::codegen::x86_64::mir::function_candidate(self, f)
-        {
-            let code_len = self.code.len();
-            let pending_len = self.pending.len();
-            let asm_insn_len = self.asm_insn_log.len();
-            let insn_rec_len = self.insn_records.len();
-            let next_label = self.next_label;
-            let sym_name = self.resolve_asm_label(&f.name.name).to_string();
-            let old_label = self.labels.get(&sym_name).copied();
-            self.mir_probe_succeeded = false;
-            self.mir_probe_only = true;
-            self.compile_func(f, prog);
-            self.mir_probe_only = false;
-            if self.mir_probe_succeeded {
-                return;
-            }
-            self.code.truncate(code_len);
-            self.pending.truncate(pending_len);
-            self.asm_insn_log.truncate(asm_insn_len);
-            self.insn_records.truncate(insn_rec_len);
-            self.next_label = next_label;
-            match old_label {
-                Some(v) => {
-                    self.labels.insert(sym_name, v);
-                },
+        if crate::codegen::x86_64::mir::is_enabled_at(self.opt_level) && !self.mir_suppress {
+            match crate::codegen::x86_64::mir::candidate_reject_reason(self, f) {
                 None => {
-                    self.labels.remove(&sym_name);
+                    let code_len = self.code.len();
+                    let pending_len = self.pending.len();
+                    let asm_insn_len = self.asm_insn_log.len();
+                    let insn_rec_len = self.insn_records.len();
+                    let next_label = self.next_label;
+                    let sym_name = self.resolve_asm_label(&f.name.name).to_string();
+                    let old_label = self.labels.get(&sym_name).copied();
+                    self.mir_probe_succeeded = false;
+                    self.mir_probe_only = true;
+                    self.compile_func(f, prog);
+                    self.mir_probe_only = false;
+                    if self.mir_probe_succeeded {
+                        return;
+                    }
+                    self.code.truncate(code_len);
+                    self.pending.truncate(pending_len);
+                    self.asm_insn_log.truncate(asm_insn_len);
+                    self.insn_records.truncate(insn_rec_len);
+                    self.next_label = next_label;
+                    match old_label {
+                        Some(v) => {
+                            self.labels.insert(sym_name, v);
+                        },
+                        None => {
+                            self.labels.remove(&sym_name);
+                        },
+                    }
+                },
+                Some(reason) if reason == "not-in-mir-subset" => {
+                    // Explicit DCC_MIR_ONLY/SKIP filter: not a MIR failure.
+                    if std::env::var_os("DCC_MIR_DIAG").is_some() {
+                        eprintln!("MIRDIAG fallback fn={} reason={}", f.name.name, reason);
+                    }
+                },
+                Some(reason) => {
+                    crate::codegen::x86_64::mir::report_mir_reject(self, f, reason);
                 },
             }
         }

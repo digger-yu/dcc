@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # ===========================================================================
 # scripts/libiberty_o2_sweep.sh — 逐枚 `dcc -c -O2` 编 libiberty 的 C 源
 #

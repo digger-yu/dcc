@@ -1119,8 +1119,8 @@ impl Codegen {
         // 函数体完全由内联汇编组成，直接发射 asm 指令后返回。
         // 必须在 ftrace/prologue 之前检查，避免插入编译器生成的代码。
         // x86_64 MIR backend: lower -> ISel -> global graph-coloring RA ->
-        // unified frame/shrink-wrap -> emit.  Falls back silently (no bytes
-        // emitted) for constructs outside the MIR subset.
+        // unified frame/shrink-wrap -> emit.  Rejection is a hard error (E0323)
+        // unless DCC_MIR_FALLBACK=1 explicitly allows the legacy fallback.
         if !self.mir_suppress
             && crate::codegen::x86_64::mir::try_emit_function(
                 self,

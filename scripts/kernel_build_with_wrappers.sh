@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/kernel_build_with_wrappers.sh —— 统一内核构建配方。
 #
 # 所有门禁脚本都必须经过本脚本构建，禁止各自拼 `make` 命令：

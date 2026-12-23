@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # modpost 链路验收：Rust fixdep + dcc HOSTCC 编译可编译 TU + gcc 链接
 set -euo pipefail
 

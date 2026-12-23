@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # reg_quality_metrics.sh — 代码质量三列读数（指令数 / 栈帧访问数 / 循环体形态）
 #
 # 为什么要有这个脚本：本仓「寄存器分配与指令选择」那条结论（dcc -O2 的循环体

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/gcc_dg_test.sh — GCC dg Test Suite 测试驱动
 #
 # 用法:

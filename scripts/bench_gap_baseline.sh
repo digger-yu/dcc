@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/bench_gap_baseline.sh —— gcc / dcc-old / dcc-current 三方基线。
 #
 # 为什么要单独一支脚本：历史读数散在 /tmp/sqlbench 的多份 raw-*.txt 里，负载

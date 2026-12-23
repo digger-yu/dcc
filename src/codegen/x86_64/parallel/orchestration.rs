@@ -237,6 +237,7 @@ impl Codegen {
         *string_pool = std::mem::take(&mut cg.string_pool);
         FuncEmitChunk {
             name: f.name.name.to_string(),
+            diagnostics: std::mem::take(&mut cg.diagnostics),
             code: std::mem::take(&mut cg.code),
             entry_offset,
             size,
@@ -312,9 +313,10 @@ impl Codegen {
 
     pub(in crate::codegen::x86_64) fn merge_func_chunk(
         &mut self,
-        chunk: FuncEmitChunk,
+        mut chunk: FuncEmitChunk,
         func_align: usize,
     ) {
+        self.diagnostics.append(&mut chunk.diagnostics);
         while !self.code.len().is_multiple_of(func_align) {
             self.code.push(0x90);
         }
@@ -977,6 +979,7 @@ mod tests {
     fn chunk(name: &str) -> FuncEmitChunk {
         FuncEmitChunk {
             name: name.to_string(),
+            diagnostics: vec![],
             code: vec![],
             entry_offset: 0,
             size: 0,

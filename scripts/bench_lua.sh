@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/bench_lua.sh — Lua 5.5.1 运行时性能对比基准（dcc vs gcc）
 #
 # 用途: dcc 与 gcc 在 **Lua 运行时**性能上的端到端对照，覆盖构建、功能正确性、

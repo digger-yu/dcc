@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/build_sqlite_wide_fixture.sh — 造一份「宽能力」testfixture（FTS3/4/5、STAT4…）
 #
 # 为什么需要它：

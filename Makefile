@@ -10,6 +10,12 @@ DCC ?= $(DCC_REPO)/target/release/dcc
 JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 LOG ?= $(DCC_REPO)/build.log
 
+# MIR rejection is a hard error by default (E0323). Test and kernel-build
+# paths explicitly opt back into legacy fallback; set DCC_MIR_FALLBACK=0 on
+# the make command line to exercise strict mode here.
+DCC_MIR_FALLBACK ?= 1
+export DCC_MIR_FALLBACK
+
 all: build test-all kernel-full-build
 
 # dcc 自带的 MemorySanitizer 运行时。`-fsanitize=memory` 发射的是自有 ABI

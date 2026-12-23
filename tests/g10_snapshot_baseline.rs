@@ -164,6 +164,9 @@ fn compile_to_o(name: &str) -> Vec<u8> {
         }
     }
     cmd.env("DCC_MIR", "1");
+    // MIR rejection is a hard error by default; snapshot baseline explicitly
+    // opts into the legacy fallback for constructs outside the MIR subset.
+    cmd.env("DCC_MIR_FALLBACK", "1");
     let status = cmd
         .args(["-c", "-o"])
         .arg(&obj)

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # 构建运行时/模块闭环用的 initramfs：
 #   busybox(static) + /init(tests/runtime/init.sh) + /t /t2(gcc -static)
 #   + hello.ko(dcc, out-of-tree) + configs.ko(树内 CONFIG_IKCONFIG=m)

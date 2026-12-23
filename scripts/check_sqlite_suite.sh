@@ -1,4 +1,5 @@
 #!/bin/bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/check_sqlite_suite.sh — SQLite 官方 TCL 套件（gcc 基线 vs dcc 各档）
 #
 # 判据:

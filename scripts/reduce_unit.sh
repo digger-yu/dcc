@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # 把「只有真树才复现」的预处理产物 .i 自动缩减成最小复现件（ddmin，按行成块删）。
 #
 # 用法:

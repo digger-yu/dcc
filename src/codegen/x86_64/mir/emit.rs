@@ -3872,14 +3872,59 @@ pub(crate) fn is_enabled() -> bool {
     is_enabled_at(2)
 }
 
-/// Cheap pre-filter for functions that may be handled by MIR.  Functions
-/// rejected here never need a MIR probe before the legacy L1 path.
-pub(crate) fn function_candidate(cg: &Codegen, f: &FuncDecl) -> bool {
+/// Whether MIR is allowed to fall back to the legacy emitter when it rejects
+/// a function.
+///
+/// Default is `false`: MIR rejection is a hard error (E0323).  Set
+/// `DCC_MIR_FALLBACK=1/true/on/yes` to opt back into the legacy silent
+/// fallback.
+pub(crate) fn mir_fallback_allowed() -> bool {
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        matches!(
+            std::env::var("DCC_MIR_FALLBACK")
+                .unwrap_or_default()
+                .as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
+}
+
+/// Report a MIR rejection.
+///
+/// `DCC_MIR_DIAG=1` prints the machine-readable `MIRDIAG` line.  Unless
+/// `DCC_MIR_FALLBACK` explicitly opts in, the rejection is reported as a hard
+/// error (E0323) so the fallback is no longer silent.
+pub(crate) fn report_mir_reject(cg: &mut Codegen, f: &FuncDecl, reason: &str) {
+    if std::env::var_os("DCC_MIR_DIAG").is_some() {
+        eprintln!("MIRDIAG fallback fn={} reason={}", f.name.name, reason);
+    }
+    if mir_fallback_allowed() {
+        return;
+    }
+    let mut d = crate::diagnostics::Diagnostic::err(
+        "E0323",
+        format!(
+            "MIR backend rejected function '{}' (reason: {}); legacy fallback is disabled",
+            f.name.name, reason
+        ),
+        f.span.clone(),
+    );
+    d.hint = Some("set DCC_MIR_FALLBACK=1 to allow falling back to the legacy emitter".to_string());
+    cg.diagnostics.push(d);
+}
+
+/// Reason a function is filtered out before the MIR pipeline.
+///
+/// Returns `None` when the function is a MIR candidate.  Keeps the existing
+/// MIRTIME/MIRSTAT logging for cheap rejections so the coverage scoreboard
+/// sees the same reasons as before.
+pub(crate) fn candidate_reject_reason(cg: &Codegen, f: &FuncDecl) -> Option<&'static str> {
     if !mir_fn_filter(&f.name.name) {
-        return false;
+        return Some("not-in-mir-subset");
     }
     if cg.mir_tu_eligible != Some(true) {
-        return false;
+        return Some("tu-not-eligible");
     }
     if let Some(r) = crate::ssa::structure::ssa_admission_reject(f) {
         if mir_time_enabled() {
@@ -3888,7 +3933,7 @@ pub(crate) fn function_candidate(cg: &Codegen, f: &FuncDecl) -> bool {
         if mir_stats_enabled() {
             eprintln!("MIRSTAT fn={} ok=0 reason=admission({r}) us=0", f.name.name);
         }
-        return false;
+        return Some(r);
     }
     if let Some(r) = lower::function_early_reject(f) {
         if std::env::var_os("DCC_MIR_DIAG").is_some()
@@ -3902,9 +3947,15 @@ pub(crate) fn function_candidate(cg: &Codegen, f: &FuncDecl) -> bool {
         if mir_stats_enabled() {
             eprintln!("MIRSTAT fn={} ok=0 reason={r} us=0", f.name.name);
         }
-        return false;
+        return Some(r);
     }
-    true
+    None
+}
+
+/// Cheap pre-filter for functions that may be handled by MIR.  Functions
+/// rejected here never need a MIR probe before the legacy L1 path.
+pub(crate) fn function_candidate(cg: &Codegen, f: &FuncDecl) -> bool {
+    candidate_reject_reason(cg, f).is_none()
 }
 
 fn legacy_knob_set() -> bool {
@@ -4143,8 +4194,7 @@ pub(crate) fn try_emit_function(
         return false;
     }
     if !mir_fn_filter(&f.name.name) {
-        // Function not in MIR subset - MIR pipeline rejected it.
-        // Emit diagnostic if DCC_MIR_DIAG is set, then fall back silently.
+        // Explicit DCC_MIR_ONLY/SKIP selection: not a MIR failure, no hard error.
         if std::env::var_os("DCC_MIR_DIAG").is_some() {
             eprintln!("MIRDIAG fallback fn={} reason=not-in-mir-subset", f.name.name);
         }
@@ -4154,10 +4204,7 @@ pub(crate) fn try_emit_function(
         prepare_tu(cg, prog);
     }
     if cg.mir_tu_eligible != Some(true) {
-        // TU not eligible for MIR pipeline - fallback to legacy emitter.
-        if std::env::var_os("DCC_MIR_DIAG").is_some() {
-            eprintln!("MIRDIAG fallback fn={} reason=tu-not-eligible", f.name.name);
-        }
+        report_mir_reject(cg, f, "tu-not-eligible");
         return false;
     }
     let sigs = cg
@@ -4184,14 +4231,7 @@ pub(crate) fn try_emit_function(
                     t_start.elapsed().as_micros()
                 );
             }
-            if std::env::var_os("DCC_MIR_DIAG").is_some() {
-                eprintln!(
-                    "MIRDIAG fn={} ok=0 reason={} stage={}",
-                    f.name.name,
-                    $stage,
-                    stringify!($stage)
-                );
-            }
+            report_mir_reject(cg, f, $stage);
             return false;
         }};
     }
@@ -4216,11 +4256,6 @@ pub(crate) fn try_emit_function(
         mir_bail!("admission");
     }
     if let Some(reason) = lower::function_early_reject(f) {
-        if (reason == "underscore-call" || reason.contains("aggregate") || reason.contains("init"))
-            && std::env::var_os("DCC_MIR_DIAG").is_some()
-        {
-            eprintln!("MIRDIAG early reject fn={} reason={}", f.name.name, reason);
-        }
         mir_bail!(reason);
     }
     let precheck_us = t_start.elapsed().as_micros();
