@@ -84,6 +84,122 @@ fn reg_class(mir: &MirFunction, r: Reg) -> RegClass {
     mir.vreg_class(r)
 }
 
+/// Dense bitset for CFG liveness.  Virtual registers occupy `0..nvregs`;
+/// physical registers occupy a fixed 32-bit tail (16 GP + 16 XMM).  Liveness
+/// unions/intersections become word-wise OR/AND instead of per-block BTreeSet
+/// allocations, which dominates register allocation on large functions.
+#[derive(Clone, Debug)]
+struct LiveSet {
+    bits: Vec<u64>,
+    nv: usize,
+}
+
+impl LiveSet {
+    fn new(nv: usize) -> Self {
+        let total = nv + 32;
+        Self {
+            bits: vec![0u64; total.div_ceil(64)],
+            nv,
+        }
+    }
+
+    fn index(&self, r: Reg) -> usize {
+        match r {
+            Reg::Virt(v) => v as usize,
+            Reg::Phys(p) => {
+                self.nv
+                    + match p.class {
+                        RegClass::Gp => p.num as usize,
+                        RegClass::Xmm => 16 + p.num as usize,
+                    }
+            },
+        }
+    }
+
+    fn reg_at(&self, idx: usize) -> Reg {
+        if idx < self.nv {
+            Reg::Virt(idx as u32)
+        } else {
+            let off = idx - self.nv;
+            if off < 16 {
+                Reg::Phys(PhysReg::gp(off as u8))
+            } else {
+                Reg::Phys(PhysReg {
+                    class: RegClass::Xmm,
+                    num: (off - 16) as u8,
+                })
+            }
+        }
+    }
+
+    fn insert(&mut self, r: Reg) {
+        let i = self.index(r);
+        if let Some(w) = self.bits.get_mut(i >> 6) {
+            *w |= 1u64 << (i & 63);
+        }
+    }
+
+    fn remove(&mut self, r: Reg) {
+        let i = self.index(r);
+        if let Some(w) = self.bits.get_mut(i >> 6) {
+            *w &= !(1u64 << (i & 63));
+        }
+    }
+
+    fn contains(&self, r: Reg) -> bool {
+        let i = self.index(r);
+        self.bits
+            .get(i >> 6)
+            .is_some_and(|w| *w & (1u64 << (i & 63)) != 0)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = Reg> + '_ {
+        let nv = self.nv;
+        self.bits.iter().enumerate().flat_map(move |(wi, word)| {
+            let mut w = *word;
+            std::iter::from_fn(move || {
+                if w == 0 {
+                    None
+                } else {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let idx = wi * 64 + bit;
+                    if idx < nv {
+                        Some(Reg::Virt(idx as u32))
+                    } else {
+                        let off = idx - nv;
+                        if off < 16 {
+                            Some(Reg::Phys(PhysReg::gp(off as u8)))
+                        } else {
+                            Some(Reg::Phys(PhysReg {
+                                class: RegClass::Xmm,
+                                num: (off - 16) as u8,
+                            }))
+                        }
+                    }
+                }
+            })
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.bits.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    /// `self |= other`; returns whether any bit changed.
+    fn union_with(&mut self, other: &LiveSet) -> bool {
+        let mut changed = false;
+        for (dst, src) in self.bits.iter_mut().zip(other.bits.iter()) {
+            let next = *dst | *src;
+            if next != *dst {
+                *dst = next;
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
 const MAX_EFFECT_REGS: usize = 48;
 
 /// Fixed-capacity register list used by the instruction effect descriptor.
@@ -733,7 +849,7 @@ fn collect_remat_candidates(mir: &MirFunction) -> HashMap<Reg, RematKind> {
 
 /// Static loop/block hotness: back edges discovered by DFS add a weight bonus
 /// to every block in the natural loop.  Deterministic and linear in CFG size.
-fn compute_block_weights(mir: &MirFunction) -> Vec<f64> {
+pub(crate) fn compute_block_weights(mir: &MirFunction) -> Vec<f64> {
     let n = mir.blocks.len();
     let mut weights = vec![1.0f64; n];
     if n == 0 || (mir.entry as usize) >= n {
@@ -791,19 +907,20 @@ fn compute_block_weights(mir: &MirFunction) -> Vec<f64> {
 pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult {
     let nblocks = mir.blocks.len();
     let block_weights = compute_block_weights(mir);
-    let mut block_use: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
-    let mut block_def: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
+    let nv = mir.vregs.len();
+    let mut block_use: Vec<LiveSet> = (0..nblocks).map(|_| LiveSet::new(nv)).collect();
+    let mut block_def: Vec<LiveSet> = (0..nblocks).map(|_| LiveSet::new(nv)).collect();
 
     // 1. Per-block use/def for liveness.  Recompute instruction effects with
     // the fixed-capacity descriptor instead of storing two heap Vecs for every
     // instruction in the function.
     for (bid, bb) in mir.blocks.iter().enumerate() {
-        let mut defined: BTreeSet<Reg> = BTreeSet::new();
-        let mut uses_set: BTreeSet<Reg> = BTreeSet::new();
+        let mut defined = LiveSet::new(nv);
+        let mut uses_set = LiveSet::new(nv);
         for inst in &bb.insts {
             let (uses, defs) = collect_uses_defs(&inst.kind);
             for &u in uses.as_slice() {
-                if !defined.contains(&u) {
+                if !defined.contains(u) {
                     uses_set.insert(u);
                 }
             }
@@ -812,7 +929,7 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
             }
         }
         visit_term_uses(&bb.term, |u| {
-            if !defined.contains(&u) {
+            if !defined.contains(u) {
                 uses_set.insert(u);
             }
         });
@@ -821,26 +938,30 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
     }
 
     // 2. Backward dataflow to fixed point.
-    let mut live_in: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
-    let mut live_out: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
+    let mut live_in: Vec<LiveSet> = (0..nblocks).map(|_| LiveSet::new(nv)).collect();
+    let mut live_out: Vec<LiveSet> = (0..nblocks).map(|_| LiveSet::new(nv)).collect();
+    let mut out_buf = LiveSet::new(nv);
+    let mut in_buf = LiveSet::new(nv);
     loop {
         let mut changed = false;
         for bid in (0..nblocks).rev() {
-            let mut out: BTreeSet<Reg> = BTreeSet::new();
+            out_buf.bits.fill(0);
             for s in mir.succs(bid as u32) {
                 if let Some(si) = live_in.get(s as usize) {
-                    out.extend(si.iter().copied());
+                    out_buf.union_with(si);
                 }
             }
-            let mut in_set = block_use[bid].clone();
-            for r in &out {
-                if !block_def[bid].contains(r) {
-                    in_set.insert(*r);
-                }
+            // in = use | (out & !def)
+            for w in 0..in_buf.bits.len() {
+                in_buf.bits[w] =
+                    block_use[bid].bits[w] | (out_buf.bits[w] & !block_def[bid].bits[w]);
             }
-            if out != live_out[bid] || in_set != live_in[bid] {
-                live_out[bid] = out;
-                live_in[bid] = in_set;
+            if out_buf.bits != live_out[bid].bits {
+                live_out[bid].bits.copy_from_slice(&out_buf.bits);
+                changed = true;
+            }
+            if in_buf.bits != live_in[bid].bits {
+                live_in[bid].bits.copy_from_slice(&in_buf.bits);
                 changed = true;
             }
         }
@@ -899,21 +1020,21 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
             });
             for idx in (0..bb.insts.len()).rev() {
                 if let Some(&g) = end_at.get(&(bid, idx)) {
-                    group_after.insert(g, live.iter().copied().collect());
+                    group_after.insert(g, live.iter().collect());
                 }
                 let inst = &bb.insts[idx];
                 let (uses_s, defs_s) = collect_uses_defs(&inst.kind);
                 if let Some(&g) = start_at.get(&(bid, idx)) {
                     let mut before: HashSet<Reg> = uses_s.as_slice().iter().copied().collect();
-                    for r in &live {
-                        if !defs_s.as_slice().contains(r) {
-                            before.insert(*r);
+                    for r in live.iter() {
+                        if !defs_s.as_slice().contains(&r) {
+                            before.insert(r);
                         }
                     }
                     group_before.insert(g, before);
                 }
                 for &d in defs_s.as_slice() {
-                    live.remove(&d);
+                    live.remove(d);
                 }
                 for &u in uses_s.as_slice() {
                     live.insert(u);
@@ -992,21 +1113,21 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
             // the value until the actual use.
             let group = inst.call_group;
             for d in defs {
-                for l in &live {
-                    if l == d {
+                for l in live.iter() {
+                    if l == *d {
                         continue;
                     }
-                    if let (Some(g), Reg::Phys(dp), Reg::Virt(_)) = (group, *d, *l) {
-                        let is_window = window_vregs.get(&g).is_some_and(|s| s.contains(l));
+                    if let (Some(g), Reg::Phys(dp), Reg::Virt(_)) = (group, *d, l) {
+                        let is_window = window_vregs.get(&g).is_some_and(|s| s.contains(&l));
                         if is_window && is_caller_saved_phys(dp) {
                             let is_call = matches!(inst.kind, MirInstKind::Call { .. });
-                            let used = used_in_group.get(&g).is_some_and(|s| s.contains(l));
+                            let used = used_in_group.get(&g).is_some_and(|s| s.contains(&l));
                             if is_call || !used {
                                 continue;
                             }
                         }
                     }
-                    graph.add_edge(*d, *l);
+                    graph.add_edge(*d, l);
                 }
             }
             // Multiple defs in one instruction also interfere.
@@ -1031,19 +1152,18 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
             }
             // Record per-call live window before updating liveness.
             if matches!(inst.kind, MirInstKind::Call { .. }) {
-                let live_vec: Vec<Reg> = live.iter().copied().collect();
+                let live_vec: Vec<Reg> = live.iter().collect();
                 call_windows.push(CallWindow {
                     block: bid as u32,
                     inst: idx,
                     live: live_vec,
                 });
             }
-            let defset: HashSet<Reg> = defs.iter().copied().collect();
-            for d in &defset {
+            for &d in defs {
                 live.remove(d);
             }
-            for u in uses {
-                live.insert(*u);
+            for &u in uses {
+                live.insert(u);
             }
         }
         visit_term_uses(&bb.term, |u| {
@@ -1532,6 +1652,10 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
             })
         })
         .collect();
+    // The rest of the pipeline consumes live-out as an ordered set; convert
+    // once here rather than carrying BTreeSet through every dataflow step.
+    let live_out_sets: Vec<BTreeSet<Reg>> =
+        live_out.iter().map(|set| set.iter().collect()).collect();
     let stats = AllocStats {
         vregs: mir.vregs.len(),
         coalesced_moves: coalesced,
@@ -1557,7 +1681,7 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         spill_slot_count: max_slot,
         call_windows,
         window_saves,
-        block_live_out: live_out,
+        block_live_out: live_out_sets,
         stats,
         used_phys,
         live_intervals,

@@ -3057,6 +3057,23 @@ fn emit_inline_asm(cg: &mut Codegen, layout: &FrameLayout, ia: &MirInlineAsm, na
             emit(cg, &[0x0F, 0xAE, 0xF0]);
         }
     }
+    // The frame base is deliberately excluded from the asm clobber/def set,
+    // so a template that names it in its clobber list would otherwise destroy
+    // every subsequent frame-relative access.  Guard it with the same
+    // aligned push/pop pair the legacy emitter uses.  Escaping asm goto
+    // cannot be guarded (jump-out paths skip the pop); such functions are
+    // rejected before MIR lowering.
+    let (clob_gp, _, _) = Codegen::parse_clobber_registers(&ia.clobbers);
+    let guard_frame_base = !naked
+        && ia.goto_labels.is_empty()
+        && layout.base.class == RegClass::Gp
+        && clob_gp.contains(&layout.base.num);
+    if guard_frame_base {
+        // Keep the stack 16-byte aligned across the asm body: one push plus
+        // a compensating 8-byte pad leaves the pre-asm alignment intact.
+        emit(cg, &[0x48, 0x83, 0xEC, 0x08]);
+        emit_push(cg, layout.base.num);
+    }
     let prev_line = cg.current_asm_src_line;
     if ia.src_line > 0 {
         cg.current_asm_src_line = ia.src_line;
@@ -3069,6 +3086,10 @@ fn emit_inline_asm(cg: &mut Codegen, layout: &FrameLayout, ia: &MirInlineAsm, na
             .push((asm_pc_start, asm_pc_end, ia.src_line));
     }
     cg.current_asm_src_line = prev_line;
+    if guard_frame_base {
+        emit_pop(cg, layout.base.num);
+        emit(cg, &[0x48, 0x83, 0xC4, 0x08]);
+    }
     // Write back register outputs.
     for i in 0..nout {
         let op = &ia.outputs[i];
@@ -4411,6 +4432,11 @@ pub(crate) fn try_emit_function(
     mir_stage_dump(&mir, effective_name, "lower", None);
     let lower_us = t.elapsed().as_micros();
     mir_budget_check!("lower");
+    // The cloned AST and SSA are dead once MIR lowering finishes.  Release
+    // them before isel/RA/frame/emit so peak RSS does not retain both
+    // representations for the whole function pipeline.
+    drop(ssa);
+    drop(cf);
     // MIR-level inlining of small direct callees (opt-in via DCC_MIR_INLINE=1).
     // Runs after lowering and before isel, while calls are still CallRaw.
     if super::inline::enabled() {

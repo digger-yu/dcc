@@ -1085,14 +1085,19 @@ impl PhysReg {
 }
 
 /// Switch for rsp-relative MIR frames (frees `%r13` into the callee-saved
-/// allocatable pool).  Enabled by default; `DCC_MIR_RSP_FRAME=0/false/off/no`
-/// restores the legacy `%r13` frame base for A/B bisection.
+/// allocatable pool).  Opt-in via `DCC_MIR_RSP_FRAME=1/on/true/yes`; the
+/// default uses the `%r13` frame base, which avoids a SIB byte on every frame
+/// access and measured smaller/faster on SQLite `-O2`.
 pub(crate) fn rsp_frame_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !matches!(
+        // `%rsp`-relative frames free `%r13` for allocation but force a SIB
+        // byte on every frame access.  SQLite -O2 measured +20 KB text /
+        // +4.4k instructions for that trade, so keep it opt-in until an
+        // encoding/cost-model fix makes it worthwhile.
+        matches!(
             std::env::var("DCC_MIR_RSP_FRAME").as_deref(),
-            Ok("0") | Ok("off") | Ok("false") | Ok("no")
+            Ok("1") | Ok("on") | Ok("true") | Ok("yes")
         )
     })
 }

@@ -567,3 +567,133 @@ void store_global(int v) { gv = v; }
         }
     }
 }
+
+#[test]
+fn mir_complete_large_abi_int128_ld_vector_complex() {
+    const SRC: &str = r#"
+#include <stdio.h>
+typedef struct { long a,b,c,d,e; } Big;
+typedef struct { char x[3]; int y; double z; char tail[17]; } Mixed;
+typedef union { long l[3]; double d[2]; } BigU;
+typedef __int128 i128;
+typedef unsigned __int128 u128;
+typedef long double ld;
+typedef int v4i __attribute__((vector_size(16)));
+typedef double v2d __attribute__((vector_size(16)));
+typedef long long v2l __attribute__((vector_size(16)));
+typedef int v8i __attribute__((vector_size(32)));
+typedef _Complex double cplx;
+typedef _Complex long double cplxl;
+
+__attribute__((noinline)) Big mk(long v){ Big b={v,v+1,v+2,v+3,v+4}; return b; }
+__attribute__((noinline)) long sum(Big b, long k){ b.a += k; return b.a+b.b+b.c+b.d+b.e; }
+__attribute__((noinline)) Mixed mix(Mixed m, int k){ m.x[0]+=k; m.y+=k; m.z+=k; m.tail[16]+=k; return m; }
+__attribute__((noinline)) BigU umk(long v){ BigU u; u.l[0]=v; u.l[1]=v+1; u.l[2]=v+2; return u; }
+__attribute__((noinline)) long usum(BigU u, long k){ return u.l[0]+u.l[1]*2+u.l[2]*3+k; }
+__attribute__((noinline)) long many(Big a, Big b, Big c, Mixed m){ return sum(a,1)+sum(b,2)+sum(c,3)+m.y+(long)m.z+m.tail[16]; }
+__attribute__((noinline)) i128 iadd(i128 a, i128 b){ return a+b; }
+__attribute__((noinline)) u128 umul(u128 a, u128 b){ return a*b; }
+__attribute__((noinline)) i128 imany(int k, i128 a, i128 b, i128 c, i128 d){ return a+b*k+c*3+d; }
+__attribute__((noinline)) ld ldmix(ld x, int k, ld y){ return x*k+y; }
+__attribute__((noinline)) ld ldmany(ld a, ld b, ld c, ld d, ld e, ld f, ld g, ld h, ld i, ld j){ return a+b+c+d+e+f+g+h+i+j; }
+__attribute__((noinline)) v4i vadd(v4i a, v4i b){ return a+b; }
+__attribute__((noinline)) v2d vmul(v2d a, v2d b){ return a*b; }
+__attribute__((noinline)) v2l vsub(v2l a, v2l b){ return a-b; }
+__attribute__((noinline)) v8i v8add(v8i a, v8i b){ return a+b; }
+__attribute__((noinline)) v4i vmany(v4i a, v2d b, v4i c, int k){ return a + c + (v4i){k,k,k,k}; }
+__attribute__((noinline)) cplx cmix(cplx a, int k, cplx b){ return a*k + b; }
+__attribute__((noinline)) cplxl clmix(cplxl a, cplxl b){ return a+b; }
+
+int main(void) {
+    Big b=mk(10); Mixed m={{1,2,3},4,5.5,{0}}; m.tail[16]=9;
+    Mixed m2=mix(m,7); BigU u=umk(20); Big d={1,2,3,4,5};
+    long r1=sum(b,5), r2=many(b,d,b,m), r3=usum(u,4), r4=sum(mk(1),2);
+    printf("agg %ld %ld %d %d %.1f %d %ld %ld\n", r1,r2,m2.x[0],m2.y,m2.z,m2.tail[16],r3,r4);
+
+    i128 a=((i128)1<<70)+123, bn=-(i128)5;
+    u128 uu=umul((u128)0xffffffffffffffffULL, (u128)123456789012345ULL);
+    i128 ia=iadd(a,bn), ib=imany(7,a,bn,a,bn);
+    printf("i128 lo=%llx hi=%llx lo2=%llx hi2=%llx u=%llx,%llx\n",
+           (unsigned long long)ia, (unsigned long long)((u128)ia>>64),
+           (unsigned long long)ib, (unsigned long long)((u128)ib>>64),
+           (unsigned long long)uu, (unsigned long long)(uu>>64));
+
+    ld l=ldmix(1.5L,3,2.25L), lm=ldmany(1,2,3,4,5,6,7,8,9,10);
+    printf("ld %.3Lf %.3Lf\n", l, lm);
+
+    v4i va={1,2,3,4}, vb={10,20,30,40};
+    v4i vc=vadd(va,vb);
+    v2d vx={1.5,2.5}, vy={2,3}; v2d vz=vmul(vx,vy);
+    v2l vp={100,200}, vq={1,2}; v2l vr=vsub(vp,vq);
+    v8i vw={1,2,3,4,5,6,7,8}, vw2={8,7,6,5,4,3,2,1}; v8i vw3=v8add(vw,vw2);
+    v4i vm=vmany(va,vx,vb,7);
+    printf("vec %d %d %d %.1f %.1f %lld %lld %d %d %d %d\n",
+           vc[0],vc[3],vc[1],vz[0],vz[1],vr[0],vr[1],vw3[0],vw3[7],vm[0],vm[3]);
+
+    cplx ca=1.0+2.0i, cb=3.0-4.0i, cc=cmix(ca,3,cb);
+    cplxl la=1.0L+2.0L*1.0i, lb=3.0L+4.0L*1.0i, lc=clmix(la,lb);
+    printf("cplx %.1f %.1f %.1Lf %.1Lf\n", __real__ cc, __imag__ cc, __real__ lc, __imag__ lc);
+    return 0;
+}
+"#;
+    assert_all_levels_match_gcc_env(
+        "mir-complete-abi",
+        SRC,
+        "MIR 聚合/__int128/long double/vector/complex ABI 与 gcc 不一致",
+        &[("DCC_MIR", "1"), ("DCC_MIR_FALLBACK", "0")],
+    );
+}
+
+#[test]
+fn mir_complete_compound_cleanup_asm_and_builtins() {
+    const SRC: &str = r#"
+#include <stdio.h>
+typedef struct { int a,b,c; } S;
+__attribute__((noinline)) int take(S s, int k){ return s.a+s.b+s.c+k; }
+static int seq;
+__attribute__((noinline)) void clean(int *p){ seq = seq * 10 + *p; }
+__attribute__((noinline)) int early(int x){
+    __attribute__((cleanup(clean))) int a = x;
+    __attribute__((cleanup(clean))) int b = x+1;
+    if (x < 0) return -1;
+    for (int i=0;i<3;i++){ if (i==1 && x==5) continue; if (i==2 && x==7) break; a += i; }
+    return a+b;
+}
+static int addasm(int a, int b){
+    int r;
+    r = ({ int t; __asm__ volatile("addl %2, %0" : "=r"(t) : "0"(a), "r"(b)); t; });
+    return r;
+}
+static int asm_expr_val(int x){ return ({ int y=x*2; __asm__("" : "+r"(y)); y+1; }); }
+int main(void){
+    S s = (S){ .c=30, .a=10, .b=20 };
+    S arr[2] = { [1] = (S){1,2,3}, [0] = {4,5,6} };
+    int *p = (int[]){1,2,3,4};
+    int r = take((S){7,8,9}, 1) + take(s,2) + take(arr[1],3) + p[0]+p[3];
+    int e1=early(5), e2=early(-2);
+    printf("cl %d %d %d seq=%d\n", r, e1, e2, seq);
+    printf("asm %d %d\n", addasm(20,22), asm_expr_val(10));
+
+    int x=5, neg=-5;
+    printf("bits %d %d %d %d %d %d\n",
+           __builtin_clrsb(x), __builtin_clrsbl(5L), __builtin_clrsbll(neg),
+           __builtin_popcount(0xF0F0u), __builtin_popcountll(0x123456789abcdefULL),
+           __builtin_parity(0x7u) + (__builtin_parityll(0x3ULL)<<1));
+    double d=2.0, z=0.0;
+    long double lz=0.0L/0.0L;
+    printf("fp %d %d %d %d\n",
+           __builtin_isfinite(d), __builtin_isfinite(z/d),
+           __builtin_isnanl(lz), __builtin_isnan(__builtin_nans("1")));
+    if (__builtin_lround(2.6) != 3 || __builtin_lround(-2.6) != -3) return 11;
+    if (__builtin_ilogb(8.0) != 3) return 12;
+    if (!__builtin_constant_p(__builtin_roundevenf128(2.5f128))) return 13;
+    return 0;
+}
+"#;
+    assert_all_levels_match_gcc_env(
+        "mir-complete-expr",
+        SRC,
+        "MIR compound literal/cleanup/asm expr/builtin 语义与 gcc 不一致",
+        &[("DCC_MIR", "1"), ("DCC_MIR_FALLBACK", "0")],
+    );
+}

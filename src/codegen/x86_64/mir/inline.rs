@@ -28,7 +28,7 @@ use super::ir::*;
 use super::lower::ProgramSigs;
 
 thread_local! {
-    static LOWERED_CALLEES: RefCell<HashMap<String, Option<Rc<MirFunction>>>> =
+    static LOWERED_CALLEES: RefCell<HashMap<String, Option<(Rc<MirFunction>, usize)>>> =
         RefCell::new(HashMap::new());
 }
 
@@ -248,9 +248,12 @@ fn inline_one(
     mir.stack_slots.extend(callee.stack_slots.iter().cloned());
 
     let ret_width = dst.map(|r| mir.vreg_width(r)).unwrap_or(8);
-    let insts = std::mem::take(&mut mir.blocks[bid].insts);
-    let mut prefix = insts[..pos].to_vec();
-    let suffix = insts[pos + 1..].to_vec();
+    // Split the caller block in place instead of cloning prefix+suffix into
+    // new vectors: the prefix stays in the block even when several calls in
+    // the same block are inlined in sequence.
+    let mut prefix = std::mem::take(&mut mir.blocks[bid].insts);
+    let suffix = prefix.split_off(pos + 1);
+    prefix.pop(); // consume the original CallRaw
     let old_term = mir.blocks[bid].term.clone();
     prefix.extend(prefix_extra);
 
@@ -371,14 +374,20 @@ pub(crate) fn selectively_inline(
     if !enabled() {
         return;
     }
-    let mut freq: HashMap<String, usize> = HashMap::new();
-    for bb in &mir.blocks {
+    // Weight call sites by block hotness (loop nesting) so the shared total
+    // budget is spent on hot callees first instead of alphabetically.
+    let block_weights = super::regalloc::compute_block_weights(mir);
+    let mut freq: HashMap<String, (usize, f64)> = HashMap::new();
+    for (bid, bb) in mir.blocks.iter().enumerate() {
+        let bw = block_weights.get(bid).copied().unwrap_or(1.0);
         for inst in &bb.insts {
             if let MirInstKind::CallRaw {
                 direct: Some(name), ..
             } = &inst.kind
             {
-                *freq.entry(name.clone()).or_insert(0) += 1;
+                let e = freq.entry(name.clone()).or_insert((0, 0.0));
+                e.0 += 1;
+                e.1 += bw;
             }
         }
     }
@@ -386,7 +395,11 @@ pub(crate) fn selectively_inline(
     let total_limit = total_cost_limit();
     let mut total_spent = 0usize;
     let mut names: Vec<String> = freq.keys().cloned().collect();
-    names.sort();
+    names.sort_by(|a, b| {
+        let wa = freq[a].1;
+        let wb = freq[b].1;
+        wb.total_cmp(&wa).then_with(|| a.cmp(b))
+    });
     for name in names {
         if super::emit::mir_budget_exceeded(t_start) {
             break;
@@ -418,18 +431,17 @@ pub(crate) fn selectively_inline(
                 // caching rejected large functions was the main RSS spike.
                 let v = lower_mir_for_inline(cg, f, sigs)
                     .map(Rc::new)
-                    .filter(|m| candidate(m).is_some());
+                    .and_then(|m| candidate(&m).map(|cost| (m, cost)));
                 cache.insert(name.clone(), v.clone());
                 v
             }
         });
-        let Some(callee) = lowered.as_deref() else {
+        let Some((callee_rc, cost)) = lowered else {
             continue;
         };
-        let Some(cost) = candidate(callee) else {
-            continue;
-        };
-        let projected = cost.saturating_mul(freq[&name]);
+        let callee = callee_rc.as_ref();
+        let call_count = freq[&name].0;
+        let projected = cost.saturating_mul(call_count);
         if projected > limit || total_spent.saturating_add(projected) > total_limit {
             continue;
         }

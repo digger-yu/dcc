@@ -1,7 +1,9 @@
 main:
-sub $0x18,%rsp
-mov %rbx,0x8(%rsp)
-mov %rbp,(%rsp)
+push %r13
+mov %rsp,%r13
+sub $0x10,%rsp
+mov %rbx,-0x8(%r13)
+mov %rbp,-0x10(%r13)
 lea 0x0(%rip),%rbp
 mov 0x0(%rbp),%rcx
 movabs $0x1ffffffff,%r11
@@ -421,9 +423,10 @@ test %eax,%eax
 je <main>
 call <main>
 mov $0x0,%rdi
-mov (%rsp),%rbp
-mov 0x8(%rsp),%rbx
-add $0x18,%rsp
+mov -0x10(%r13),%rbp
+mov -0x8(%r13),%rbx
+add $0x10,%rsp
+pop %r13
 jmp <main>
 call <main>
 jmp <main>

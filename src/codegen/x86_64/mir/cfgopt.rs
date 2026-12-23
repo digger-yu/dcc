@@ -35,8 +35,7 @@ const MAX_ROUNDS: usize = 8;
 pub(crate) fn optimize(mir: &mut MirFunction) {
     remove_redundant_narrow_self_moves(mir);
     cfg_fixpoint(mir);
-    let mut live_after = compute_live_after(mir);
-    let mut defs = logical_def_counts(mir);
+    let (mut live_after, mut defs) = compute_live_and_defs(mir);
     // Phi copies are often routed through an intermediate merge block (and
     // its single-predecessor successor), producing a copy into the merge phi
     // at every incoming edge plus another copy from that phi into the loop
@@ -47,22 +46,25 @@ pub(crate) fn optimize(mir: &mut MirFunction) {
         if !fold_phi_copy_chains(mir, &live_after) {
             break;
         }
-        live_after = compute_live_after(mir);
-        defs = logical_def_counts(mir);
+        let next = compute_live_and_defs(mir);
+        live_after = next.0;
+        defs = next.1;
     }
     for _ in 0..4 {
         let mut changed = false;
         if fold_two_address(mir, &live_after, &defs) {
             changed = true;
             cfg_fixpoint(mir);
-            live_after = compute_live_after(mir);
-            defs = logical_def_counts(mir);
+            let next = compute_live_and_defs(mir);
+            live_after = next.0;
+            defs = next.1;
         }
         if copy_propagate(mir, &live_after, &defs) {
             changed = true;
             cfg_fixpoint(mir);
-            live_after = compute_live_after(mir);
-            defs = logical_def_counts(mir);
+            let next = compute_live_and_defs(mir);
+            live_after = next.0;
+            defs = next.1;
         }
         if !changed {
             break;
@@ -123,42 +125,42 @@ fn def_counts(mir: &MirFunction) -> HashMap<Reg, usize> {
 
 /// Definition counts treating `Mov d,x; Alu d,y` as one logical definition of
 /// `d` (the two-address op writes the value the move produced in place).
-fn logical_def_counts(mir: &MirFunction) -> HashMap<Reg, usize> {
-    let mut defs: HashMap<Reg, usize> = HashMap::new();
-    for bb in &mir.blocks {
-        let mut updated: HashSet<Reg> = HashSet::new();
-        for inst in &bb.insts {
-            let (_, inst_defs) = inst_uses_defs(mir, inst);
-            let two_addr = match &inst.kind {
-                MirInstKind::Alu { dst, .. }
-                | MirInstKind::AluMem { dst, .. }
-                | MirInstKind::Imul { dst, .. }
-                | MirInstKind::Shift { dst, .. }
-                | MirInstKind::Unary { dst, .. }
-                | MirInstKind::FloatAlu { dst, .. }
-                | MirInstKind::FloatNeg { dst, .. }
-                | MirInstKind::Bswap { dst, .. }
-                | MirInstKind::FloatAbs { dst, .. }
-                | MirInstKind::FloatRound { dst, .. }
-                | MirInstKind::BitScan { dst, .. } => inst_defs.first() == Some(dst),
-                MirInstKind::Lea {
-                    dst, base, index, ..
-                } => {
-                    inst_defs.first() == Some(dst)
-                        && (*base == *dst || index.is_some_and(|(r, _)| r == *dst))
-                },
-                _ => false,
-            };
-            for &d in &inst_defs {
-                if two_addr && updated.contains(&d) {
-                    continue;
-                }
-                *defs.entry(d).or_insert(0) += 1;
-                updated.insert(d);
+fn accumulate_logical_defs(insts: &[super::ir::MirInst], defs: &mut HashMap<Reg, usize>) {
+    let mut updated: HashSet<Reg> = HashSet::new();
+    for inst in insts {
+        let mut first_def = None;
+        super::regalloc::visit_inst_defs(&inst.kind, |d| {
+            if first_def.is_none() {
+                first_def = Some(d);
             }
-        }
+        });
+        let two_addr = match &inst.kind {
+            MirInstKind::Alu { dst, .. }
+            | MirInstKind::AluMem { dst, .. }
+            | MirInstKind::Imul { dst, .. }
+            | MirInstKind::Shift { dst, .. }
+            | MirInstKind::Unary { dst, .. }
+            | MirInstKind::FloatAlu { dst, .. }
+            | MirInstKind::FloatNeg { dst, .. }
+            | MirInstKind::Bswap { dst, .. }
+            | MirInstKind::FloatAbs { dst, .. }
+            | MirInstKind::FloatRound { dst, .. }
+            | MirInstKind::BitScan { dst, .. } => first_def == Some(*dst),
+            MirInstKind::Lea {
+                dst, base, index, ..
+            } => {
+                first_def == Some(*dst) && (*base == *dst || index.is_some_and(|(r, _)| r == *dst))
+            },
+            _ => false,
+        };
+        super::regalloc::visit_inst_defs(&inst.kind, |d| {
+            if two_addr && updated.contains(&d) {
+                return;
+            }
+            *defs.entry(d).or_insert(0) += 1;
+            updated.insert(d);
+        });
     }
-    defs
 }
 
 fn predecessors(mir: &MirFunction) -> Vec<Vec<u32>> {
@@ -630,9 +632,7 @@ struct PhiCopyCandidate {
 /// final destination is dead, and the unique consumer is removed.  Copy chains
 /// are processed from the end backwards over several rounds.
 /// Per-instruction live-after sets for virtual registers, stored as dense
-/// bitsets.  All cfgopt consumers only query `Reg::Virt` membership, so
-/// tracking physical registers and cloning a BTreeSet per instruction was
-/// pure overhead on large functions.
+/// bitsets.  All cfgopt consumers only query `Reg::Virt` membership.
 struct LiveAfter {
     words: usize,
     blocks: Vec<Vec<u64>>,
@@ -1005,15 +1005,19 @@ fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &LiveAfter) -> bool {
     true
 }
 
-fn compute_live_after(mir: &MirFunction) -> LiveAfter {
+fn compute_live_and_defs(mir: &MirFunction) -> (LiveAfter, HashMap<Reg, usize>) {
+    let mut defs: HashMap<Reg, usize> = HashMap::with_capacity(mir.vregs.len());
     let nblocks = mir.blocks.len();
     let nv = mir.vregs.len();
     let words = nv.div_ceil(64);
     if words == 0 {
-        return LiveAfter {
-            words: 0,
-            blocks: vec![Vec::new(); nblocks],
-        };
+        return (
+            LiveAfter {
+                words: 0,
+                blocks: vec![Vec::new(); nblocks],
+            },
+            defs,
+        );
     }
     let mut block_use: Vec<Vec<u64>> = vec![vec![0u64; words]; nblocks];
     let mut block_def: Vec<Vec<u64>> = vec![vec![0u64; words]; nblocks];
@@ -1025,10 +1029,8 @@ fn compute_live_after(mir: &MirFunction) -> LiveAfter {
     for (bid, bb) in mir.blocks.iter().enumerate() {
         let mut defined = vec![0u64; words];
         let mut uses_set = vec![0u64; words];
+        accumulate_logical_defs(&bb.insts, &mut defs);
         for inst in &bb.insts {
-            // Read uses against the definitions seen so far, then extend the
-            // local definition set.  Effect traversal is allocation-free and
-            // avoids retaining a duplicate use/def vector for every instruction.
             super::regalloc::visit_inst_uses(&inst.kind, |u| {
                 if let Reg::Virt(v) = u {
                     if !has_bit(&defined, v) {
@@ -1113,7 +1115,7 @@ fn compute_live_after(mir: &MirFunction) -> LiveAfter {
         }
         blocks.push(flat);
     }
-    LiveAfter { words, blocks }
+    (LiveAfter { words, blocks }, defs)
 }
 
 fn map_term_regs(term: &mut MirTerm, map: &mut dyn FnMut(&mut Reg)) {

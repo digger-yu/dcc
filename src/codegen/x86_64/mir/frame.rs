@@ -106,15 +106,20 @@ fn remat_inst(rem: &RematKind, dst: Reg, width: u8, span: &Span) -> MirInst {
 }
 
 struct Occupied {
-    gp: HashSet<u8>,
-    xmm: HashSet<u8>,
-    live_gp: Vec<u8>,
-    live_xmm: Vec<u8>,
-    extra_gp: HashSet<u8>,
-    extra_xmm: HashSet<u8>,
-    stolen_gp: HashSet<u8>,
-    stolen_xmm: HashSet<u8>,
+    gp: u16,
+    xmm: u16,
+    live_gp: u16,
+    live_xmm: u16,
+    extra_gp: u16,
+    extra_xmm: u16,
+    stolen_gp: u16,
+    stolen_xmm: u16,
     frame_pointer: bool,
+}
+
+#[inline]
+fn bit(num: u8) -> u16 {
+    1u16 << (num & 15)
 }
 
 impl Occupied {
@@ -125,94 +130,156 @@ impl Occupied {
         extra: &[Reg],
         frame_pointer: bool,
     ) -> Self {
-        let mut gp = HashSet::new();
-        let mut xmm = HashSet::new();
-        let mut live_gp: HashSet<u8> = HashSet::new();
-        let mut live_xmm: HashSet<u8> = HashSet::new();
-        let mut extra_gp: HashSet<u8> = HashSet::new();
-        let mut extra_xmm: HashSet<u8> = HashSet::new();
-        // Reserved stack/frame pointers and the encoder-owned hidden scratch.
-        gp.insert(4);
-        gp.insert(13);
-        gp.insert(ENCODER_SCRATCH_GP);
+        let mut gp = bit(4) | bit(13) | bit(ENCODER_SCRATCH_GP);
+        let mut xmm = 0u16;
+        let mut live_gp = 0u16;
+        let mut live_xmm = 0u16;
+        let mut extra_gp = 0u16;
+        let mut extra_xmm = 0u16;
         if frame_pointer {
-            gp.insert(5);
+            gp |= bit(5);
         }
-        let mut add = |r: Reg| {
-            let p = match r {
+        let phys_of = |r: Reg| -> Option<PhysReg> {
+            match r {
                 Reg::Phys(p) => Some(p),
                 Reg::Virt(v) => match locs.get(v as usize) {
                     Some(AllocLoc::Phys(p)) => Some(*p),
                     _ => None,
                 },
-            };
-            if let Some(p) = p {
-                match p.class {
-                    RegClass::Gp => {
-                        gp.insert(p.num);
-                    },
-                    RegClass::Xmm => {
-                        xmm.insert(p.num);
-                    },
-                }
             }
         };
         for r in live {
-            let p = match *r {
-                Reg::Phys(p) => Some(p),
-                Reg::Virt(v) => match locs.get(v as usize) {
-                    Some(AllocLoc::Phys(p)) => Some(*p),
-                    _ => None,
-                },
-            };
-            if let Some(p) = p {
+            if let Some(p) = phys_of(*r) {
                 match p.class {
                     RegClass::Gp => {
+                        gp |= bit(p.num);
                         if p.num != 10 {
-                            live_gp.insert(p.num);
+                            live_gp |= bit(p.num);
                         }
                     },
                     RegClass::Xmm => {
-                        live_xmm.insert(p.num);
+                        xmm |= bit(p.num);
+                        live_xmm |= bit(p.num);
                     },
                 }
             }
-            add(*r);
         }
         for r in extra {
-            let p = match *r {
+            if let Some(p) = phys_of(*r) {
+                match p.class {
+                    RegClass::Gp => {
+                        gp |= bit(p.num);
+                        extra_gp |= bit(p.num);
+                    },
+                    RegClass::Xmm => {
+                        xmm |= bit(p.num);
+                        extra_xmm |= bit(p.num);
+                    },
+                }
+            }
+        }
+        let _ = mir;
+        Self {
+            gp,
+            xmm,
+            live_gp,
+            live_xmm,
+            extra_gp,
+            extra_xmm,
+            stolen_gp: 0,
+            stolen_xmm: 0,
+            frame_pointer,
+        }
+    }
+
+    /// Same as `from_live` but reads a dense bitset over `0..nv` virtual
+    /// registers followed by the fixed 16 GP + 16 XMM physical tail.  This
+    /// avoids materialising a BTreeSet per instruction in `rewrite_spills`.
+    fn from_live_bits(
+        locs: &[AllocLoc],
+        bits: &[u64],
+        nv: usize,
+        extra: &[Reg],
+        frame_pointer: bool,
+    ) -> Self {
+        let mut gp = bit(4) | bit(13) | bit(ENCODER_SCRATCH_GP);
+        let mut xmm = 0u16;
+        let mut live_gp = 0u16;
+        let mut live_xmm = 0u16;
+        let mut extra_gp = 0u16;
+        let mut extra_xmm = 0u16;
+        if frame_pointer {
+            gp |= bit(5);
+        }
+        for (wi, word) in bits.iter().enumerate() {
+            let mut w = *word;
+            while w != 0 {
+                let b = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let idx = wi * 64 + b;
+                let p = if idx < nv {
+                    match locs.get(idx) {
+                        Some(AllocLoc::Phys(p)) => Some(*p),
+                        _ => None,
+                    }
+                } else {
+                    let off = idx - nv;
+                    if off < 16 {
+                        Some(PhysReg::gp(off as u8))
+                    } else if off < 32 {
+                        Some(PhysReg::xmm((off - 16) as u8))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(p) = p {
+                    match p.class {
+                        RegClass::Gp => {
+                            gp |= bit(p.num);
+                            if p.num != 10 {
+                                live_gp |= bit(p.num);
+                            }
+                        },
+                        RegClass::Xmm => {
+                            xmm |= bit(p.num);
+                            live_xmm |= bit(p.num);
+                        },
+                    }
+                }
+            }
+        }
+        let phys_of = |r: Reg| -> Option<PhysReg> {
+            match r {
                 Reg::Phys(p) => Some(p),
                 Reg::Virt(v) => match locs.get(v as usize) {
                     Some(AllocLoc::Phys(p)) => Some(*p),
                     _ => None,
                 },
-            };
-            if let Some(p) = p {
+            }
+        };
+        for r in extra {
+            if let Some(p) = phys_of(*r) {
                 match p.class {
                     RegClass::Gp => {
-                        extra_gp.insert(p.num);
+                        gp |= bit(p.num);
+                        extra_gp |= bit(p.num);
                     },
                     RegClass::Xmm => {
-                        extra_xmm.insert(p.num);
+                        xmm |= bit(p.num);
+                        extra_xmm |= bit(p.num);
                     },
                 }
             }
-            add(*r);
         }
-        let _ = mir;
-        let mut live_gp_vec: Vec<u8> = live_gp.into_iter().collect();
-        live_gp_vec.sort_unstable();
-        let mut live_xmm_vec: Vec<u8> = live_xmm.into_iter().collect();
-        live_xmm_vec.sort_unstable();
         Self {
             gp,
             xmm,
-            live_gp: live_gp_vec,
-            live_xmm: live_xmm_vec,
+            live_gp,
+            live_xmm,
             extra_gp,
             extra_xmm,
-            stolen_gp: HashSet::new(),
-            stolen_xmm: HashSet::new(),
+            stolen_gp: 0,
+            stolen_xmm: 0,
             frame_pointer,
         }
     }
@@ -225,24 +292,26 @@ impl Occupied {
                     if n == 4 || n == 13 || (n == 5 && self.frame_pointer) {
                         continue;
                     }
-                    if self.gp.insert(n) {
+                    if self.gp & bit(n) == 0 {
+                        self.gp |= bit(n);
                         return Some(Reg::Phys(PhysReg::gp(n)));
                     }
                 }
                 if std::env::var_os("DCC_MIR_DEBUG").is_some() {
-                    eprintln!("MIR scratch exhausted gp={:?}", self.gp);
+                    eprintln!("MIR scratch exhausted gp={:#06x}", self.gp);
                 }
                 None
             },
             RegClass::Xmm => {
                 const ORDER: [u8; 8] = [6, 7, 0, 1, 2, 3, 4, 5];
                 for n in ORDER {
-                    if self.xmm.insert(n) {
+                    if self.xmm & bit(n) == 0 {
+                        self.xmm |= bit(n);
                         return Some(Reg::Phys(PhysReg::xmm(n)));
                     }
                 }
                 if std::env::var_os("DCC_MIR_DEBUG").is_some() {
-                    eprintln!("MIR scratch exhausted xmm={:?}", self.xmm);
+                    eprintln!("MIR scratch exhausted xmm={:#06x}", self.xmm);
                 }
                 None
             },
@@ -260,56 +329,52 @@ impl Occupied {
         if let Some(r) = self.take(class) {
             return Some(r);
         }
-        let order: Vec<u8> = match class {
+        let order: &[u8] = match class {
             RegClass::Gp => {
                 // Prefer callee-saved registers; they are cheap to preserve
                 // and not implicit call-clobber operands.
-                let mut v: Vec<u8> = self
-                    .live_gp
-                    .iter()
-                    .copied()
-                    .filter(|n| {
-                        !self.extra_gp.contains(n)
-                            && !self.stolen_gp.contains(n)
-                            && !matches!(n, 4 | 13)
-                            && *n != ENCODER_SCRATCH_GP
-                            && !(*n == 5 && self.frame_pointer)
-                    })
-                    .collect();
-                v.sort_by_key(|n| match n {
-                    3 | 12 | 14 | 15 | 5 => 0u8,
-                    _ => 1u8,
-                });
-                v
+                const GP_STEAL_ORDER: [u8; 13] = [3, 5, 12, 14, 15, 0, 1, 2, 6, 7, 8, 9, 11];
+                &GP_STEAL_ORDER
             },
-            RegClass::Xmm => self
-                .live_xmm
-                .iter()
-                .copied()
-                .filter(|n| !self.extra_xmm.contains(n) && !self.stolen_xmm.contains(n))
-                .collect(),
+            RegClass::Xmm => &[0, 1, 2, 3, 4, 5, 6, 7],
         };
-        let n = *order.first()?;
+        let mut n = None;
+        for &cand in order {
+            let allowed = match class {
+                RegClass::Gp => {
+                    matches!(cand, 0 | 1 | 2 | 3 | 5 | 6 | 7 | 8 | 9 | 11 | 12 | 14 | 15)
+                        && !(cand == 5 && self.frame_pointer)
+                },
+                RegClass::Xmm => true,
+            };
+            if !allowed {
+                continue;
+            }
+            let b = bit(cand);
+            let (live, extra, stolen) = match class {
+                RegClass::Gp => (self.live_gp, self.extra_gp, self.stolen_gp),
+                RegClass::Xmm => (self.live_xmm, self.extra_xmm, self.stolen_xmm),
+            };
+            if live & b != 0 && extra & b == 0 && stolen & b == 0 {
+                n = Some(cand);
+                break;
+            }
+        }
+        let n = n?;
         match class {
             RegClass::Gp => {
-                self.stolen_gp.insert(n);
+                self.stolen_gp |= bit(n);
+                self.gp |= bit(n);
             },
             RegClass::Xmm => {
-                self.stolen_xmm.insert(n);
+                self.stolen_xmm |= bit(n);
+                self.xmm |= bit(n);
             },
         }
         let p = match class {
             RegClass::Gp => PhysReg::gp(n),
             RegClass::Xmm => PhysReg::xmm(n),
         };
-        match class {
-            RegClass::Gp => {
-                self.gp.insert(n);
-            },
-            RegClass::Xmm => {
-                self.xmm.insert(n);
-            },
-        }
         let slot = *next_slot;
         *next_slot += 1;
         pre.push(MirInst::new(
@@ -608,27 +673,78 @@ fn rewrite_spills(
 ) -> Option<()> {
     let reload_signed = compute_spill_reload_signed(mir);
     let nblocks = mir.blocks.len();
+    let nv = mir.vregs.len();
+    let words = (nv + 32).div_ceil(64);
     for bid in 0..nblocks {
         // Reconstruct per-instruction live-after sets for this block only,
-        // from the block's live-out set.  Retaining every instruction's live
-        // set for all blocks dominated memory on large functions.
-        let mut live = alloc.block_live_out.get(bid).cloned().unwrap_or_default();
+        // from the block's live-out set, as dense bitsets.  This keeps the
+        // rewrite allocation-free compared to cloning a BTreeSet per
+        // instruction while retaining the same liveness facts.
+        let mut live = vec![0u64; words];
+        if let Some(out) = alloc.block_live_out.get(bid) {
+            for r in out {
+                let idx = match *r {
+                    Reg::Virt(v) => v as usize,
+                    Reg::Phys(p) => {
+                        nv + match p.class {
+                            RegClass::Gp => p.num as usize,
+                            RegClass::Xmm => 16 + p.num as usize,
+                        }
+                    },
+                };
+                if let Some(w) = live.get_mut(idx >> 6) {
+                    *w |= 1u64 << (idx & 63);
+                }
+            }
+        }
         let mut tu = Vec::new();
         term_uses(&mir.blocks[bid].term, &mut tu);
         for u in tu {
-            live.insert(u);
+            let idx = match u {
+                Reg::Virt(v) => v as usize,
+                Reg::Phys(p) => {
+                    nv + match p.class {
+                        RegClass::Gp => p.num as usize,
+                        RegClass::Xmm => 16 + p.num as usize,
+                    }
+                },
+            };
+            if let Some(w) = live.get_mut(idx >> 6) {
+                *w |= 1u64 << (idx & 63);
+            }
         }
         let old_insts = std::mem::take(&mut mir.blocks[bid].insts);
-        let mut live_after_block: Vec<std::collections::BTreeSet<Reg>> =
-            vec![std::collections::BTreeSet::new(); old_insts.len()];
+        let mut live_after_flat = vec![0u64; old_insts.len() * words];
         for idx in (0..old_insts.len()).rev() {
-            live_after_block[idx] = live.clone();
+            live_after_flat[idx * words..(idx + 1) * words].copy_from_slice(&live);
             let (uses, defs) = inst_uses_defs_raw(&old_insts[idx]);
             for d in defs {
-                live.remove(&d);
+                let i = match d {
+                    Reg::Virt(v) => v as usize,
+                    Reg::Phys(p) => {
+                        nv + match p.class {
+                            RegClass::Gp => p.num as usize,
+                            RegClass::Xmm => 16 + p.num as usize,
+                        }
+                    },
+                };
+                if let Some(w) = live.get_mut(i >> 6) {
+                    *w &= !(1u64 << (i & 63));
+                }
             }
             for u in uses {
-                live.insert(u);
+                let i = match u {
+                    Reg::Virt(v) => v as usize,
+                    Reg::Phys(p) => {
+                        nv + match p.class {
+                            RegClass::Gp => p.num as usize,
+                            RegClass::Xmm => 16 + p.num as usize,
+                        }
+                    },
+                };
+                if let Some(w) = live.get_mut(i >> 6) {
+                    *w |= 1u64 << (i & 63);
+                }
             }
         }
         let mut group_range: HashMap<u32, (usize, usize)> = HashMap::new();
@@ -685,8 +801,8 @@ fn rewrite_spills(
                 };
             let (uses, defs) = inst_uses_defs(mir, &orig);
             let all_regs: Vec<Reg> = uses.iter().chain(defs.iter()).copied().collect();
-            let live = live_after_block.get(idx).cloned().unwrap_or_default();
-            let mut occ = Occupied::from_live(mir, &alloc.locs, &live, &all_regs, frame_pointer);
+            let live = &live_after_flat[idx * words..(idx + 1) * words];
+            let mut occ = Occupied::from_live_bits(&alloc.locs, live, nv, &all_regs, frame_pointer);
             let mut use_scratch: HashMap<u32, Reg> = HashMap::new();
             let mut def_scratch: HashMap<u32, Reg> = HashMap::new();
             let mut pre: Vec<MirInst> = Vec::new();
@@ -1275,8 +1391,30 @@ fn rewrite_spills(
             MirTerm::IndirectJump { target, .. } => term_regs.push(*target),
             _ => {},
         }
+        // Values live at block exit must stay occupied when materialising a
+        // spilled terminator operand; otherwise the scratch register can
+        // clobber a loop-carried value (observed as a wrong indirect-jump
+        // target when reloading a dispatch pointer in the same block that
+        // keeps loop state in that register).
+        let mut term_live = vec![0u64; words];
+        if let Some(out) = alloc.block_live_out.get(bid) {
+            for r in out {
+                let idx = match *r {
+                    Reg::Virt(v) => v as usize,
+                    Reg::Phys(p) => {
+                        nv + match p.class {
+                            RegClass::Gp => p.num as usize,
+                            RegClass::Xmm => 16 + p.num as usize,
+                        }
+                    },
+                };
+                if let Some(w) = term_live.get_mut(idx >> 6) {
+                    *w |= 1u64 << (idx & 63);
+                }
+            }
+        }
         let mut occ =
-            Occupied::from_live(mir, &alloc.locs, &BTreeSet::new(), &term_regs, frame_pointer);
+            Occupied::from_live_bits(&alloc.locs, &term_live, nv, &term_regs, frame_pointer);
         let mut scratch: HashMap<u32, Reg> = HashMap::new();
         let mut pre = Vec::new();
         for r in &term_regs {
@@ -1285,13 +1423,23 @@ fn rewrite_spills(
                     Some(AllocLoc::Remat(rem)) => {
                         let class = mir.vregs[*v as usize].class;
                         let width = mir.vregs[*v as usize].width;
-                        let sc = occ.take(class)?;
+                        // `%r10` is the encoder scratch and never holds an
+                        // allocated value; it is a safe last-resort target for
+                        // a terminator materialisation when every allocatable
+                        // register is live across the terminator.
+                        let sc = occ.take(class).or_else(|| {
+                            (class == RegClass::Gp)
+                                .then(|| Reg::Phys(PhysReg::gp(ENCODER_SCRATCH_GP)))
+                        })?;
                         pre.push(remat_inst(rem, sc, width, &Span::point("<mir>", 0, 0)));
                         scratch.insert(*v, sc);
                     },
                     Some(AllocLoc::Spill(slot)) => {
                         let class = mir.vregs[*v as usize].class;
-                        let sc = occ.take(class)?;
+                        let sc = occ.take(class).or_else(|| {
+                            (class == RegClass::Gp)
+                                .then(|| Reg::Phys(PhysReg::gp(ENCODER_SCRATCH_GP)))
+                        })?;
                         let (width, signed) = spill_load_shape(mir, *v, &reload_signed);
                         pre.push(MirInst::new(
                             MirInstKind::SpillLoad {
@@ -3020,7 +3168,7 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
 
     /// 一条指令对事实集的作用。返回 `true` 表示该指令本身是冗余的
     /// （冗余指令没有定义点，事实原地不动）。
-    fn step(inst: &MirInst, facts: &mut HashMap<u8, ExtFact>) -> bool {
+    fn step(inst: &MirInst, facts: &mut [Option<ExtFact>; 16]) -> bool {
         let kind = &inst.kind;
         let redundant = match kind {
             MirInstKind::Convert {
@@ -3034,7 +3182,7 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
                 && s.class == RegClass::Gp
                 && to.width > from.width =>
             {
-                facts.get(&d.num).is_some_and(|f| {
+                facts[d.num as usize].is_some_and(|f| {
                     if d.num == s.num {
                         // 自扩展：已知位足以证明这次扩展是恒等的。
                         // 扩展的符号性由**源**类型决定（`emit_int_extend`）。
@@ -3055,7 +3203,7 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
                 src: Value::Reg(Reg::Phys(s)),
                 width: 4,
             } if d.class == RegClass::Gp && s.class == RegClass::Gp && d.num == s.num => {
-                facts.get(&d.num).is_some_and(|f| match f.ext {
+                facts[d.num as usize].is_some_and(|f| match f.ext {
                     KnownExt::Zext(k) => k <= 32,
                     KnownExt::Const(x) => x <= u32::MAX as u64,
                     KnownExt::Sext(_) => false,
@@ -3068,16 +3216,15 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
                 width: 8,
             } if d.class == RegClass::Gp => {
                 let mask = match src {
-                    Value::Reg(Reg::Phys(s)) if s.class == RegClass::Gp => {
-                        facts.get(&s.num).and_then(|f| match f.ext {
+                    Value::Reg(Reg::Phys(s)) if s.class == RegClass::Gp => facts[s.num as usize]
+                        .and_then(|f| match f.ext {
                             KnownExt::Const(m) => Some(m),
                             _ => None,
-                        })
-                    },
+                        }),
                     Value::Imm(x) => Some(*x as u64),
                     _ => None,
                 };
-                match (mask, facts.get(&d.num)) {
+                match (mask, facts[d.num as usize]) {
                     (Some(mask), Some(df)) => and_mask_is_identity(df.ext, mask),
                     _ => false,
                 }
@@ -3096,8 +3243,12 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
                     continue;
                 }
                 defines_scratch |= p.num == HIDDEN_SCRATCH;
-                facts.remove(&p.num);
-                facts.retain(|_, f| f.src != Some(p.num));
+                facts[p.num as usize] = None;
+                for f in facts.iter_mut() {
+                    if f.is_some_and(|f| f.src == Some(p.num)) {
+                        *f = None;
+                    }
+                }
             }
         }
         // `%r10` 是发射器的隐式 scratch（多立即数比较 / cmov 立即数臂等），
@@ -3129,10 +3280,10 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
                         },
                     })
                 } else {
-                    inherited(facts.get(&s.num).copied(), width)
+                    inherited(facts[s.num as usize], width)
                 };
                 if let Some(fact) = fact {
-                    facts.insert(d.num, fact);
+                    facts[d.num as usize] = Some(fact);
                 }
             },
             MirInstKind::Mov {
@@ -3140,8 +3291,8 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
                 src: Value::Reg(Reg::Phys(s)),
                 width,
             } if d.class == RegClass::Gp && s.class == RegClass::Gp => {
-                if let Some(fact) = inherited(facts.get(&s.num).copied(), *width) {
-                    facts.insert(d.num, fact);
+                if let Some(fact) = inherited(facts[s.num as usize], *width) {
+                    facts[d.num as usize] = Some(fact);
                 }
             },
             MirInstKind::Mov {
@@ -3161,7 +3312,7 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
                     _ => None,
                 };
                 if let Some(fact) = fact {
-                    facts.insert(d.num, fact);
+                    facts[d.num as usize] = Some(fact);
                 }
             },
             MirInstKind::Load {
@@ -3183,7 +3334,7 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
                     (w, false) if w < 4 => KnownExt::Zext(w * 8),
                     _ => return false,
                 };
-                facts.insert(d.num, ExtFact { src: None, ext });
+                facts[d.num as usize] = Some(ExtFact { src: None, ext });
             },
             MirInstKind::Alu {
                 op: AluOp::And,
@@ -3192,12 +3343,11 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
                 width,
             } if d.class == RegClass::Gp => {
                 let mask = match src {
-                    Value::Reg(Reg::Phys(s)) if s.class == RegClass::Gp => {
-                        facts.get(&s.num).and_then(|f| match f.ext {
+                    Value::Reg(Reg::Phys(s)) if s.class == RegClass::Gp => facts[s.num as usize]
+                        .and_then(|f| match f.ext {
                             KnownExt::Const(m) => Some(m),
                             _ => None,
-                        })
-                    },
+                        }),
                     Value::Imm(x) => Some(*x as u64),
                     _ => None,
                 };
@@ -3206,7 +3356,7 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
                     (None, 4) => KnownExt::Zext(32),
                     _ => return false,
                 };
-                facts.insert(d.num, ExtFact { src: None, ext });
+                facts[d.num as usize] = Some(ExtFact { src: None, ext });
             },
             MirInstKind::Alu {
                 dst: Reg::Phys(d),
@@ -3228,24 +3378,18 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
                 width: 4,
                 ..
             } if d.class == RegClass::Gp => {
-                facts.insert(
-                    d.num,
-                    ExtFact {
-                        src: None,
-                        ext: KnownExt::Zext(32),
-                    },
-                );
+                facts[d.num as usize] = Some(ExtFact {
+                    src: None,
+                    ext: KnownExt::Zext(32),
+                });
             },
             MirInstKind::CmpSet {
                 dst: Reg::Phys(d), ..
             } if d.class == RegClass::Gp => {
-                facts.insert(
-                    d.num,
-                    ExtFact {
-                        src: None,
-                        ext: KnownExt::Zext(1),
-                    },
-                );
+                facts[d.num as usize] = Some(ExtFact {
+                    src: None,
+                    ext: KnownExt::Zext(1),
+                });
             },
             _ => {},
         }
@@ -3253,29 +3397,31 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
     }
 
     /// 事实集的 must-合并：只有两个前驱推出完全相同的事实才在汇合点成立。
-    fn intersect(a: &HashMap<u8, ExtFact>, b: &HashMap<u8, ExtFact>) -> HashMap<u8, ExtFact> {
-        let (small, big) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-        small
-            .iter()
-            .filter(|(k, v)| big.get(*k) == Some(*v))
-            .map(|(k, v)| (*k, *v))
-            .collect()
+    fn intersect(a: &[Option<ExtFact>; 16], b: &[Option<ExtFact>; 16]) -> [Option<ExtFact>; 16] {
+        let mut out = [None; 16];
+        for i in 0..16 {
+            if a[i] == b[i] {
+                out[i] = a[i];
+            }
+        }
+        out
     }
 
+    type Facts = [Option<ExtFact>; 16];
     let nblocks = mir.blocks.len();
     if nblocks == 0 {
         return;
     }
     // 前向 must 数据流：块入口事实 = 各前驱出口事实的交集。
-    let mut in_state: Vec<Option<HashMap<u8, ExtFact>>> = vec![None; nblocks];
+    let mut in_state: Vec<Option<Facts>> = vec![None; nblocks];
     if (mir.entry as usize) < nblocks {
-        in_state[mir.entry as usize] = Some(HashMap::new());
+        in_state[mir.entry as usize] = Some([None; 16]);
     }
     let mut rounds = 0;
     loop {
         let mut changed = false;
         for bid in 0..nblocks {
-            let Some(entry) = in_state[bid].clone() else {
+            let Some(entry) = in_state[bid] else {
                 continue;
             };
             let mut out = entry;
@@ -3286,9 +3432,9 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
                 let si = s as usize;
                 let merged = match in_state.get(si) {
                     Some(Some(cur)) => intersect(cur, &out),
-                    _ => out.clone(),
+                    _ => out,
                 };
-                if in_state.get(si) != Some(&Some(merged.clone())) {
+                if in_state.get(si) != Some(&Some(merged)) {
                     if let Some(slot) = in_state.get_mut(si) {
                         *slot = Some(merged);
                         changed = true;
@@ -3310,7 +3456,7 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
     // 隐式使用不在 MIR 的 use 列表里）。
     let mut dead_mov_candidates: Vec<(usize, usize)> = Vec::new();
     for bid in 0..nblocks {
-        let mut facts = in_state[bid].clone().unwrap_or_default();
+        let mut facts = in_state[bid].unwrap_or([None; 16]);
         // 上一条指令若是「立即数 mov 到 GP 寄存器」，记下 (下标, 号, 值)。
         // `%r10` 不进事实集（隐式 scratch），而 `movabs mask,%r10; and %r10,d`
         // 正是相邻两条，所以掩码改写对这一对用局部前视判定。
@@ -3333,7 +3479,7 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
                 } => match src {
                     Value::Imm(x) if (*x as u64) <= u32::MAX as u64 => Some(*x as u64),
                     Value::Reg(Reg::Phys(r)) if r.class == RegClass::Gp => {
-                        let known = facts.get(&r.num).and_then(|f| match f.ext {
+                        let known = facts[r.num as usize].and_then(|f| match f.ext {
                             KnownExt::Const(m) => Some(m),
                             _ => None,
                         });
@@ -3468,9 +3614,9 @@ fn promote_block_spill_slots(mir: &mut MirFunction, frame_pointer: bool) {
 
     // Preferred free registers: caller-saved first (no prologue cost), then
     // callee-saved.  Avoid frame/stack pointers and emitter scratch.
-    let mut order: Vec<u8> = vec![0, 1, 2, 6, 7, 8, 9, 3, 12, 14, 15, 5]
+    let mut order: Vec<u8> = vec![0, 1, 2, 6, 7, 8, 9, 11, 3, 12, 14, 15, 5]
         .into_iter()
-        .filter(|&num| !matches!(num, 4 | 10 | 11 | 13) && !(frame_pointer && num == 5))
+        .filter(|&num| !matches!(num, 4 | 10 | 13) && !(frame_pointer && num == 5))
         .collect();
     order.sort_by_key(|&num| {
         if num == 3 || num == 5 || num == 12 || num == 14 || num == 15 {
@@ -3486,6 +3632,8 @@ fn promote_block_spill_slots(mir: &mut MirFunction, frame_pointer: bool) {
             loads: u32,
             stores: u32,
             unsupported: bool,
+            first_is_store: bool,
+            seen: bool,
         }
         let mut slots: HashMap<u32, SlotInfo> = HashMap::new();
         for inst in &mir.blocks[bid].insts {
@@ -3497,6 +3645,10 @@ fn promote_block_spill_slots(mir: &mut MirFunction, frame_pointer: bool) {
                     signed: false,
                 } if p.class == RegClass::Gp => {
                     let e = slots.entry(*slot).or_default();
+                    if !e.seen {
+                        e.seen = true;
+                        e.first_is_store = false;
+                    }
                     e.loads += 1;
                 },
                 MirInstKind::SpillLoad { slot, .. } => {
@@ -3508,6 +3660,10 @@ fn promote_block_spill_slots(mir: &mut MirFunction, frame_pointer: bool) {
                     width: 8,
                 } if p.class == RegClass::Gp => {
                     let e = slots.entry(*slot).or_default();
+                    if !e.seen {
+                        e.seen = true;
+                        e.first_is_store = true;
+                    }
                     e.stores += 1;
                 },
                 MirInstKind::SpillStore {
@@ -3516,6 +3672,10 @@ fn promote_block_spill_slots(mir: &mut MirFunction, frame_pointer: bool) {
                     width: 8,
                 } => {
                     let e = slots.entry(*slot).or_default();
+                    if !e.seen {
+                        e.seen = true;
+                        e.first_is_store = true;
+                    }
                     e.stores += 1;
                 },
                 MirInstKind::SpillStore { slot, .. } => {
@@ -3524,6 +3684,11 @@ fn promote_block_spill_slots(mir: &mut MirFunction, frame_pointer: bool) {
                 _ => {},
             }
         }
+        // Promote slots read at least once and touched more than once.  A
+        // slot whose first access is a store does not need an entry reload
+        // (the register is initialized by the first store); slots with a load
+        // before the first store load the incoming value once at block entry.
+        // Mirror stores stay in memory so other blocks still observe updates.
         let mut candidates: Vec<(u32, SlotInfo)> = slots
             .into_iter()
             .filter(|(_, info)| !info.unsupported && info.loads >= 2 && info.stores == 0)
@@ -3548,21 +3713,23 @@ fn promote_block_spill_slots(mir: &mut MirFunction, frame_pointer: bool) {
             .first()
             .map(|i| i.span.clone())
             .unwrap_or_else(|| crate::diagnostics::Span::point("mir", 1, 1));
-        for (slot, _info) in candidates {
+        for (slot, info) in candidates {
             let Some(reg_num) = (!free.is_empty()).then(|| free.remove(0)) else {
                 break;
             };
             promoted.insert(slot, reg_num);
-            let r = Reg::Phys(PhysReg::gp(reg_num));
-            entry.push(MirInst::new(
-                MirInstKind::SpillLoad {
-                    dst: r,
-                    slot,
-                    width: 8,
-                    signed: false,
-                },
-                span.clone(),
-            ));
+            if !info.first_is_store {
+                let r = Reg::Phys(PhysReg::gp(reg_num));
+                entry.push(MirInst::new(
+                    MirInstKind::SpillLoad {
+                        dst: r,
+                        slot,
+                        width: 8,
+                        signed: false,
+                    },
+                    span.clone(),
+                ));
+            }
         }
         if promoted.is_empty() {
             continue;
@@ -3589,16 +3756,22 @@ fn promote_block_spill_slots(mir: &mut MirFunction, frame_pointer: bool) {
                 },
                 MirInstKind::SpillStore { slot, src, .. } if promoted.contains_key(slot) => {
                     let r = Reg::Phys(PhysReg::gp(promoted[slot]));
-                    if *src == Value::Reg(r) {
-                        continue;
+                    let src_val = src.clone();
+                    // Update the promoted register for block-local reloads,
+                    // then keep the original store as the memory-visible copy
+                    // for any other block that still reads the spill slot.
+                    if src_val != Value::Reg(r) {
+                        out.push(MirInst::new(
+                            MirInstKind::Mov {
+                                dst: r,
+                                src: src_val,
+                                width: 8,
+                            },
+                            inst.span.clone(),
+                        ));
                     }
-                    let src = src.clone();
-                    inst.kind = MirInstKind::Mov {
-                        dst: r,
-                        src,
-                        width: 8,
-                    };
-                    inst.remat = None;
+                    out.push(inst);
+                    continue;
                 },
                 _ => {},
             }

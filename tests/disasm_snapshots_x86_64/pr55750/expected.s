@@ -20,7 +20,8 @@ sar $0x19,%eax
 ret
 <nop padding>
 main:
-sub $0x8,%rsp
+push %r13
+mov %rsp,%r13
 lea 0x0(%rip),%rdx
 mov (%rdx),%ecx
 and $0xfffffffe,%ecx
@@ -94,7 +95,7 @@ sar $0x19,%eax
 cmp $0x0,%eax
 jne <main>
 mov $0x0,%eax
-add $0x8,%rsp
+pop %r13
 ret
 call <main>
 jmp <main>

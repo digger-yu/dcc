@@ -165,6 +165,7 @@ fn cleanup_machine(mir: &mut MirFunction) {
     }
     // 2. Adjacent single-use copy propagation.
     let (uses, defs) = reg_use_def_counts(mir);
+    let mut propagated = false;
     for bb in &mut mir.blocks {
         let mut insts = std::mem::take(&mut bb.insts);
         let mut i = 0usize;
@@ -206,6 +207,7 @@ fn cleanup_machine(mir: &mut MirFunction) {
                         if !cu.contains(&Reg::Virt(d)) && !cd.contains(&Reg::Virt(s)) {
                             insts[i + 1].kind = candidate.kind;
                             insts.remove(i);
+                            propagated = true;
                             continue;
                         }
                     }
@@ -215,8 +217,16 @@ fn cleanup_machine(mir: &mut MirFunction) {
         }
         bb.insts = insts;
     }
-    // 3. Dead pure-definition elimination (recompute uses after copyprop).
-    let (uses2, _) = reg_use_def_counts(mir);
+    // 3. Dead pure-definition elimination.  Recompute use counts only when
+    // copy propagation actually removed a copy; otherwise the first table is
+    // still exact and we save a full-function scan.
+    let recomputed;
+    let uses2 = if propagated {
+        recomputed = reg_use_def_counts(mir).0;
+        &recomputed
+    } else {
+        &uses
+    };
     for bb in &mut mir.blocks {
         let mut insts = std::mem::take(&mut bb.insts);
         insts.retain(|inst| {

@@ -12,7 +12,8 @@ addl $0x1,(%rax)
 .Ll_foo_.lab0:
 ret
 main:
-sub $0x8,%rsp
+push %r13
+mov %rsp,%r13
 mov $0x0,%rdi
 call <main>
 lea 0x0(%rip),%rax
@@ -26,5 +27,5 @@ cmpl $0x4,(%rax)
 je <main>
 call <main>
 mov $0x0,%eax
-add $0x8,%rsp
+pop %r13
 ret

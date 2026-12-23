@@ -1,67 +1,70 @@
 read_cr4:
-sub $0x58,%rsp
-mov %rbx,0x48(%rsp)
-mov %rbp,0x40(%rsp)
-mov %r12,0x38(%rsp)
-mov %r13,0x30(%rsp)
-mov %r14,0x28(%rsp)
-mov %r15,0x20(%rsp)
+push %r13
+mov %rsp,%r13
+sub $0x40,%rsp
+mov %rbx,-0x8(%r13)
+mov %rbp,-0x10(%r13)
+mov %r12,-0x18(%r13)
+mov %r14,-0x20(%r13)
+mov %r15,-0x28(%r13)
 mfence
 rex mov %cr4,%rax
-mov %rax,0x10(%rsp)
+mov %rax,-0x38(%r13)
 mfence
-mov 0x10(%rsp),%rcx
+mov -0x38(%r13),%rcx
 mov %rcx,%rax
-mov 0x20(%rsp),%r15
-mov 0x28(%rsp),%r14
-mov 0x30(%rsp),%r13
-mov 0x38(%rsp),%r12
-mov 0x40(%rsp),%rbp
-mov 0x48(%rsp),%rbx
-add $0x58,%rsp
+mov -0x28(%r13),%r15
+mov -0x20(%r13),%r14
+mov -0x18(%r13),%r12
+mov -0x10(%r13),%rbp
+mov -0x8(%r13),%rbx
+add $0x40,%rsp
+pop %r13
 ret
 <nop padding>
 write_cr3:
-sub $0x48,%rsp
-mov %rbx,0x38(%rsp)
-mov %rbp,0x30(%rsp)
-mov %r12,0x28(%rsp)
-mov %r13,0x20(%rsp)
-mov %r14,0x18(%rsp)
-mov %r15,0x10(%rsp)
-mov %rdi,(%rsp)
-mov (%rsp),%rax
+push %r13
+mov %rsp,%r13
+sub $0x40,%rsp
+mov %rbx,-0x8(%r13)
+mov %rbp,-0x10(%r13)
+mov %r12,-0x18(%r13)
+mov %r14,-0x20(%r13)
+mov %r15,-0x28(%r13)
+mov %rdi,-0x38(%r13)
+mov -0x38(%r13),%rax
 mfence
 rex mov %rax,%cr3
 mfence
-mov 0x10(%rsp),%r15
-mov 0x18(%rsp),%r14
-mov 0x20(%rsp),%r13
-mov 0x28(%rsp),%r12
-mov 0x30(%rsp),%rbp
-mov 0x38(%rsp),%rbx
-add $0x48,%rsp
+mov -0x28(%r13),%r15
+mov -0x20(%r13),%r14
+mov -0x18(%r13),%r12
+mov -0x10(%r13),%rbp
+mov -0x8(%r13),%rbx
+add $0x40,%rsp
+pop %r13
 ret
 <nop padding>
 read_dr7:
-sub $0x58,%rsp
-mov %rbx,0x48(%rsp)
-mov %rbp,0x40(%rsp)
-mov %r12,0x38(%rsp)
-mov %r13,0x30(%rsp)
-mov %r14,0x28(%rsp)
-mov %r15,0x20(%rsp)
+push %r13
+mov %rsp,%r13
+sub $0x40,%rsp
+mov %rbx,-0x8(%r13)
+mov %rbp,-0x10(%r13)
+mov %r12,-0x18(%r13)
+mov %r14,-0x20(%r13)
+mov %r15,-0x28(%r13)
 mfence
 rex mov %db7,%rax
-mov %rax,0x10(%rsp)
+mov %rax,-0x38(%r13)
 mfence
-mov 0x10(%rsp),%rcx
+mov -0x38(%r13),%rcx
 mov %rcx,%rax
-mov 0x20(%rsp),%r15
-mov 0x28(%rsp),%r14
-mov 0x30(%rsp),%r13
-mov 0x38(%rsp),%r12
-mov 0x40(%rsp),%rbp
-mov 0x48(%rsp),%rbx
-add $0x58,%rsp
+mov -0x28(%r13),%r15
+mov -0x20(%r13),%r14
+mov -0x18(%r13),%r12
+mov -0x10(%r13),%rbp
+mov -0x8(%r13),%rbx
+add $0x40,%rsp
+pop %r13
 ret

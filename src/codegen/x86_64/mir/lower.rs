@@ -5131,6 +5131,188 @@ impl<'a> Lowerer<'a> {
                 self.emit(MirInstKind::FloatConst { dst, bits, width }, span);
                 Some(())
             },
+            "__builtin_nans" | "__builtin_nansf" | "__builtin_nansl" | "__builtin_nansf128" => {
+                let Some(dst) = dst else { return Some(()) };
+                match name {
+                    "__builtin_nansl" => {
+                        let mut b = [0u8; 10];
+                        b[0..8].copy_from_slice(&0x8000_0000_0000_0001u64.to_le_bytes());
+                        b[8..10].copy_from_slice(&0x7fffu16.to_le_bytes());
+                        let src = self.write_ld_const(FloatConst::LongDouble(b), span)?;
+                        self.copy_aggregate_between(dst, 0, src, 0, 16, span);
+                    },
+                    "__builtin_nansf128" => {
+                        let mut b = [0u8; 16];
+                        b[8..16].copy_from_slice(&0x7fff_4000_0000_0000u64.to_le_bytes());
+                        self.write_f128_bits(dst, &b, span)?;
+                    },
+                    "__builtin_nansf" => {
+                        self.emit(
+                            MirInstKind::FloatConst {
+                                dst,
+                                bits: 0x7f80_0001,
+                                width: 4,
+                            },
+                            span,
+                        );
+                    },
+                    _ => {
+                        self.emit(
+                            MirInstKind::FloatConst {
+                                dst,
+                                bits: 0x7ff0_0000_0000_0001,
+                                width: 8,
+                            },
+                            span,
+                        );
+                    },
+                }
+                Some(())
+            },
+            "__builtin_clrsb" | "__builtin_clrsbl" | "__builtin_clrsbll" => {
+                let dst = dst?;
+                let width = if name == "__builtin_clrsb" { 4u8 } else { 8u8 };
+                let bits = width as i64 * 8;
+                let sc = Scalar {
+                    is_bool: false,
+                    is_float: false,
+                    width,
+                    signed: true,
+                };
+                let v = self.lower_operand_value(&args[0], Some(sc), span)?;
+                let v = self.coerce_value(v, &args[0], sc, span);
+                let x = match v {
+                    Value::Reg(r) => r,
+                    Value::Imm(x) => self.materialize_imm(x, sc, span),
+                };
+                let sign = self.tmp_reg(RegClass::Gp, width);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: sign,
+                        src: Value::Reg(x),
+                        width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Shift {
+                        op: ShiftOp::Sar,
+                        dst: sign,
+                        count: Value::Imm(bits - 1),
+                        width,
+                    },
+                    span,
+                );
+                let y = self.tmp_reg(RegClass::Gp, width);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: y,
+                        src: Value::Reg(x),
+                        width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::Xor,
+                        dst: y,
+                        src: Value::Reg(sign),
+                        width,
+                    },
+                    span,
+                );
+                let nz = self.tmp_reg(RegClass::Gp, 4);
+                self.emit(
+                    MirInstKind::CmpSet {
+                        dst: nz,
+                        lhs: Value::Reg(y),
+                        rhs: Value::Imm(0),
+                        width,
+                        signed: false,
+                        is_float: false,
+                        cc: Cc::Ne,
+                    },
+                    span,
+                );
+                let z = self.tmp_reg(RegClass::Gp, width);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: z,
+                        src: Value::Reg(y),
+                        width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::BitScan {
+                        leading: true,
+                        dst: z,
+                        width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::Xor,
+                        dst: z,
+                        src: Value::Imm(bits - 1),
+                        width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::Sub,
+                        dst: z,
+                        src: Value::Imm(1),
+                        width,
+                    },
+                    span,
+                );
+                let out = self.tmp_reg(RegClass::Gp, width);
+                self.emit(
+                    MirInstKind::Select {
+                        dst: out,
+                        cond: nz,
+                        then_: Value::Reg(z),
+                        else_: Value::Imm(bits - 1),
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: Value::Reg(out),
+                        width: 4,
+                    },
+                    span,
+                );
+                Some(())
+            },
+            "__builtin_roundevenf128" | "__builtin_roundevenf128x" => {
+                let dst = dst?;
+                if let Operand::Float(c, _) = &args[0] {
+                    let fc = c.coerce_to(&Type::Float128);
+                    if let FloatConst::Float128(bits) = fc {
+                        let rounded = crate::float128::roundeven(&bits);
+                        self.write_f128_bits(dst, &rounded, span)?;
+                        return Some(());
+                    }
+                }
+                let arg_addr = self.float128_value_addr(&args[0], span)?;
+                self.emit(
+                    MirInstKind::CallRaw {
+                        dst: Some(dst),
+                        direct: Some("roundevenf128".to_string()),
+                        indirect: None,
+                        args: vec![(Value::Reg(arg_addr), Type::Float128)],
+                        ret_ty: Type::Float128,
+                        is_variadic: false,
+                    },
+                    span,
+                );
+                Some(())
+            },
             "__builtin_nanl"
             | "__builtin_infl"
             | "__builtin_huge_vall"
@@ -5279,9 +5461,564 @@ impl<'a> Lowerer<'a> {
                 );
                 Some(())
             },
-            "__builtin_isnan" | "__builtin_isnanf" => {
+            "__builtin_isfinite"
+            | "__builtin_isfinitef"
+            | "__builtin_isfinitel"
+            | "__builtin_isfinitef128" => {
                 let Some(dst) = dst else { return Some(()) };
-                let arg_ty = operand_type(&args[0]).unwrap_or(Type::Double);
+                let arg_ty = operand_type(&args[0])
+                    .or_else(|| self.operand_type_hint(&args[0]))
+                    .unwrap_or(Type::Double);
+                if matches!(arg_ty, Type::LongDouble) {
+                    let addr = self.long_double_value_addr(&args[0], span)?;
+                    let hi = self.tmp_reg(RegClass::Gp, 4);
+                    self.emit(
+                        MirInstKind::Load {
+                            dst: hi,
+                            base: addr,
+                            index: None,
+                            disp: 8,
+                            width: 4,
+                            signed: false,
+                            volatile: false,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Alu {
+                            op: AluOp::And,
+                            dst: hi,
+                            src: Value::Imm(0x7fff),
+                            width: 4,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::CmpSet {
+                            dst,
+                            lhs: Value::Reg(hi),
+                            rhs: Value::Imm(0x7fff),
+                            width: 4,
+                            signed: false,
+                            is_float: false,
+                            cc: Cc::Ne,
+                        },
+                        span,
+                    );
+                    return Some(());
+                }
+                if matches!(arg_ty, Type::Float128) {
+                    let addr = self.float128_value_addr(&args[0], span)?;
+                    let hi = self.tmp_reg(RegClass::Gp, 8);
+                    self.emit(
+                        MirInstKind::Load {
+                            dst: hi,
+                            base: addr,
+                            index: None,
+                            disp: 8,
+                            width: 8,
+                            signed: false,
+                            volatile: false,
+                        },
+                        span,
+                    );
+                    let exp_mask = self.materialize_imm(
+                        0x7fff_0000_0000_0000u64 as i64,
+                        Scalar {
+                            is_float: false,
+                            width: 8,
+                            signed: false,
+                            is_bool: false,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Alu {
+                            op: AluOp::And,
+                            dst: hi,
+                            src: Value::Reg(exp_mask),
+                            width: 8,
+                        },
+                        span,
+                    );
+                    let all_ones = self.materialize_imm(
+                        0x7fff_0000_0000_0000u64 as i64,
+                        Scalar {
+                            is_float: false,
+                            width: 8,
+                            signed: false,
+                            is_bool: false,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::CmpSet {
+                            dst,
+                            lhs: Value::Reg(hi),
+                            rhs: Value::Reg(all_ones),
+                            width: 8,
+                            signed: false,
+                            is_float: false,
+                            cc: Cc::Ne,
+                        },
+                        span,
+                    );
+                    return Some(());
+                }
+                let (src, sc) = self.builtin_float_source(&args[0], 8, span)?;
+                let bits = self.float_bits_gp(src, sc, span)?;
+                let abs = self.tmp_reg(RegClass::Gp, sc.width);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: abs,
+                        src: Value::Reg(bits),
+                        width: sc.width,
+                    },
+                    span,
+                );
+                let (mask, inf_bits) = if sc.width == 4 {
+                    (0x7fff_ffffi64, 0x7f80_0000i64)
+                } else {
+                    (0x7fff_ffff_ffff_ffffu64 as i64, 0x7ff0_0000_0000_0000u64 as i64)
+                };
+                let mask_reg = self.materialize_imm(
+                    mask,
+                    Scalar {
+                        is_float: false,
+                        width: sc.width,
+                        signed: false,
+                        is_bool: false,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::And,
+                        dst: abs,
+                        src: Value::Reg(mask_reg),
+                        width: sc.width,
+                    },
+                    span,
+                );
+                let inf_reg = self.materialize_imm(
+                    inf_bits,
+                    Scalar {
+                        is_float: false,
+                        width: sc.width,
+                        signed: false,
+                        is_bool: false,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::CmpSet {
+                        dst,
+                        lhs: Value::Reg(abs),
+                        rhs: Value::Reg(inf_reg),
+                        width: sc.width,
+                        signed: false,
+                        is_float: false,
+                        cc: Cc::B,
+                    },
+                    span,
+                );
+                Some(())
+            },
+            "__builtin_popcount"
+            | "__builtin_popcountl"
+            | "__builtin_popcountll"
+            | "__builtin_parity"
+            | "__builtin_parityl"
+            | "__builtin_parityll" => {
+                let dst = dst?;
+                let width = if name.ends_with('l') { 8u8 } else { 4u8 };
+                let sc = Scalar {
+                    is_float: false,
+                    width,
+                    signed: false,
+                    is_bool: false,
+                };
+                let x = self.lower_operand_value(&args[0], Some(sc), span)?;
+                let x = match x {
+                    Value::Reg(r) => r,
+                    Value::Imm(v) => self.materialize_imm(v, sc, span),
+                };
+                let work = self.tmp_reg(RegClass::Gp, width);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: work,
+                        src: Value::Reg(x),
+                        width,
+                    },
+                    span,
+                );
+                let (m1, m2, m4, h01) = if width == 4 {
+                    (0x5555_5555i64, 0x3333_3333i64, 0x0f0f_0f0fi64, 0x0101_0101i64)
+                } else {
+                    (
+                        0x5555_5555_5555_5555u64 as i64,
+                        0x3333_3333_3333_3333u64 as i64,
+                        0x0f0f_0f0f_0f0f_0f0fu64 as i64,
+                        0x0101_0101_0101_0101u64 as i64,
+                    )
+                };
+                let tmp = self.tmp_reg(RegClass::Gp, width);
+                // x = x - ((x >> 1) & 0x55..)
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: tmp,
+                        src: Value::Reg(work),
+                        width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Shift {
+                        op: ShiftOp::Shr,
+                        dst: tmp,
+                        count: Value::Imm(1),
+                        width,
+                    },
+                    span,
+                );
+                let m1r = self.materialize_imm(m1, sc, span);
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::And,
+                        dst: tmp,
+                        src: Value::Reg(m1r),
+                        width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::Sub,
+                        dst: work,
+                        src: Value::Reg(tmp),
+                        width,
+                    },
+                    span,
+                );
+                // x = (x & 0x33..) + ((x >> 2) & 0x33..)
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: tmp,
+                        src: Value::Reg(work),
+                        width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Shift {
+                        op: ShiftOp::Shr,
+                        dst: tmp,
+                        count: Value::Imm(2),
+                        width,
+                    },
+                    span,
+                );
+                let m2r = self.materialize_imm(m2, sc, span);
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::And,
+                        dst: tmp,
+                        src: Value::Reg(m2r),
+                        width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::And,
+                        dst: work,
+                        src: Value::Reg(m2r),
+                        width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::Add,
+                        dst: work,
+                        src: Value::Reg(tmp),
+                        width,
+                    },
+                    span,
+                );
+                // x = (x + (x >> 4)) & 0x0f..
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: tmp,
+                        src: Value::Reg(work),
+                        width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Shift {
+                        op: ShiftOp::Shr,
+                        dst: tmp,
+                        count: Value::Imm(4),
+                        width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::Add,
+                        dst: work,
+                        src: Value::Reg(tmp),
+                        width,
+                    },
+                    span,
+                );
+                let m4r = self.materialize_imm(m4, sc, span);
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::And,
+                        dst: work,
+                        src: Value::Reg(m4r),
+                        width,
+                    },
+                    span,
+                );
+                // mul by 0x0101.. then shift right by width*8 - 8
+                self.emit(
+                    MirInstKind::Imul {
+                        dst: work,
+                        src: Value::Imm(h01),
+                        width,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Shift {
+                        op: ShiftOp::Shr,
+                        dst: work,
+                        count: Value::Imm(width as i64 * 8 - 8),
+                        width,
+                    },
+                    span,
+                );
+                if name.contains("parity") {
+                    self.emit(
+                        MirInstKind::Alu {
+                            op: AluOp::And,
+                            dst: work,
+                            src: Value::Imm(1),
+                            width,
+                        },
+                        span,
+                    );
+                }
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: Value::Reg(work),
+                        width: 4,
+                    },
+                    span,
+                );
+                Some(())
+            },
+            "__builtin_isnan" | "__builtin_isnanf" | "__builtin_isnanl" | "__builtin_isnanf128" => {
+                let Some(dst) = dst else { return Some(()) };
+                let arg_ty = operand_type(&args[0])
+                    .or_else(|| self.operand_type_hint(&args[0]))
+                    .unwrap_or(Type::Double);
+                if matches!(arg_ty, Type::LongDouble) {
+                    let addr = self.long_double_value_addr(&args[0], span)?;
+                    let out = self.tmp_reg(RegClass::Gp, 4);
+                    self.emit(
+                        MirInstKind::X87Cmp {
+                            dst: out,
+                            op: X87CmpKind::Ne,
+                            lhs: Self::ld_mem(addr, 0, 16),
+                            rhs: Self::ld_mem(addr, 0, 16),
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst,
+                            src: Value::Reg(out),
+                            width: 4,
+                        },
+                        span,
+                    );
+                    return Some(());
+                }
+                if matches!(arg_ty, Type::Float128) {
+                    // IEEE binary128: exponent all-ones and nonzero fraction.
+                    let addr = self.float128_value_addr(&args[0], span)?;
+                    let lo = self.tmp_reg(RegClass::Gp, 8);
+                    self.emit(
+                        MirInstKind::Load {
+                            dst: lo,
+                            base: addr,
+                            index: None,
+                            disp: 0,
+                            width: 8,
+                            signed: false,
+                            volatile: false,
+                        },
+                        span,
+                    );
+                    let hi = self.tmp_reg(RegClass::Gp, 8);
+                    self.emit(
+                        MirInstKind::Load {
+                            dst: hi,
+                            base: addr,
+                            index: None,
+                            disp: 8,
+                            width: 8,
+                            signed: false,
+                            volatile: false,
+                        },
+                        span,
+                    );
+                    let exp = self.tmp_reg(RegClass::Gp, 8);
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: exp,
+                            src: Value::Reg(hi),
+                            width: 8,
+                        },
+                        span,
+                    );
+                    let exp_mask = self.materialize_imm(
+                        0x7fff_0000_0000_0000u64 as i64,
+                        Scalar {
+                            is_float: false,
+                            width: 8,
+                            signed: false,
+                            is_bool: false,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Alu {
+                            op: AluOp::And,
+                            dst: exp,
+                            src: Value::Reg(exp_mask),
+                            width: 8,
+                        },
+                        span,
+                    );
+                    let exp_ok = self.tmp_reg(RegClass::Gp, 4);
+                    self.emit(
+                        MirInstKind::CmpSet {
+                            dst: exp_ok,
+                            lhs: Value::Reg(exp),
+                            rhs: Value::Imm(0x7fff_0000_0000_0000u64 as i64),
+                            width: 8,
+                            signed: false,
+                            is_float: false,
+                            cc: Cc::E,
+                        },
+                        span,
+                    );
+                    let frac_mask = self.materialize_imm(
+                        0x0000_ffff_ffff_ffffu64 as i64,
+                        Scalar {
+                            is_float: false,
+                            width: 8,
+                            signed: false,
+                            is_bool: false,
+                        },
+                        span,
+                    );
+                    let frac = self.tmp_reg(RegClass::Gp, 8);
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: frac,
+                            src: Value::Reg(hi),
+                            width: 8,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Alu {
+                            op: AluOp::And,
+                            dst: frac,
+                            src: Value::Reg(frac_mask),
+                            width: 8,
+                        },
+                        span,
+                    );
+                    let frac_ok = self.tmp_reg(RegClass::Gp, 4);
+                    self.emit(
+                        MirInstKind::CmpSet {
+                            dst: frac_ok,
+                            lhs: Value::Reg(frac),
+                            rhs: Value::Imm(0),
+                            width: 8,
+                            signed: false,
+                            is_float: false,
+                            cc: Cc::Ne,
+                        },
+                        span,
+                    );
+                    let lo_ok = self.tmp_reg(RegClass::Gp, 4);
+                    self.emit(
+                        MirInstKind::CmpSet {
+                            dst: lo_ok,
+                            lhs: Value::Reg(lo),
+                            rhs: Value::Imm(0),
+                            width: 8,
+                            signed: false,
+                            is_float: false,
+                            cc: Cc::Ne,
+                        },
+                        span,
+                    );
+                    let frac_any = self.tmp_reg(RegClass::Gp, 4);
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: frac_any,
+                            src: Value::Reg(frac_ok),
+                            width: 4,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Alu {
+                            op: AluOp::Or,
+                            dst: frac_any,
+                            src: Value::Reg(lo_ok),
+                            width: 4,
+                        },
+                        span,
+                    );
+                    let out = self.tmp_reg(RegClass::Gp, 4);
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: out,
+                            src: Value::Reg(exp_ok),
+                            width: 4,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Alu {
+                            op: AluOp::And,
+                            dst: out,
+                            src: Value::Reg(frac_any),
+                            width: 4,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst,
+                            src: Value::Reg(out),
+                            width: 4,
+                        },
+                        span,
+                    );
+                    return Some(());
+                }
                 let sc = scalar_of(&arg_ty).unwrap_or(Scalar {
                     is_bool: false,
                     is_float: true,
@@ -7220,7 +7957,91 @@ impl<'a> Lowerer<'a> {
                 );
                 Some(())
             },
+            _ if crate::libm_builtins::int_math_runtime(name).is_some() => {
+                self.lower_int_math_builtin(dst, name, args, ret_ty, span)
+            },
             _ => None,
+        }
+    }
+
+    fn lower_int_math_builtin(
+        &mut self,
+        dst: Option<Reg>,
+        name: &str,
+        args: &[Operand],
+        ret_ty: &Type,
+        span: &Span,
+    ) -> Option<()> {
+        let rt = crate::libm_builtins::int_math_runtime(name)?;
+        let arg = args.first()?;
+        let emit_call = |this: &mut Self,
+                         dst: Option<Reg>,
+                         sym: &str,
+                         float_ty: &Type,
+                         call_ret: &Type,
+                         span: &Span|
+         -> Option<()> {
+            let lowered = if aggregate_ty(float_ty) {
+                let addr = this.value_addr_for_type(arg, float_ty, span)?;
+                vec![(Value::Reg(addr), float_ty.clone())]
+            } else {
+                let sc = scalar_of(float_ty)?;
+                let v = this.lower_operand_value(arg, Some(sc), span)?;
+                let v = this.coerce_value(v, arg, sc, span);
+                vec![(v, float_ty.clone())]
+            };
+            this.emit(
+                MirInstKind::CallRaw {
+                    dst,
+                    direct: Some(sym.to_string()),
+                    indirect: None,
+                    args: lowered,
+                    ret_ty: call_ret.clone(),
+                    is_variadic: false,
+                },
+                span,
+            );
+            Some(())
+        };
+        let bare = name.strip_prefix("__builtin_")?;
+        let suffix_ty = crate::libm_builtins::classify(bare)?.suffix.real_type();
+        match rt {
+            crate::libm_builtins::IntMathRuntime::Call(sym) => {
+                emit_call(self, dst, &sym, &suffix_ty, ret_ty, span)
+            },
+            crate::libm_builtins::IntMathRuntime::CallThenConvert {
+                symbol,
+                float_ty,
+                int_ty,
+            } => {
+                let fsc = scalar_of(&float_ty)?;
+                let tmp = self
+                    .tmp_reg(if fsc.is_float { RegClass::Xmm } else { RegClass::Gp }, fsc.width);
+                emit_call(self, Some(tmp), &symbol, &float_ty, &float_ty, span)?;
+                let isc = scalar_of(&int_ty)?;
+                let val = self.convert_value(Value::Reg(tmp), fsc, isc, span)?;
+                if let Some(d) = dst {
+                    match val {
+                        Value::Reg(r) => self.emit(
+                            MirInstKind::Mov {
+                                dst: d,
+                                src: Value::Reg(r),
+                                width: isc.width.max(4),
+                            },
+                            span,
+                        ),
+                        Value::Imm(x) => self.emit(
+                            MirInstKind::Mov {
+                                dst: d,
+                                src: Value::Imm(x),
+                                width: isc.width.max(4),
+                            },
+                            span,
+                        ),
+                    }
+                }
+                Some(())
+            },
         }
     }
 
@@ -13070,6 +13891,8 @@ impl<'a> Lowerer<'a> {
     fn value_addr_for_type(&mut self, op: &Operand, ty: &Type, span: &Span) -> Option<Reg> {
         if matches!(ty, Type::LongDouble) {
             self.long_double_value_addr(op, span)
+        } else if matches!(ty, Type::Float128) {
+            self.float128_value_addr(op, span)
         } else if matches!(ty, Type::Complex(_)) {
             self.complex_value_addr(op, ty, span)
         } else if let Type::Imaginary(q) = ty {
@@ -15261,8 +16084,8 @@ impl<'a> Lowerer<'a> {
                         let c = self.lower_operand_value(cond, Some(c_sc), span)?;
                         self.condition_reg(c, c_sc, span)?
                     };
-                    let taddr = self.aggregate_operand_addr(then_, &dest.ty, span)?;
-                    let eaddr = self.aggregate_operand_addr(else_, &dest.ty, span)?;
+                    let taddr = self.value_addr_for_type(then_, &dest.ty, span)?;
+                    let eaddr = self.value_addr_for_type(else_, &dest.ty, span)?;
                     let sel = self.tmp_reg(RegClass::Gp, 8);
                     self.emit(
                         MirInstKind::Select {
@@ -16772,6 +17595,25 @@ fn mir_builtin_supported(name: &str) -> bool {
             | "__builtin_nan"
             | "__builtin_nanf"
             | "__builtin_nanl"
+            | "__builtin_nans"
+            | "__builtin_nansf"
+            | "__builtin_nansl"
+            | "__builtin_nansf128"
+            | "__builtin_clrsb"
+            | "__builtin_clrsbl"
+            | "__builtin_clrsbll"
+            | "__builtin_popcount"
+            | "__builtin_popcountl"
+            | "__builtin_popcountll"
+            | "__builtin_parity"
+            | "__builtin_parityl"
+            | "__builtin_parityll"
+            | "__builtin_isfinite"
+            | "__builtin_isfinitef"
+            | "__builtin_isfinitel"
+            | "__builtin_isfinitef128"
+            | "__builtin_roundevenf128"
+            | "__builtin_roundevenf128x"
             | "__builtin_rotateleft8"
             | "__builtin_rotateleft16"
             | "__builtin_rotateleft32"
@@ -16785,6 +17627,8 @@ fn mir_builtin_supported(name: &str) -> bool {
             | "__builtin_llabs"
             | "__builtin_isnan"
             | "__builtin_isnanf"
+            | "__builtin_isnanl"
+            | "__builtin_isnanf128"
             | "__builtin_isinf"
             | "__builtin_isinff"
             | "__builtin_isinfl"
@@ -16827,6 +17671,7 @@ fn mir_builtin_supported(name: &str) -> bool {
             | "__builtin_return"
     ) || mir_forward_builtin(name).is_some()
         || mir_mem_builtin(name)
+        || crate::libm_builtins::int_math_runtime(name).is_some()
 }
 
 fn mir_forward_builtin(name: &str) -> Option<String> {
@@ -17635,7 +18480,11 @@ pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
             BlockItem::Decl(Decl::StructDef(sd)) | BlockItem::Decl(Decl::UnionDef(sd)) => {
                 sd.fields.iter().find_map(|f| {
                     if ty_bad(&f.ty) {
-                        Some("unsupported-field-type")
+                        Some(if f.ty.has_vla() {
+                            "vla"
+                        } else {
+                            "unsupported-field-type"
+                        })
                     } else {
                         None
                     }

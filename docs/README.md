@@ -47,6 +47,7 @@
 | [`docs/design/cross-block-regalloc-plan.md`](design/cross-block-regalloc-plan.md) | 跨块寄存器分配器 |
 | [`docs/design/global-regalloc-cost-model-plan.md`](design/global-regalloc-cost-model-plan.md) | 全局分配代价模型调研 |
 | [`docs/design/mir-backend-next-plan.md`](design/mir-backend-next-plan.md) | MIR 后端设计与下一步优化方案 |
+| [`docs/design/mir-permanent-exceptions.md`](design/mir-permanent-exceptions.md) | MIR 永久例外清单与覆盖率门禁 |
 | [`docs/design/perf-next-steps-plan.md`](design/perf-next-steps-plan.md) | 下一步性能优化方案 |
 | [`docs/design/riscv-backend-completion-plan.md`](design/riscv-backend-completion-plan.md) | RISC-V 后端补齐方案 |
 | [`docs/design/x86-16-backend-plan.md`](design/x86-16-backend-plan.md) | x86-16（`-m16`）后端方案 |

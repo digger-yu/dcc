@@ -15,13 +15,15 @@ ret
 jmp <bar>
 <nop padding>
 main:
-sub $0x18,%rsp
+push %r13
+mov %rsp,%r13
+sub $0x10,%rsp
 mov $0x0,%ecx
 lea 0x0(%rip),%rdx
 movslq %ecx,%rax
 movsd (%rdx,%rax,8),%xmm0
-movsd %xmm0,0x8(%rsp)
-movsd 0x8(%rsp),%xmm1
+movsd %xmm0,-0x8(%r13)
+movsd -0x8(%r13),%xmm1
 movsd 0x0(%rip),%xmm0
 ucomisd %xmm0,%xmm1
 seta %al
@@ -34,19 +36,21 @@ cmp $0x3,%ecx
 jge <main>
 mov %ecx,%ecx
 jmp <main>
-lea 0x8(%rsp),%rsi
+lea -0x8(%r13),%rsi
 mov $0x1,%rdi
 call <main>
 mov $0x1,%rdi
 call <main>
-lea 0x8(%rsp),%rsi
+lea -0x8(%r13),%rsi
 mov $0x0,%rdi
 call <main>
 mov $0x0,%rdi
 call <main>
 mov $0x0,%eax
-add $0x18,%rsp
+add $0x10,%rsp
+pop %r13
 ret
+<nop padding>
 __dcc_spec_bar_0:
 jmp <__dcc_spec_bar_0>
 <nop padding>
