@@ -741,6 +741,15 @@ fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &LiveAfter) -> bool {
             continue;
         }
         let (ub, ui) = use_site[t].expect("checked use site");
+        // A unique static use can still be reached repeatedly from a loop
+        // backedge.  If t is live after its copy site, t's value must survive
+        // across iterations (e.g. a loop-invariant mask copied into a temp at
+        // the top of the loop).  Redirecting t's definitions into the copy
+        // destination d would make the consumer's write to d clobber that
+        // carried value, so keep the copy in that case.
+        if live_after.contains(ub, ui, Reg::Virt(t as u32)) {
+            continue;
+        }
         let inst = &mir.blocks[ub].insts[ui];
         let MirInstKind::Mov {
             dst: Reg::Virt(d),

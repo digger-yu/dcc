@@ -131,9 +131,10 @@ impl Occupied {
         let mut live_xmm: HashSet<u8> = HashSet::new();
         let mut extra_gp: HashSet<u8> = HashSet::new();
         let mut extra_xmm: HashSet<u8> = HashSet::new();
-        // Reserved stack/frame pointers.
+        // Reserved stack/frame pointers and the encoder-owned hidden scratch.
         gp.insert(4);
         gp.insert(13);
+        gp.insert(ENCODER_SCRATCH_GP);
         if frame_pointer {
             gp.insert(5);
         }
@@ -219,7 +220,7 @@ impl Occupied {
     fn take(&mut self, class: RegClass) -> Option<Reg> {
         match class {
             RegClass::Gp => {
-                const ORDER: [u8; 14] = [10, 11, 0, 1, 2, 6, 7, 8, 9, 3, 14, 15, 12, 5];
+                const ORDER: [u8; 13] = [11, 0, 1, 2, 6, 7, 8, 9, 3, 14, 15, 12, 5];
                 for n in ORDER {
                     if n == 4 || n == 13 || (n == 5 && self.frame_pointer) {
                         continue;
@@ -271,6 +272,7 @@ impl Occupied {
                         !self.extra_gp.contains(n)
                             && !self.stolen_gp.contains(n)
                             && !matches!(n, 4 | 13)
+                            && *n != ENCODER_SCRATCH_GP
                             && !(*n == 5 && self.frame_pointer)
                     })
                     .collect();
@@ -5441,5 +5443,24 @@ mod copy_prop_tests {
         )]);
         strip_post_ra_noops(&mut f);
         assert_eq!(f.blocks[0].insts.len(), 1);
+    }
+
+    #[test]
+    fn frame_scratch_never_returns_encoder_scratch() {
+        // %r10 is owned by the emitter (large immediates / cmov materialisation).
+        // Handing it out as a frame scratch clobbers the destination of e.g.
+        // `CmovCmp` with immediate arms (SQLite `sqlite3ProcessJoin` joinType).
+        let f = func(vec![]);
+        let live = std::collections::BTreeSet::new();
+        let mut occ = Occupied::from_live(&f, &[], &live, &[], false);
+        let mut seen = Vec::new();
+        while let Some(r) = occ.take(RegClass::Gp) {
+            let Reg::Phys(p) = r else {
+                panic!("expected phys")
+            };
+            assert!(!is_encoder_scratch_phys(p), "frame allocated %r10: {seen:?}");
+            seen.push(p.num);
+        }
+        assert!(!seen.is_empty());
     }
 }

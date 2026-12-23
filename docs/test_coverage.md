@@ -216,17 +216,17 @@ fixture 列的记录约定：`(inline)` = 源码在函数体内联构造、没�
 | 指标 | 实测值 |
 |------|--------|
 | 主题子文件（`tests/integration/*.rs`） | 34 |
-| 主题子文件里的 `#[test]` | 1970 |
+| 主题子文件里的 `#[test]` | 1971 |
 | 顶层 target（`tests/*.rs`，含壳） | 8 |
 | 顶层 target 里的 `#[test]`（不含主题） | 103 |
-| 索引数据行合计 | 2073 |
+| 索引数据行合计 | 2074 |
 
 ### 判据分布
 
 | 判据 | 用例数 |
 |------|--------|
 | compile | 1103 |
-| cross-check | 484 |
+| cross-check | 485 |
 | run | 475 |
 | sanitize | 11 |
 
@@ -234,7 +234,7 @@ fixture 列的记录约定：`(inline)` = 源码在函数体内联构造、没�
 
 | Tier | 用例数 |
 |------|--------|
-| T0 | 2069 |
+| T0 | 2070 |
 | T3 | 4 |
 
 ### C++ ABI 夹具族（磁盘真值 + 代码真值，与人工小节逐条对账）
@@ -275,7 +275,7 @@ fixture 列的记录约定：`(inline)` = 源码在函数体内联构造、没�
 | integration/cpp_runtime.rs | 71 | yes |
 | integration/opt.rs | 135 | yes |
 | integration/opt_licm.rs | 8 | yes |
-| integration/opt_ssa_gate.rs | 105 | yes |
+| integration/opt_ssa_gate.rs | 106 | yes |
 | integration/opt_inline_matrix.rs | 10 | yes |
 | integration/stage_c_ipa.rs | 3 | yes |
 | integration/p16_rotation.rs | 9 | yes |
@@ -2152,6 +2152,7 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/opt_ssa_gate.rs` | `ptr_arith_width_comes_from_address_operand_not_size` | \`fixtures/opt/ptr_arith_incomplete_array.c\` | compile | T0 |
 | `tests/integration/opt_ssa_gate.rs` | `ptr_arith_incomplete_array_runtime_matches_gcc` | \`fixtures/opt/ptr_arith_incomplete_array.c\` | cross-check | T0 |
 | `tests/integration/opt_ssa_gate.rs` | `ssa_short_circuit_cross_block_purity_matches_gcc_at_all_levels` | \`fixtures/opt/ssa_short_circuit_cross_block.c\` | cross-check | T0 |
+| `tests/integration/opt_ssa_gate.rs` | `mir_loop_phi_copy_preserves_loop_carried_value` | \`fixtures/opt/mir_loop_phi_copy.c\` | cross-check | T0 |
 | `tests/integration/opt_inline_matrix.rs` | `inline_matrix_four_dimensions` | (inline) | run | T0 |
 | `tests/integration/opt_inline_matrix.rs` | `inline_matrix_admission_stmt_expr` | \`fixtures/c/stmt_expr.c\` | run | T0 |
 | `tests/integration/opt_inline_matrix.rs` | `inline_matrix_admission_typeof` | \`fixtures/c/typeof.c\` | run | T0 |

@@ -3268,3 +3268,15 @@ fn ssa_short_circuit_cross_block_purity_matches_gcc_at_all_levels() {
          纯度判定漏看了失败分支那个块里的调用）",
     );
 }
+
+/// 执行级：循环内对循环不变量做「复制到临时再改临时」时，不能把多定义源头
+/// 合并进这个临时 —— 否则第一轮 ALU 会把跨轮携带值改掉（SQLite
+/// `whereOmitNoopJoin` 的 `tabUsed` 被 `and` 覆写，join5 在 -O2 下 SIGSEGV）。
+#[test]
+fn mir_loop_phi_copy_preserves_loop_carried_value() {
+    harness::assert_all_levels_match_gcc(
+        "mir-loop-phi-copy-carried",
+        include_str!("../fixtures/opt/mir_loop_phi_copy.c"),
+        "循环内临时寄存器被错误并入跨轮携带值，ALU 覆写导致后续迭代读到错误值",
+    );
+}
