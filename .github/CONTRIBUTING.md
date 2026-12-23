@@ -16,14 +16,14 @@ bash scripts/fixtures/selftest.sh    # proves the check above can actually go re
 
 `make test` runs that Tier-0 set; `make test-all` adds the wider suite (option-equivalence,
 REX hygiene, pipe structure, disassembly coverage, cross golden files). CI jobs and the failure
-triage order are in [docs/ci_guide.md](../docs/ci_guide.md).
+triage order are in [docs/guides/ci_guide.md](../docs/guides/ci_guide.md).
 
 ## 2. The rule that shapes everything else
 
 A capability may only be claimed if something can see it in the build output.
 
 - Back-end features are declared in `FeatureSet` (`src/codegen/shared/features.rs`) and checked
-  by `scripts/checks/backend_features.sh` against `docs/backend_feature_matrix.md`. If the probe
+  by `scripts/checks/backend_features.sh` against `docs/reference/backend_feature_matrix.md`. If the probe
   and the declaration disagree, CI fails. Do not upgrade a `◐` (accept-level) cell to `✅`
   without an artifact-level judge.
 - Nothing may fail silently. An option that cannot be honored warns or errors; a pass that no
@@ -43,7 +43,7 @@ A capability may only be claimed if something can see it in the build output.
   with `DCC_UPDATE_SNAPSHOTS=1 cargo test --test errors --release`. Changing the output layout
   means bumping `DIAGNOSTIC_FORMAT_VERSION` in `tests/errors.rs`.
 - After touching `tests/`, regenerate the index: `bash scripts/fixtures/coverage_index.sh`.
-  `docs/test_coverage.md` is machine-generated; hand edits there get overwritten.
+  `docs/reference/test_coverage.md` is machine-generated; hand edits there get overwritten.
 - Structure contracts (why each of the above is shaped that way): `tests/README.md`.
 
 ## 4. Debugging aids
@@ -73,11 +73,11 @@ located.
 
 | Change | Update |
 |---|---|
-| Any capability | `docs/support_features.md` or `docs/missing_features.md`, plus `docs/backend_feature_matrix.md` for back-end cells |
-| New or changed diagnostic | `docs/diagnostics.md` (follow its "add a new code" checklist) |
-| Language coverage | `docs/c_standard.md` |
-| Milestone work | `docs/roadmap.md` |
-| A decision with a rejected alternative | `docs/adr.md` (amend in place with a date; do not rewrite history) |
+| Any capability | `docs/reference/support_features.md` or `docs/reference/missing_features.md`, plus `docs/reference/backend_feature_matrix.md` for back-end cells |
+| New or changed diagnostic | `docs/reference/diagnostics.md` (follow its "add a new code" checklist) |
+| Language coverage | `docs/reference/c_standard.md` |
+| Milestone work | `docs/reference/roadmap.md` |
+| A decision with a rejected alternative | `docs/architecture/adr.md` (amend in place with a date; do not rewrite history) |
 
 ## 7. Build environment
 

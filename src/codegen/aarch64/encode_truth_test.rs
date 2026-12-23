@@ -11,7 +11,7 @@
 //   * 只覆盖 `encode()` 已经实现、且语义正确 (不在缺陷清单) 的构造子;
 //   * 若 `aarch64-linux-gnu-as`/`-objdump` 不可用 (非开发机), 测试跳过而不失败;
 //     工具在位却一条都没真跑仍算失败 (反假绿: 至少一条真跑)。
-//   * 缺陷清单 (docs/aarch64_encoding_defects.md) 中的字 NOT 在此验证 ——
+//   * 缺陷清单 (docs/design/aarch64_encoding_defects.md) 中的字 NOT 在此验证 ——
 //     它们按缺陷清单允许为红, 由 bug-fix 阶段单独修。
 
 use super::insn::{Aarch64Opcode, Insn};

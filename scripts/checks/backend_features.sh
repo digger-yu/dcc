@@ -3,7 +3,7 @@
 #
 # 能力矩阵的唯一 truth 是「产物里到底有什么」，不是文档、也不是
 # features.rs 里的手工声明。本脚本把三者钉在一起：
-#     dcc 实测产物  ==  docs/backend_feature_matrix.md  ==  FeatureSet::*() 声明
+#     dcc 实测产物  ==  docs/reference/backend_feature_matrix.md  ==  FeatureSet::*() 声明
 #
 # 为什么重写（旧版四条致命缺陷，全部实测确证）：
 #   1) TEST_INPUTS 指向不存在的 tests/input/ → 50/50 全是 MISSING_FIXTURE，
@@ -301,7 +301,7 @@ done <"$DECLARED_TOKENS"
 # 而不是「能不能产 COFF」——那是重复探 ObjectFormat:Elf，而且永远探不出真相。
 # 实测：这些 windows triple **全部被 dcc 接受**，但除 x86_64 外产出的仍是 ELF
 # （`od -An -tx1 -N2` = `7f45`，不是 COFF 的 `6486`）——即「要 COFF 给 ELF」是静默的，
-# 不报错。这一条已记进 docs/backend_feature_matrix.md 的已知行为分歧。
+# 不报错。这一条已记进 docs/reference/backend_feature_matrix.md 的已知行为分歧。
 probe_objfmt_coff_triple() {
     case "$1" in
         X86_64)   echo "x86_64-w64-windows-msvc" ;;
@@ -566,7 +566,7 @@ esac
 # STATUS         : 矩阵说谎（文档漂移 / 言过其实）-> exit 1
 # CONTAINER_FAIL : 存在容器不可解析的后端产物（已单独立型的已知缺陷）-> exit 3
 # 两者分开是因为 CI 对它们的处理语义不同：前者必须当场修后者，后者是红得有原因、
-# 且解锁条件已写在 docs/backend_feature_matrix.md 里。混在一个退出码里，
+# 且解锁条件已写在 docs/reference/backend_feature_matrix.md 里。混在一个退出码里，
 # 就只能整条流水线长期红，久而久之所有人都当它是噪音频于忽略——那门禁又等于不存在。
 STATUS=0
 CONTAINER_FAIL=0

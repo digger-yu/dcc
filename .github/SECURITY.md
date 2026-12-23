@@ -15,7 +15,7 @@ problem in another project are ordinary bugs here.**
   is a bug. Open a normal issue with a reduced fixture.
 - Undefined behavior in the *compiled output* caused by a missing dcc check
   (for example `-fstack-protector` not implemented on a cross back end) is a
-  documented gap, not a vulnerability. See `docs/missing_features.md` and the
+  documented gap, not a vulnerability. See `docs/reference/missing_features.md` and the
   Known limitations section of the README.
 
 This mirrors how GCC and Clang treat their own compilers.

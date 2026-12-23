@@ -1,8 +1,8 @@
 # x86-16（`-m16` / `.code16gcc`）C 后端实施方案
 
-> 状态：已实现（M0–M7），M8 待定。落地提交 `d1ab23cc`；验收见 [dcc-kernel-build-verify-report.md](dcc-kernel-build-verify-report.md) 第 8.16 节（24/24 setup 对象、`setup.bin` 26 016 B、bzImage 启动到 `/init`）。
+> 状态：已实现（M0–M7），M8 待定。落地提交 `d1ab23cc`；验收见 [dcc-kernel-build-verify-report.md](../reports/dcc-kernel-build-verify-report.md) 第 8.16 节（24/24 setup 对象、`setup.bin` 26 016 B、bzImage 启动到 `/init`）。
 > 目标读者：实现者、内核构建验证者。
-> 相关文档：[kernel_build_guide.md](kernel_build_guide.md) 第 9 节、[dcc-kernel-build-verify-report.md](dcc-kernel-build-verify-report.md)、[adding_new_isa.md](adding_new_isa.md)。
+> 相关文档：[kernel_build_guide.md](../guides/kernel_build_guide.md) 第 9 节、[dcc-kernel-build-verify-report.md](../reports/dcc-kernel-build-verify-report.md)、[adding_new_isa.md](../architecture/adding_new_isa.md)。
 
 ## 0. 结论摘要
 
@@ -47,7 +47,7 @@
 
 ### 2.2 boot C 语料
 
-`arch/x86/boot/Makefile` 的 `setup-y` 共 24 个 C 对象（`a20.c` … `video.c`），合计 3697 行；[REALMODE_CFLAGS](../../linux-7.1/arch/x86/Makefile) 为：
+`arch/x86/boot/Makefile` 的 `setup-y` 共 24 个 C 对象（`a20.c` … `video.c`），合计 3697 行；[REALMODE_CFLAGS](../../../linux-7.1/arch/x86/Makefile) 为：
 
 ```
 -m16 -g -Os -march=i386 -mregparm=3 -fomit-frame-pointer -fno-pic
@@ -566,4 +566,4 @@ Module(AST) ──► 函数划分/节分配 ──► AST 直译(指令选择) 
 - `arch/x86/boot/bioscall.S`（regparm 证据）；
 - `arch/x86/boot/boot.h`、`io.h`、`bitops.h`、`tty.c`、`video.c`、`string.c`、`cpuflags.c`；
 - ELF i386 psABI：`R_386_32/PC32/16/PC16`；
-- dcc 现有：[target.rs](../src/target.rs)、[ast.rs](../src/ast.rs)、[ir.rs](../src/ir.rs)、[shared/elf.rs](../src/codegen/shared/elf.rs)、[shared/asm_source.rs](../src/codegen/shared/asm_source.rs)。
+- dcc 现有：[target.rs](../../src/target.rs)、[ast.rs](../../src/ast.rs)、[ir.rs](../../src/ir.rs)、[shared/elf.rs](../../src/codegen/shared/elf.rs)、[shared/asm_source.rs](../../src/codegen/shared/asm_source.rs)。

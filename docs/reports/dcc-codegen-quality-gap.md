@@ -515,7 +515,7 @@ DCC_COPY_FOLD=0`）：
 2.076× 降到约 **2.03×**）；跳过 phi 与保留 phi 直接配对是 0.9975（6/12），
 即 phi 跳过买到的是编译时间，不是运行期。单看 a 或 b 都在本仓「3% 以下要
 25 轮」的判据边界内，故收益只按组合记；`DCC_IF_COND_HOMES` 仍维持默认关
-（与本轮无关的既有结论，见 `docs/dcc-sqlite-build-verify-report.md` P0 表）。
+（与本轮无关的既有结论，见 `docs/reports/dcc-sqlite-build-verify-report.md` P0 表）。
 
 **门禁**：`cargo test --release` 全绿（重录 `bitfield_shl` / `bitfield_shr` /
 `direct_cond_branch` 三份快照，逐条 diff 只有「删一条搬运 + 基址从 `%rax`
@@ -1273,7 +1273,7 @@ phi 拷贝而不是无条件全发），那是重建器一级的工作，不是�
 `f86a4f7321d6d3084f7e7949860fba2792815441df5cd92b67897e45ad977e24`）上，
 用 `/root/sqlite-src-3540100/sqlite3.c`（3.54.1，sha256 `0c657666…`，
 `-O2 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNCTIONS`）重新编译，
-并与 `docs/dcc-gcc-bench-report.md` §7 的编译期报告及同机 gcc 13.3.0 对照。
+并与 `docs/reports/dcc-gcc-bench-report.md` §7 的编译期报告及同机 gcc 13.3.0 对照。
 **结论：`DCC_DISPATCH_STRUCT` 默认开不是收益，而是三线回退；下一刀必须先修
 派发重建本身，不能把全局寄存器分配叠在它上面。**
 

@@ -1207,7 +1207,7 @@ fn d923_a_function_body_local_declaration_does_not_erase_the_static_bit() {
     // `decl_storage` 洗成「非 static」。记账必须读声明自己的 `is_static`，
     // 否则 `static inline int f(void){ int y; } static int f(void);` 假报 E1177
     // ——内核 TU（`class_raw_spinlock_*` 一族）上 42 处，见
-    // docs/alloc-arena-interning-plan.md §8.10。
+    // docs/design/alloc-arena-interning-plan.md §8.10。
     let ask = |src: &str| -> Vec<String> {
         let (_program, diags) =
             super::parse_with_opts(src.as_bytes(), "t.c", super::ParseOptions::default());

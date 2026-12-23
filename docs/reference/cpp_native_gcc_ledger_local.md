@@ -1,8 +1,8 @@
 # C++ Native 后端对齐 GCC 源码树 · 支持 / 不支持清单（精简版）
 
 - 目标：让 dcc 编译 GCC 15.3.0（`/root/gcc-15.3.0`）。本文件只回答一件事：**哪条支持、哪条不支持**。
-- 复现、定性、实测与逐站读数散落在本文件后面的「收口轮」小节与 `docs/dcc_build_gcc_verify_report.md`（同一套 `D###` 编号）。
-- 原进度文档 `gcc_build_progress.md` 已下线（不在树内），其内容并入了本文件与 `docs/dcc_build_gcc_verify_report.md`；正文里残留的「gcc_build_progress…」一律按本文件同一来源理解，本文不再给出它的路径或行号锚点。
+- 复现、定性、实测与逐站读数散落在本文件后面的「收口轮」小节与 `docs/reports/dcc-gcc-build-verify-report.md`（同一套 `D###` 编号）。
+- 原进度文档 `gcc_build_progress.md` 已下线（不在树内），其内容并入了本文件与 `docs/reports/dcc-gcc-build-verify-report.md`；正文里残留的「gcc_build_progress…」一律按本文件同一来源理解，本文不再给出它的路径或行号锚点。
 - 图例：🟢 支持 ／ 🔴 🟡 ⚪ 不支持（颜色即严重程度）。
 - 总数：**988**（按条目行计，含各批收口条）—— 🟢 676 ／ 🔴 21 ／ 🟡 3 ／ ⚪ 288。
   数字随收口继续变化，以 `grep -c '^- \[[ x]\] '` 的实测为准，本行只给当前快照。
@@ -157,7 +157,7 @@
 - [x] 🟢 **D319** 右操作数暂存号有了退路，而且发射期不再向池发号。两层根因一起修：① 旧兜底 `alloc_temp()` 发出去的 callee-saved 号从不归还（同一段只…
 - [x] 🟢 **D320** 常量求值第一次有「对象」([expr.const]/5)：字符串字面量与具名 `constexpr char[]` 是内容已知的数组，于是 `"ab"[1]`、`*s`、…
 - [x] 🟢 **D321** sema 无限吃内存（真实 112 行 TU 把进程撑到 2666 MB 后被 OOM killer 静默杀死）⇒ 实例化深度与书写深度共用 `MAX_TEMPLATE_DEPTH`…
-- [x] 🟢 **D321** 真实 GCC 容器头（`gcc/vec.h` / `gcc/hash-table.h`）让 sema 阶段内存无上界 —— **11-08 两面收口、按实测搬 🟢（计数 103→102）**：① SSA/native 不收敛面（`makeucnid`）由 `rebuild_flat` 三道同源判据 + `Unreachable` 显式跳函数尾闭合，生成器 230566 B 与 g++ 逐字节一致；② sema 面 `W3`/`W4`（无限递归模板）原 30s 超时 —— 根因是 `instance_name_depth` 只数实例名前缀层数，而 `deep<0> → deep<N+1>` 生成的是**平铺编号**实例（`__dcc_template_deep_n36738`），深度恒 1 ⇒ 旧闸永不触发。本轮在 `src/cpp/native.rs::instantiate_class_ref` 加 `class_inst_counts`（同一模板的不同特化数 = 链长的保守上界），撞 `MAX_TEMPLATE_DEPTH` 走 `resource_limit` **硬报错**（不是静默截断；`minted_body_local_types` 注释排除的正是后者）。复量 `W1`/`W2`/`W3`/`W4` 四形全 SAME，`W3`/`W4` g++ `rc=1` / dcc `rc=1`（`template instantiation depth 901 exceeds limit 900`）；册 `d321_flat_numbered_instantiation_chain_is_bounded`（101 层合法 / 951 层硬拒，带终止特化故牙确定性回红），摘判据实测 FAILED 0.29s 后复原；门链 8 步全绿（lib 3648/0、integration 1372/0、errors 26/0、conformance/libiberty 逐字同基线）、libcpp 13/16、`makeucnid` 跑值仍逐字节一致。细节已并入本文件与 `docs/dcc_build_gcc_verify_report.md`。
+- [x] 🟢 **D321** 真实 GCC 容器头（`gcc/vec.h` / `gcc/hash-table.h`）让 sema 阶段内存无上界 —— **11-08 两面收口、按实测搬 🟢（计数 103→102）**：① SSA/native 不收敛面（`makeucnid`）由 `rebuild_flat` 三道同源判据 + `Unreachable` 显式跳函数尾闭合，生成器 230566 B 与 g++ 逐字节一致；② sema 面 `W3`/`W4`（无限递归模板）原 30s 超时 —— 根因是 `instance_name_depth` 只数实例名前缀层数，而 `deep<0> → deep<N+1>` 生成的是**平铺编号**实例（`__dcc_template_deep_n36738`），深度恒 1 ⇒ 旧闸永不触发。本轮在 `src/cpp/native.rs::instantiate_class_ref` 加 `class_inst_counts`（同一模板的不同特化数 = 链长的保守上界），撞 `MAX_TEMPLATE_DEPTH` 走 `resource_limit` **硬报错**（不是静默截断；`minted_body_local_types` 注释排除的正是后者）。复量 `W1`/`W2`/`W3`/`W4` 四形全 SAME，`W3`/`W4` g++ `rc=1` / dcc `rc=1`（`template instantiation depth 901 exceeds limit 900`）；册 `d321_flat_numbered_instantiation_chain_is_bounded`（101 层合法 / 951 层硬拒，带终止特化故牙确定性回红），摘判据实测 FAILED 0.29s 后复原；门链 8 步全绿（lib 3648/0、integration 1372/0、errors 26/0、conformance/libiberty 逐字同基线）、libcpp 13/16、`makeucnid` 跑值仍逐字节一致。细节已并入本文件与 `docs/reports/dcc-gcc-build-verify-report.md`。
 - [x] 🟢 **D322** `-fsyntax-only` 落在「接受并忽略」臂里：静默做完整编译（D318 同一条臂的反面）—— 原表漏登记。
 - [x] 🟢 **D323** 块作用域 `static` 对象的常量初值不物化（`static const int a[2]={5,9}` → `0 0`、…
 - [x] 🟢 **D323** 块作用域 `static` 的聚合初值被静默丢弃 —— parser 两道 `is_static` 门
@@ -754,7 +754,7 @@
 - [ ] ⚪ **D133** 顶层整型 typedef（如 typedef unsigned int hashval_t;）不前向登记 → …
 - [ ] ⚪ **D175** native 后端不做链接强度：static/static inline 头文件函数一律发成强外部 …
 - [ ] ⚪ **D179** 模板类型形参作基类（dependent base）在 sema 硬报「基类找不到」 —— …
-- [ ] ⚪ **D180** C++ shim 头里没有 list —— gcc/cp/logic.cc 首错 error[E0206]: …
+- [ ] ⚪ **D180** C++ shim 头里没有 list —— gcc/cp/logic.cc 首错 error[E0206]: ../…
 - [ ] ⚪ **D181** （原文未给摘要）
 - [ ] ⚪ **D184** 函数按值返回一个类模板实例即报 undeclared identifier: …
 - [ ] ⚪ **D185** gcc/genhooks.cc 首错 unsupported statement kind: …
@@ -1925,7 +1925,7 @@ static const int sz = (int) sizeof (e); };` 实测 g++ `16`、dcc 每次不同�
 ### 第 18 轮（续 1）：c-convert 首错
 
 **症状**：`c/c-convert.cc` 的首错为
-`error[E0500]: … invalid conversion from 'char *' to 'tree_node *' in call argument
+`error[E0500]: ../… invalid conversion from 'char *' to 'tree_node *' in call argument
 (使用点: canonicalize_attr_name)`。同一错误在 headers-only 探针（`config.h` /
 `system.h` / `coretypes.h` / `tree.h` / `attribs.h` / `langhooks.h` /
 `langhooks-def.h`）上秒级复现。
@@ -1997,7 +1997,7 @@ g++ 退出 0；dcc 修前**编译成功但退出 1** —— `A` 退回“下一�
 逐值一致，`A == B` 成立；`c/c-convert.cc` 的 `TDF_ERROR` 诊断消失，首个独立硬错
 推进为 `case label must be an integer constant expression`。经 `DCC_ENUM_DEBUG`
 临时探针定位到该错**不是** `case TDF_ERROR`（TU 里没有这个名字），而是
-`attribs.h:387` 的 `case mode_chars[access_none]:`：`class attr_access` 的
+`attribs.h:387` 的 `case mode_chars[access_none]:../`：`class attr_access` 的
 `static constexpr char mode_chars[5]` 以枚举量下标，sema 的 `fold_int_const`
 → `eval_cpp_const` 没有对象模型（parser 侧的 `eval_with_const_objects` 才有），
 留给下一站。门禁：lib 3907 passed / integration 1762 passed / fixtures 全绿
@@ -2013,14 +2013,14 @@ g++ 退出 0；dcc 修前**编译成功但退出 1** —— `A` 退回“下一�
 
 **症状**：`c/c-convert.cc` 的硬错
 `case label must be an integer constant expression`，出处是
-`gcc/attribs.h:387` 的 `case mode_chars[access_none]:`。最小复现（`-std=gnu++14`）：
+`gcc/attribs.h:387` 的 `case mode_chars[access_none]:../`。最小复现（`-std=gnu++14`）：
 
 ```cpp
 struct A {
   enum mode { n0, n1 };
   static constexpr char chars[2] = { 'x', 'y' };
-  static int f (char c) { switch (c) { case chars[n0]: return 0;
-                                       case chars[n1]: return 1; } return 2; }
+  static int f (char c) { switch (c) { case chars[n0]: ../return 0;
+                                       case chars[n1]: ../return 1; } return 2; }
 };
 int main () { return A::f ('y') == 1 && A::f ('x') == 0 ? 0 : 1; }
 ```
@@ -2467,7 +2467,7 @@ int main () { return wi::early (1, 2) ? 1 : 0; }
 **症状**：两只 TU 的首错逐字相同 —— `c-family/c-attribs.cc`、`c-family/c-warn.cc`：
 
 ```
-error[E0500]: C++ native backend: native backend unsupported:
+error[E0500]: ../C++ native backend: native backend unsupported:
   unparsable class member declaration in class 'function_arg_info':
   (tree type, bool named)
     : type (type), mode (((((enum tree_code) ((type))->base.code) == VECTOR_TYPE)
@@ -3194,7 +3194,7 @@ inline m_t *make (int c = 13) { if (!g_map) g_map = new m_t (c); return g_map; }
 **症状**（续 14 登记的残留首错，`c-family/c-lex.cc`）：
 
 ```
-error[E0500]: C++ native backend: native backend unsupported: invalid conversion
+error[E0500]: ../C++ native backend: native backend unsupported: invalid conversion
 from 'overflow_type *' to 'overflow_type *' in call argument
 (使用点: __dcc_tplfn_wi_mul_219_t_generic_wide_int_t_widest_int_storage_n131072_t_generic_wide_int_t_widest_int_storage_n131072)
 ```
@@ -4029,7 +4029,7 @@ spec.resize (specend + len);
 ```
 
 即 [string.capacity]/4 的 `resize(size_type)` / `resize(size_type, charT)` 与
-[string.access]/1 的 `charT& operator[](size_type)`。第一位 `resize` 先把长度
+[string.access]/1 的 `charT& operator[](../size_type)`。第一位 `resize` 先把长度
 扩到 `specend+len+1`（新格填空字符），`sprintf` 经 `operator[]` 交出的**可写**
 首地址直接写进缓冲区，第二位 `resize` 再把长度截短一码（丢掉 `sprintf` 补的
 `'\0'`）—— 所以替身里增长分支填 `c`、缩短分支只改长度并补 `'\0'` 就与标准同义，
@@ -4038,7 +4038,7 @@ spec.resize (specend + len);
 修法：C 运行时新增两枚真源
 `dccpp_string_resize(s, n, c)` 与 `dccpp_string_data_mut(s)`（后者交回
 `s->data` 的**非 const** 指针，SSO / 堆两种模式都指向真实缓冲区）；替身头补
-两枚 `resize` 与一枚非 const `operator[](size_t) -> char&`，只补语料用到的形，
+两枚 `resize` 与一枚非 const `operator[](../size_t) -> char&`，只补语料用到的形，
 不扩面。
 
 **族二：局部 `const enum` 数组的聚合初值（c-decl）**
@@ -4634,7 +4634,7 @@ integration **1799 passed**（6 ignored，0 failed，+1 为新夹具）/ fixture
 **症状**（`gcc/attribs.cc` 的首错，逐字）：
 
 ```
-error[E0500]: C++ native backend: native backend unsupported:
+error[E0500]: ../C++ native backend: native backend unsupported:
   range-based for over a C array: begin/end lowering not implemented (task #24)
 ```
 
@@ -4700,7 +4700,7 @@ int main () { int s = 0; for (auto e : tbl) s += e.v; return s == 3 ? 0 : 1; }
 * `gcc/attribs.cc` **rc=1**（505 s），越过了 task #24，下一句独立首错逐字：
 
   ```
-  error[E0500]: C++ native backend: native backend unsupported:
+  error[E0500]: ../C++ native backend: native backend unsupported:
     undeclared identifier: begin (使用点: handle_ignored_attributes_option)
   ```
 
@@ -4725,7 +4725,7 @@ g++ 同侧）；(c) 元素类型必须完整（不完整元素类型在后续 `*
 **症状**（`gcc/attribs.cc` 的首错，逐字）：
 
 ```
-error[E0500]: C++ native backend: native backend unsupported:
+error[E0500]: ../C++ native backend: native backend unsupported:
   undeclared identifier: begin (使用点: handle_ignored_attributes_option)
 ```
 
@@ -4811,7 +4811,7 @@ int main () {
   `undeclared identifier: begin`，下一句独立首错逐字：
 
   ```
-  error[E0500]: C++ native backend: native backend unsupported: unsupported type: Auto
+  error[E0500]: ../C++ native backend: native backend unsupported: unsupported type: Auto
   ```
 
   该诊断不带使用点，与 range-for 的类（`vec<attribute_spec *>` 成员 begin /
@@ -4837,7 +4837,7 @@ native 因依赖名 / 普通重载更优等守卫跳过时，语义层退回普�
 **症状**（`gcc/attribs.cc` 的首错，逐字，触发点约 16:55 复测）：
 
 ```
-error[E0500]: C++ native backend: native backend unsupported: unsupported type: Auto
+error[E0500]: ../C++ native backend: native backend unsupported: unsupported type: Auto
 ```
 
 诊断**不带使用点**：`Sema::convert_type_inner` 的兜底臂
@@ -4862,14 +4862,14 @@ error[E0500]: C++ native backend: native backend unsupported: unsupported type: 
    / `for (auto &x : a)` / 类元素 C 数组两层循环 / 指针实参 ADL 四形修前即 rc=0。
 2. **`for (auto x : …)` 的元素类型**：同上，`*__begin` 有类型，推导落地。
 3. **其它 `auto` 用法**：命中。`grep -n auto attribs.cc` 里除 range-for 外还有
-   三处 lambda 初始化（`:254` `auto valid_p = [](…) {…}`、`:1608`/`:1621`
-   `auto predicate = [..](…) -> bool {…}`）与 `:2488` 的 `auto &ref = …`。最小复现：
+   三处 lambda 初始化（`:254` `auto valid_p = [](../…) {…}`、`:1608`/`:1621`
+   `auto predicate = [..](../…) -> bool {…}`）与 `:2488` 的 `auto &ref = …`。最小复现：
 
 ```cpp
 // g++ rc=0；修前 dcc 逐字报 `unsupported type: Auto`
 template <typename T> int call (T pred) { return pred (1); }
 int main () {
-  auto pred = [](int x) -> int { return x + 1; };   // 闭包类型停在 Auto
+  auto pred = [](../int x) -> int { return x + 1; };   // 闭包类型停在 Auto
   return call (pred) == 2 ? 0 : 1;
 }
 ```
@@ -4883,7 +4883,7 @@ int main () {
 `convert_type_inner` 兜底臂。真源 `attribs.cc:1606-1613`：
 
 ```cpp
-auto predicate = [value](const_tree, const attribute_spec *as) -> bool { … };
+auto predicate = [value](../const_tree, const attribute_spec *as) -> bool { … };
 return remove_attributes_matching (attrs, predicate);   // 函数模板 (attribs.cc:1572)
 ```
 
@@ -4926,7 +4926,7 @@ return remove_attributes_matching (attrs, predicate);   // 函数模板 (attribs
 （约 545 s），越过了本站的 `unsupported type: Auto`，下一句独立首错逐字：
 
 ```
-error[E0500]: C++ native backend: native backend unsupported: unsupported opaque declaration:  char attr_access::mode_names[][11];
+error[E0500]: ../C++ native backend: native backend unsupported: unsupported opaque declaration:  char attr_access::mode_names[][11];
 ```
 
 即 `attribs.cc` 里 `attr_access::mode_names` 的**类外定义**（二维 char 数组、边界
@@ -4950,7 +4950,7 @@ integration **1802 passed**（6 ignored，0 failed，+1 为新夹具）/ fixture
 **症状**（`gcc/attribs.cc` 的新首错，逐字）：
 
 ```
-error[E0500]: C++ native backend: native backend unsupported: unsupported opaque declaration:  char attr_access::mode_names[][11];
+error[E0500]: ../C++ native backend: native backend unsupported: unsupported opaque declaration:  char attr_access::mode_names[][11];
 ```
 
 真源两处：`gcc/attribs.h:376` 的类内 `static constexpr char mode_names[4][11] = { "none", … };`
@@ -5143,13 +5143,13 @@ cap 链把函数实例 `maybe_ne<1,ulong>` 与类实例 `poly_int<1,ulong>` 一�
 **症状**（`c-family/c-opts.cc` 的首错，逐字）：
 
 ```
-error[E0500]: C++ native backend: native backend unsupported: unable to deduce return type of 'operatorcl': return statements deduce different types (Bool vs Integer { bits: 32, signed: true, kind: Int })
+error[E0500]: ../C++ native backend: native backend unsupported: unable to deduce return type of 'operatorcl': return statements deduce different types (Bool vs Integer { bits: 32, signed: true, kind: Int })
 ```
 
 **真源** `gcc/c-family/c-opts.cc:1029`（GCC 15.3 原形）：
 
 ```cpp
-auto deprecated_in = [&](enum cxx_dialect d)
+auto deprecated_in = [&](../enum cxx_dialect d)
 {
   if (OPTION_SET_P (warn_deprecated)) return !!warn_deprecated;
   return (warn_deprecated && cxx_dialect >= d);
@@ -5226,7 +5226,7 @@ integration **1805 passed**（6 ignored，0 failed，+1 为新夹具）/ fixture
 **症状**（`c-family/c-common.cc` 的首错，逐字）：
 
 ```
-error[E0500]: C++ native backend: native backend unsupported: unknown class type: input_nelts (使用点: __dcc_template_poly_int_n1_long)
+error[E0500]: ../C++ native backend: native backend unsupported: unknown class type: input_nelts (使用点: __dcc_template_poly_int_n1_long)
 ```
 
 **真源**（GCC 15.3 原形）：
@@ -5306,7 +5306,7 @@ __dcc_template_poly_int_n1_long)`（实测：只上「修法一」时，真头�
 **独立**错误逐字：
 
 ```
-error[E0500]: C++ native backend: native backend unsupported: unknown class type: nelts_of (使用点: __dcc_template_poly_int_n1_ulong)
+error[E0500]: ../C++ native backend: native backend unsupported: unknown class type: nelts_of (使用点: __dcc_template_poly_int_n1_ulong)
 ```
 
 真源是 `gcc/vector-builder.h:271` `Derived::nelts_of (vec)` —— **依赖限定名**作 callee
@@ -5334,7 +5334,7 @@ error[E0500]: C++ native backend: native backend unsupported: unknown class type
 **症状**（`c-family/c-common.cc` 的首错，逐字）：
 
 ```
-error[E0500]: C++ native backend: native backend unsupported: unknown class type: nelts_of (使用点: __dcc_template_poly_int_n1_ulong)
+error[E0500]: ../C++ native backend: native backend unsupported: unknown class type: nelts_of (使用点: __dcc_template_poly_int_n1_ulong)
 ```
 
 **真源**（GCC 15.3 原形）：
@@ -5407,7 +5407,7 @@ error[E0500]: C++ native backend: native backend unsupported: unknown class type
 **2021 s**，约 34 分钟），越过本族首错，下一枚**独立**错误逐字：
 
 ```
-error[E0500]: C++ native backend: native backend unsupported: cannot use member function 'vector_builder::new_vector' without an object: the qualified-id names a non-static member of the template instantiation
+error[E0500]: ../C++ native backend: native backend unsupported: cannot use member function 'vector_builder::new_vector' without an object: the qualified-id names a non-static member of the template instantiation
 ```
 
 真源是 `gcc/tree-vector-builder.h:82`（同族 `rtx-vector-builder.h:86`）的
@@ -5437,7 +5437,7 @@ error[E0500]: C++ native backend: native backend unsupported: cannot use member 
 **症状**（`c-family/c-common.cc` 的首错，逐字）：
 
 ```
-error[E0500]: C++ native backend: native backend unsupported: cannot use member function 'vector_builder::new_vector' without an object: the qualified-id names a non-static member of the template instantiation
+error[E0500]: ../C++ native backend: native backend unsupported: cannot use member function 'vector_builder::new_vector' without an object: the qualified-id names a non-static member of the template instantiation
 ```
 
 **真源**（GCC 15.3 原形）：
@@ -5505,7 +5505,7 @@ typedef 声明式那一支（`:13150`）本已记结构化的（模板名, 实�
 **独立**错误逐字：
 
 ```
-error[E0500]: C++ native backend: native backend unsupported: base class 'parent' not found for using declaration
+error[E0500]: ../C++ native backend: native backend unsupported: base class 'parent' not found for using declaration
 ```
 
 真源是 `gcc/int-vector-builder.h:39` 的 `using parent::new_vector;`
@@ -5538,7 +5538,7 @@ error[E0500]: C++ native backend: native backend unsupported: base class 'parent
 * **症状**（`c-family/c-common.cc` 首错，逐字）：
 
   ```
-  error[E0500]: C++ native backend: native backend unsupported: base class 'parent' not found for using declaration
+  error[E0500]: ../C++ native backend: native backend unsupported: base class 'parent' not found for using declaration
   ```
 
 * **真源**（GCC 15.3.0 `gcc/int-vector-builder.h:31-39`）：
@@ -5573,7 +5573,7 @@ error[E0500]: C++ native backend: native backend unsupported: base class 'parent
 * **症状**（`c-family/c-gimplify.cc` 首错，逐字）：
 
   ```
-  error[E0500]: C++ native backend: native backend unsupported: undeclared tpl static access: test
+  error[E0500]: ../C++ native backend: native backend unsupported: undeclared tpl static access: test
   ```
 
 * **真源**（GCC 15.3.0）：
@@ -5626,7 +5626,7 @@ error[E0500]: C++ native backend: native backend unsupported: base class 'parent
   越过 using 基类别名这一族，下一枚**独立**错误逐字：
 
   ```
-  error[E0500]: C++ native backend: native backend unsupported: cannot convert 'machine_mode' to 'long *' in call argument (使用点: unsafe_conversion_p)
+  error[E0500]: ../C++ native backend: native backend unsupported: cannot convert 'machine_mode' to 'long *' in call argument (使用点: unsafe_conversion_p)
   ```
 
   属独立缺陷（`machine_mode` 实参进入 `long *` 形参的转换判定），本轮不修。
@@ -5649,7 +5649,7 @@ error[E0500]: C++ native backend: native backend unsupported: base class 'parent
 **症状**（`c-family/c-common.cc` 首错，逐字）：
 
 ```
-error[E0500]: C++ native backend: native backend unsupported: cannot convert 'machine_mode' to 'long *' in call argument (使用点: unsafe_conversion_p)
+error[E0500]: ../C++ native backend: native backend unsupported: cannot convert 'machine_mode' to 'long *' in call argument (使用点: unsafe_conversion_p)
 ```
 
 **真源**（GCC 15.3.0）：
@@ -5705,7 +5705,7 @@ error[E0500]: C++ native backend: native backend unsupported: cannot convert 'ma
   越过 `machine_mode → long *` 这一族，下一枚**独立**错误逐字：
 
   ```
-  error[E0500]: C++ native backend: native backend unsupported: 'step' is a private member of '__dcc_template_int_vector_builder___dcc_template_poly_int_n1_long'
+  error[E0500]: ../C++ native backend: native backend unsupported: 'step' is a private member of '__dcc_template_int_vector_builder___dcc_template_poly_int_n1_long'
   ```
 
   属独立缺陷（成员访问控制），本轮不修。cc1 前端仍 32/35 转绿（c-common 仍红）。
@@ -5732,7 +5732,7 @@ error[E0500]: C++ native backend: native backend unsupported: cannot convert 'ma
 **症状**（`c-family/c-common.cc` 的首错，逐字）：
 
 ```
-error[E0500]: C++ native backend: native backend unsupported: 'step' is a private member of '__dcc_template_int_vector_builder___dcc_template_poly_int_n1_long'
+error[E0500]: ../C++ native backend: native backend unsupported: 'step' is a private member of '__dcc_template_int_vector_builder___dcc_template_poly_int_n1_long'
 ```
 
 **真源**（GCC 15.3.0）：
@@ -5812,7 +5812,7 @@ using 路径）一条未动。
 **2961 s**，约 49 分钟），越过成员访问控制这一族，下一枚**独立**错误逐字：
 
 ```
-error[E0500]: C++ native backend: native backend unsupported: global object 'c_default_pointer_mode' has a static initializer that is not representable at link time (dynamic initialization is not emitted); refusing to silently zero-initialize it
+error[E0500]: ../C++ native backend: native backend unsupported: global object 'c_default_pointer_mode' has a static initializer that is not representable at link time (dynamic initialization is not emitted); refusing to silently zero-initialize it
 ```
 
 属独立缺陷（全局对象的静态初始化不可链接期表示，native 拒绝静默零初始化），

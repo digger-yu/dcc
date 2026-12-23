@@ -1272,7 +1272,7 @@ fn asm_constraints_touch_memory(constraints: &[String]) -> bool {
 // 于是几乎每个含循环的函数都被改一次 `block_order`。
 //
 // 真正的分块/交换必须同时重写 CFG、phi 与边界 (且需先修好下游对多层嵌套 +
-// 变量边界形态的误编译，缺口记录见 `docs/missing_features.md`)，
+// 变量边界形态的误编译，缺口记录见 `docs/reference/missing_features.md`)，
 // 保留“看起来在做”的伪实现只会把错值交给后端，故删。追踪项: P9/P10。
 
 // P10. TCO (Tail Call Optimization)
@@ -1362,7 +1362,7 @@ pub fn tail_call_optimization(func: &mut Function) -> bool {
 //      aarch64 `x0/w0`; riscv64 `a0/a1`), `ArchRegPool` 只服务 inline asm 操作数绑定。
 //      要真做必须先有「寄存器直用 + 溢出物化」的发射后端 —— 后端级重写, 需单独立项
 //      (含与 golden baseline / 产物可复现门禁的逐字节对撞), 不属本次范围。
-//      **2026-10 已完成**: 立项即 `docs/p12-physreg-spill-design.md`, 物理寄存器家、
+//      **2026-10 已完成**: 立项即 `docs/architecture/p12-physreg-spill-design.md`, 物理寄存器家、
 //      `Location::Spill`、caller-saved 延伸池与 persist/restore 窗口均已落地合入。
 //
 // 删而非留的理由: 不影响产物的 pass 不叫「已完成」, 叫死代码; 而它的区间计算与扫描

@@ -2274,7 +2274,7 @@ impl<'a> Parser<'a> {
         // `self.decl_storage`：`d895_check_decl` 跑在函数体解析**之后**，体内任何一条
         // 局部声明都会把 `decl_storage` 洗成「非 static」，于是
         // `static inline int f(void){ int y; } static int f(void);` 会假报 E1177
-        // （内核 TU 上 42 处，见 docs/alloc-arena-interning-plan.md §8.10）。
+        // （内核 TU 上 42 处，见 docs/design/alloc-arena-interning-plan.md §8.10）。
         written_static: bool,
         written_extern: bool,
     ) {

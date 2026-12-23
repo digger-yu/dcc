@@ -19,7 +19,7 @@
 
 `.config`: 1 577 `=y`, 1 `=m`. `CONFIG_CC_VERSION_TEXT` stays `dcc 0.1.0`; kbuild records
 `CONFIG_CC_IS_CLANG=y` because dcc predefines `__clang__` — consistent with the clang-shaped
-`-f…`/`-m…` flags on every compile line (`docs/support_features.md`).
+`-f…`/`-m…` flags on every compile line (`docs/reference/support_features.md`).
 
 ## 2. What "all-dcc" means here
 
@@ -294,7 +294,7 @@ The change exposed `collect_stmt_decls` never walking `Stmt::For`'s `init` (E113
 
 ## 6. Reproduce
 
-Full build/boot recipe: `docs/kernel_build_guide.md`. The gates, in order:
+Full build/boot recipe: `docs/guides/kernel_build_guide.md`. The gates, in order:
 
 ```bash
 KERNEL_TREE=/root/linux-pvh-src BUILD=/root/pvh-lmc3 DCC_BIN=target/release/dcc \
@@ -627,7 +627,7 @@ This section *is* the audit; every clause is read back from the tree, not from t
 | target tier (W40) reaches `/init` | re-run and hardened: 90 s under `debug_pagealloc=on` + gzip initramfs; init prints `/proc`, `/sys`, `uname`, reboots (8.23.2) | PASS |
 | kselftest stack-class crashes cleared | 8 collections on #127 (8.23.3): **55 ok / 1 not ok** across seven that finished; rseq 5 ok before its cap (8.23.6); zero stack-guard/Oops lines | PASS |
 | `runtime_closure.sh --audit-*` green | `--audit-cc1` 2/2 (0/67 238), `--audit-artifacts` 18/18, `--audit-dtc` 17/17; `audit_jump_label_sites.py` 0/131 666, `audit_void_ptr_step.py` 0/40 105 | PASS |
-| report chapter + `performance.md` KPI rows | sections 8.18–8.23 here; `docs/performance.md` carries the 2026-11-25/26 tables | PASS |
+| report chapter + `performance.md` KPI rows | sections 8.18–8.23 here; `docs/reference/performance.md` carries the 2026-11-25/26 tables | PASS |
 
 **8.23.2 The target tier passed for the wrong reason the first time.** The gzip image had been
 made from a stale `initramfs-gate.cpio` whose `init` returned from `main()` (panic 0.19 s after

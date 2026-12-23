@@ -39,7 +39,7 @@
 //! 识别层只认真实 IR 的形状，不猜：`for` 的头是带 phi 的 `for.body`、latch 是条件回边
 //! 所在的 `for.step`、`i++` 被拆成 `_tpost=i+0; _tupd=_tpost+1; i_2=_tupd+0` 的拷贝链；
 //! `while` 的头 `while.cond` 自己带分支。环内成员用自然循环体集合而不是支配关系
-//! （循环出口也受头支配）。环内成员的定义与现状见 `docs/architecture.md` 的软件流水行。
+//! （循环出口也受头支配）。环内成员的定义与现状见 `docs/architecture/architecture.md` 的软件流水行。
 
 use std::collections::{HashMap, HashSet};
 

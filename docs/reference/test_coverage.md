@@ -1,8 +1,8 @@
 # Test Coverage Index
 
 > DCC 的「特性 → 夹具 → 测试函数」索引。
-> 分层与命令清单：[`tests/README.md`](../tests/README.md) 第 1.1 节；fixture 规则：
-> [`tests/fixtures/README.md`](../tests/fixtures/README.md)。
+> 分层与命令清单：[`tests/README.md`](../../tests/README.md) 第 1.1 节；fixture 规则：
+> [`tests/fixtures/README.md`](../../tests/fixtures/README.md)。
 > 本文自身承载 Tier 分布、主题划分口径与 C++ ABI 主题映射。
 > 全量索引表由 `scripts/fixtures/coverage_index.sh` 生成，本文标记区之外为人工校订内容。
 
@@ -18,10 +18,10 @@
 
 ```bash
 bash scripts/fixtures/coverage_index.sh          # 重写生成区，并跑完全部交叉校验
-git diff --stat docs/test_coverage.md       # 只有生成区出现在 diff 里
+git diff --stat docs/reference/test_coverage.md       # 只有生成区出现在 diff 里
 ```
 
-脚本幂等：连跑两次后 `git diff --stat docs/test_coverage.md` 为空。
+脚本幂等：连跑两次后 `git diff --stat docs/reference/test_coverage.md` 为空。
 
 > **生成器当前红灯（2026-12-02）**：`STRUCT-HELPER` —— `tests/integration/opt_inline_matrix.rs`
 > 定义了 `m37_nm` / `m37_disasm` / `m37_defined` / `m37_calls` / `m37_check` / `m37_admission` /
@@ -179,7 +179,7 @@ g++ 原生构建运行得到的**退出码 + stdout** 与 dcc 产物（`dcc -c` 
 
 Tier 1（Linux CI job 划分）与 Tier 2（内核 / 性能，`full_check.sh`、
 `kernel-bench.yml`）是**运行环境**的属性，不是单个用例的属性，因此不出现在
-生成区；`docs/ci_guide.md` 的「测试分层」一节单向引用 第 9 节。
+生成区；`docs/guides/ci_guide.md` 的「测试分层」一节单向引用 第 9 节。
 
 fixture 列的记录约定：`(inline)` = 源码在函数体内联构造、没有外部夹具文件；
 `+N more` = 同一用例还引用了更多夹具（完整清单由 `scripts/fixtures/check.sh`

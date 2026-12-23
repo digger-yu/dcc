@@ -13,7 +13,7 @@
 //   `wrap w = wrap ()`（成员是带基类的类）g++=`G 0 0` dcc=LINKGAP `wrap_ctor_complete`
 //   `new node ()`             g++=`H 0 0`   dcc=LINKGAP
 // 三格坏法不同根不同：把 LINKGAP 接回「照发那条构造调用」会交出静默错值（本站实测踩过，
-// 已在 `docs/cpp_native_gcc_ledger_local.md` 的 D496 条里记为撤回的负结果）。真正的语义
+// 已在 `docs/reference/cpp_native_gcc_ledger_local.md` 的 D496 条里记为撤回的负结果）。真正的语义
 // 只有一句 ([dcl.init]/8 + [class.default.ctor]/1)：**类自己没有用户声明构造时，空实参表
 // 那一格是值初始化** —— 先把整枚对象零初始化（基类子对象与成员同一份槽序
 // `init_subobjects`），再默认构造需要构造的子对象。分派交回 D408 那份既有真源

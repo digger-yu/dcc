@@ -5,7 +5,7 @@
  *
  * 为什么是「k 个累加器互相累加」：它让 k 个值在**整个循环体里同时活跃**，
  * 于是分配器能给出的号数直接决定每轮的 load/store 条数 —— 这正是本仓
- * 「寄存器溢出」那条结论的量化载体（详见 docs/arch-perf-refactor-plan.md §10.1
+ * 「寄存器溢出」那条结论的量化载体（详见 docs/design/arch-perf-refactor-plan.md §10.1
  * 「寄存器分配与指令选择」）。
  *
  * 累加器一律用 `unsigned long`：有符号溢出是 UB，gcc 可以按「不会溢出」

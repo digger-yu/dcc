@@ -17,7 +17,7 @@
 # 后端却没人对账".
 #
 # 为什么**没有** paths-ignore: 被 path filtering 跳过的 workflow 其 check 会停在
-# Pending, 而 matrix 门禁的输入之一就是 docs/backend_feature_matrix.md —— 过滤 docs
+# Pending, 而 matrix 门禁的输入之一就是 docs/reference/backend_feature_matrix.md —— 过滤 docs
 # 等于让「只改这个 .md」的 PR 跳过唯一能验证它的检查（假绿）.
 #
 # Runner 锁 ubuntu-24.04（不写 ubuntu-latest）: 26.04 起 apt 默认只取 amd64v3 索引,
@@ -114,7 +114,7 @@ jobs:
   # 后端能力矩阵门禁 —— 原 ci.yml 的 matrix job, 逐字搬过来.
   #
   # 第一性原理：能力矩阵的 truth 是 dcc 的**产物指纹**，不是文档也不是 features.rs。
-  # 探针把三方钉在一起: dcc 实测产物 == docs/backend_feature_matrix.md == FeatureSet 声明。
+  # 探针把三方钉在一起: dcc 实测产物 == docs/reference/backend_feature_matrix.md == FeatureSet 声明。
   # 三方一致性的推导全在 scripts/checks/backend_features.sh 里（从 cli.rs::Arch::ALL/
   # has_backend 与 shared/registry.rs::backend_for() 的 Some() 分支同源推导，不写魔法
   # 数字），所以这里不再抄第二份会腐烂的算法。
@@ -161,7 +161,7 @@ jobs:
           mkdir -p probe-artifacts
           set +e
           bash scripts/checks/backend_features.sh --dcc "$DCC_BIN" \
-            --check docs/backend_feature_matrix.md -o tsv \
+            --check docs/reference/backend_feature_matrix.md -o tsv \
             > /tmp/probe_stdout.txt 2> /tmp/probe_stderr.txt
           rc=$?
           set -e
@@ -194,7 +194,7 @@ jobs:
           if [ "${PROBE_RC:-0}" = 3 ]; then
             echo "::error::存在容器不可解析的后端产物："
             grep -A 4 '容器不可解析' /tmp/probe_stderr.txt || true
-            echo "解锁条件见 docs/backend_feature_matrix.md「当前唯一的红」一节。"
+            echo "解锁条件见 docs/reference/backend_feature_matrix.md「当前唯一的红」一节。"
             exit 1
           fi
           echo "全部已注册后端的 -c 产物均可被宿主 binutils 解析"

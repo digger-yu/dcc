@@ -47,7 +47,7 @@ DCC="${DCC:-target/release/dcc}"
 # 纯 C fixture (无 stdio 头、无 arch 内联 asm、无未支持 IR). 想临时扩大:
 #   CORPUS=tests/fixtures/c scripts/checks/asm_text_parity.sh
 CORPUS="${CORPUS:-tests/fixtures/asm/parity}"
-# 5 个声明了 Feature::GasTextOutput 的后端 (见 docs/backend_feature_matrix.md).
+# 5 个声明了 Feature::GasTextOutput 的后端 (见 docs/reference/backend_feature_matrix.md).
 # mips64 故意不在此列 —— 无 mips64-as, 无 parity 可比对.
 #
 # 注意: aarch64/arm/mips/riscv64 的 build_asm_output 当前只 emit stub (函数头

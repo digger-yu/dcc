@@ -407,7 +407,7 @@ pub struct Preprocessor {
     /// `#pragma GCC push_options` 的选项栈。
     ///
     /// dcc 没有函数级优化/ISA 选项状态（`#pragma GCC optimize` / `target` 的语义
-    /// 面本就缺，见 `docs/missing_features.md`），所以这里只做语义安全的
+    /// 面本就缺，见 `docs/reference/missing_features.md`），所以这里只做语义安全的
     /// 「成对接受 + 记账」：push 记下该处写下的选项文本，pop 弹出。留一栈是为了
     /// 将来把 `optimize`/`target` 接到函数级上下文时不必再改结构。
     /// 不配对的 pop 静默忽略（gcc 只发 warning，不阻断编译）。

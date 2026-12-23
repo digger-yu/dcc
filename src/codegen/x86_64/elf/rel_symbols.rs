@@ -695,7 +695,7 @@ impl Codegen {
         // 旧形状（之前）：`target_clones` 的基名**有体**，于是基名与每个变体
         // 都以「基名的地址」发成 `STT_GNU_IFUNC` + 一堆同址别名 —— `.o` 里没有
         // CPUID、没有 resolver，整份判定被搬到内置链接器里现拼字节流，链接因此
-        // 只能静默从动态降级为静态（docs/missing_features.md 的 IFUNC 行）。
+        // 只能静默从动态降级为静态（docs/reference/missing_features.md 的 IFUNC 行）。
         //
         // 新形状：`ifunc::expand_target_clones` 把每个变体展开成**独立函数体**
         // （上面的函数定义循环按真实地址给它们发 `STB_LOCAL` + `STT_FUNC`），基名

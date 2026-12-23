@@ -968,7 +968,7 @@ pub(super) fn lazy_operand_landed(func: &Function, subst: &HashMap<String, Optio
             // `subst[name] == None` 有四种来源，`DCC_LAZY_PROBE` 把它们打印出来：
             // 合成的 `_t*`/`dcc_t*` 临时值、内联器与语句表达式造的 `__inlN$*` 副本、
             // 用户具名局部、以及内联窗口拒绝的临时值。2026-12-11 的实测（见
-            // `docs/cross-block-regalloc-plan.md` §15.3）表明：把具名局部放行会让
+            // `docs/design/cross-block-regalloc-plan.md` §15.3）表明：把具名局部放行会让
             // sqlite 的 46 个函数重新进入 SSA 往返，而它们**全部**变大（合计 +2 610
             // 条，+0.64%），所以这里保持一律拦截 —— 它同时是正确性闸门和性能保护。
             Some(None) => {

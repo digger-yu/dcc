@@ -4,7 +4,7 @@
 > 本 README 是「**怎么跑、怎么加**」的权威，Tier 分层与主题子文件规则以本文为准；
 > fixture 细则见 [`tests/fixtures/README.md`](fixtures/README.md)，
 > 「特性 → 夹具 → 用例」的机器生成索引见
-> [`docs/test_coverage.md`](../docs/test_coverage.md)（本文不复制那份索引，
+> [`docs/reference/test_coverage.md`](../docs/reference/test_coverage.md)（本文不复制那份索引，
 > 避免出现第二套真源）。
 
 ---
@@ -18,7 +18,7 @@ Tier 2  内核 / 性能（scripts/kernel/full_check.sh、QEMU 启动矩阵、ker
 Tier 3  可选深测（libiberty / GCC 源树：设 `GCC_SRC` 环境变量、STRICT_FULL_BUILD=1）
 ```
 
-Tier 的**权威命令表**就是本文 第 1.1 节；CI 侧的分层导航见 [`docs/ci_guide.md`](../docs/ci_guide.md) 第 6 节。
+Tier 的**权威命令表**就是本文 第 1.1 节；CI 侧的分层导航见 [`docs/guides/ci_guide.md`](../docs/guides/ci_guide.md) 第 6 节。
 
 ### 1.1 Tier 0 命令清单（提交前逐条跑）
 
@@ -158,7 +158,7 @@ tests/
    （分流表见本文 第 5 节）。唯一例外是显式标注 `#[expect(dead_code)]` 的停用例，它们不进入覆盖索引。
 
 主题归属规则见本文 第 2.1 节；test 总数守恒与引用面的机器判据见
-[`docs/test_coverage.md`](../docs/test_coverage.md)「索引的维护契约」表（`STRUCT-*` / `COUNT-*` / `FIXTURE-MISSING`）。
+[`docs/reference/test_coverage.md`](../docs/reference/test_coverage.md)「索引的维护契约」表（`STRUCT-*` / `COUNT-*` / `FIXTURE-MISSING`）。
 
 ---
 
@@ -170,7 +170,7 @@ tests/
            include_str!("../fixtures/<dir>/<file>") 引用夹具，复用 harness 入口
 3. 验门禁：cargo test --test integration <名字子串>
            bash scripts/fixtures/check.sh
-           （再跑 bash scripts/fixtures/coverage_index.sh 重新生成 docs/test_coverage.md 覆盖索引，使新行进入索引）
+           （再跑 bash scripts/fixtures/coverage_index.sh 重新生成 docs/reference/test_coverage.md 覆盖索引，使新行进入索引）
 ```
 
 三步的判据是**同一条链**：夹具存在 → 被引用 → 被跑到 → 被索引到。

@@ -14,7 +14,7 @@
 所有带编号的诊断采用 **GitHub 风格**四段式输出（终端带 ANSI 颜色，snapshot 测试剥离颜色）：
 
 ```text
-error[E0006]: expected expression, got Semi
+error[E0006]: ../expected expression, got Semi
   --> main.c:3:13
    3 |     int x = ;
      |             ^
@@ -45,10 +45,10 @@ error[E0006]: expected expression, got Semi
 
 | 取值 | 形态 | 典型首行 |
 |------|------|----------|
-| `github` | 默认 GitHub 四段式 | `error[E0006]: expected expression, got Semi` |
+| `github` | 默认 GitHub 四段式 | `error[E0006]: ../expected expression, got Semi` |
 | `clang` | Clang 风格（去掉 `[E0006]` 括号） | `error: expected expression, got Semi` |
 | `msvc` | MSVC 风格 | `main.c(3,13): error E0006: expected expression, got Semi` |
-| `vi`    | 单行（无 caret / 无 hint） | `main.c:3:13: error[E0006]: expected expression, got Semi` |
+| `vi`    | 单行（无 caret / 无 hint） | `main.c:3:13: error[E0006]: ../expected expression, got Semi` |
 | `sarif` | SARIF 2.1.0 JSON（写到 stderr） | `{"$schema": … "version": "2.1.0" …}` |
 
 非法值会以 `dcc: error: invalid -fdiagnostics-format value: …` 拒绝并退出码 2。  
@@ -456,12 +456,12 @@ dcc: error: <message>
 2. 选用未占用编号（参见 第 2 节 号段表，注意 Legacy Link 仍用 `E02xx`）
 3. 在 `tests/fixtures/errors/` 添加最小触发 `.c` + 运行 snapshot 更新
 4. **更新本文档**对应表格行
-5. 若用户可见频率高，在 `docs/architecture.md` 保留一行链接即可
+5. 若用户可见频率高，在 `docs/architecture/architecture.md` 保留一行链接即可
 
 ---
 
 ## 相关文档
 
-- [architecture.md](./architecture.md) — 诊断架构与 M9 里程碑
-- [ci_guide.md](./ci_guide.md) — CI 中 snapshot 失败处理
-- [roadmap.md](./roadmap.md) — M9 精准错误诊断路线
+- [architecture.md](../architecture/architecture.md) — 诊断架构与 M9 里程碑
+- [ci_guide.md](../guides/ci_guide.md) — CI 中 snapshot 失败处理
+- [roadmap.md](roadmap.md) — M9 精准错误诊断路线

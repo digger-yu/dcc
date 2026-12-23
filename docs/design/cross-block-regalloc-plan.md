@@ -5,8 +5,8 @@
 > ① `DCC_EXT_POOL=r8,r9` 的 "OPT-DIFF 177" 注释已被作者标注作废（177 是 REX.B 编码缺陷，
 > 修复后延伸池默认开启、364 语料四档全绿）；② 跨 call 的延伸池家**已有** persist/restore
 > 窗口。详见 §1.4。
-> 需求来源：`docs/dcc-kernel-build-verify-report.md` §8.23.7 把 "a cross-block register
-> allocator" 列为遗留工作。姊妹文档：`docs/alloc-arena-interning-plan.md`（v2）。
+> 需求来源：`docs/reports/dcc-kernel-build-verify-report.md` §8.23.7 把 "a cross-block register
+> allocator" 列为遗留工作。姊妹文档：`docs/design/alloc-arena-interning-plan.md`（v2）。
 
 ---
 
@@ -413,12 +413,12 @@ frame 字节不增；结构化展开的尺寸膨胀 ≤1%（因 `rebuild_bb` 重
 
 ## 9. 与其他文档的关系
 
-- `docs/alloc-arena-interning-plan.md` §4 P4：`Interference` 位集化与 `Sym` 化键两文档共用；
+- `docs/design/alloc-arena-interning-plan.md` §4 P4：`Interference` 位集化与 `Sym` 化键两文档共用；
   本方案 §4.8 要求段名不用 `format!`，与该文 P2 第 6 条是同一规则。
-- `docs/p12-physreg-spill-design.md`：spill 槽布局、`LocMap` 所有权、call 窗口边界由该文定义；
+- `docs/architecture/p12-physreg-spill-design.md`：spill 槽布局、`LocMap` 所有权、call 窗口边界由该文定义；
   本方案只改"槽按段分配"这一条，且需该文作者确认 `LocMap` 的持有者同步改。
-- `docs/performance.md`：R1–R4 的时间/规模读数回填。
-- `docs/dcc-kernel-build-verify-report.md`：`POOL` 只有 callee-saved、延伸池逐号定案、
+- `docs/reference/performance.md`：R1–R4 的时间/规模读数回填。
+- `docs/reports/dcc-kernel-build-verify-report.md`：`POOL` 只有 callee-saved、延伸池逐号定案、
   177 是 REX.B 缺陷 —— 均来自该报告与 `regalloc.rs:107-119` 的作者注释。
 
 ---
@@ -681,7 +681,7 @@ gcc 只有 25 607 条栈槽读）。帧访问最密的函数里，`sqlite3VdbeEx
 运行时（`speedtest1 --verify --testset main,cte,orm,fp --memdb`，19 轮交错）中位数
 8 805 → 8 636 ms（**−1.9%**，18/19 同向）；Lua `fib(35)`（7 轮交错）586 → 575 ms
 （−1.9%，5/7 同向、1 持平），`luafull.lua` 输出逐字节相同。门禁见
-`docs/dcc-sqlite-build-verify-report.md` 的同日小节（`cargo test` / torture 14868 /
+`docs/reports/dcc-sqlite-build-verify-report.md` 的同日小节（`cargo test` / torture 14868 /
 夹具 / 可复现全绿，`opt-eq` 与 `rex-hygiene` 维持原 5 + 2 条既有差异）。
 
 **为什么不去做别名细化**：把「未知基址的写」改成「只清落在 `escaped_frames` 里的

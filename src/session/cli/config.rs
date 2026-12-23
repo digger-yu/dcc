@@ -1105,7 +1105,7 @@ fn is_known_m_option(opt: &str) -> bool {
             //     `call/pause;lfence;lea;push;ret` 序列本端**未实现**；vDSO 是独立链接的
             //     共享对象，拿不到 `arch/x86/lib/retpoline.S` 里的外部蹦床，所以既不能按
             //     外联形发（会留未定义符号），也不能当已实现。这笔账记在
-            //     `docs/kernel_build_guide.md`，vDSO 里若出现 C 层间接分支就是它未修的现场。
+            //     `docs/guides/kernel_build_guide.md`，vDSO 里若出现 C 层间接分支就是它未修的现场。
             // 注意 `-mretpoline-external-thunk` **不在**这张表里了：它有真语义（见下面那条
             // 解析臂），把它留在「无可观察语义」的名单里正是 记的那条错判。
             //   * `-mno-sse4a` —— 关掉一个 dcc 本来就不发的指令族（AMD SSE4a）。

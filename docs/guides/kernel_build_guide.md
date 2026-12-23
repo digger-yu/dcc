@@ -2,7 +2,7 @@
 
 范围：用 dcc 编 Linux 7.1 / x86_64 的 `localmodconfig` 内核并起进 QEMU。
 验收标准是**内核编译与链接全程不许出现 gcc**，产物用 PVH 直接引导到用户空间 `init`。
-缺陷清单、实测数据与验证结论都在 [dcc-kernel-build-verify-report.md](dcc-kernel-build-verify-report.md)，本手册只写怎么做。
+缺陷清单、实测数据与验证结论都在 [dcc-kernel-build-verify-report.md](../reports/dcc-kernel-build-verify-report.md)，本手册只写怎么做。
 
 ## 0. 构建阶段的硬规则：成功前只做增量，成功后做一次全量
 
@@ -223,7 +223,7 @@ gcc 产物。判断时**不要 grep `gcc` 子串**：`-I/usr/lib/gcc/…` 会让
   随后 `wl12xx/wl12xx.h` 与 main.c 自己的 `#include "conf.h"` 全拿到 wlcore 那份，
   守卫 `__CONF_H__` 已定义 ⇒ 整文件跳过 ⇒ `enum wl12xx_sg_params` 与
   `struct wl12xx_conf_rf` 消失 ⇒ `wl12xx_conf` 的 `[WL12XX_CONF_SG_…]` designator
-  退化成标识符 ⇒ `error[E1006]: global initializer … not a supported constant expression`。
+  退化成标识符 ⇒ `error[E1006]: ../global initializer … not a supported constant expression`。
   **这解释了「冷缓存必现、热缓存不现」**：命中缓存时不下降进嵌套头，解析顺序变了。
   看到「某头文件内容凭空消失」时先用 `DCC_INCLUDE_TRACE=1` 打出名字→真实路径。
 * **编译器身份默认混进键里**（换 dcc 即整批作废）。迭代期这太贵（一个内核 TU 冷读
@@ -506,13 +506,13 @@ bash scripts/ci/cleanup_disk.sh --cache-prune-minutes 90   # 构建中途腾磁�
   「全量 allmodconfig」= 约 2.6 万个编译单元，`make vmlinux` 与 `make all` 在这里
   是同一件事；想只编内核自带部分得先关掉 TRIM_UNUSED_KSYMS。
   当前进度、逐轮结局与剩余阻塞项（`net/bridge/br_multicast.c`、`drivers/iio/adc/ti-tsc2046.c`）
-  见 [验证报告 第 8 节](dcc-kernel-build-verify-report.md) 与 `O=` 目录下的 `run15.sh`。
+  见 [验证报告 第 8 节](../reports/dcc-kernel-build-verify-report.md) 与 `O=` 目录下的 `run15.sh`。
 * **内核 GCOV 只保证链接，不产出 `.gcda`**：`-D__KERNEL__` 时 dcc 在每个 TU 里用
   私有的静态 counter 数组（`__dcc_gcov_counters[idx]++`），不再调用需要
   `<stem>.gcovrt.c` 的 `__dcc_gcov_counter_inc`（kbuild 不会编译那个文件）。
   内核自己的 gcov 子系统读的是 GCC ABI，dcc 的 `.gcno`/`.gcda` 不参与内核
   覆盖率采集；用户态 GCOV 端到端行为不变。
-* 编译器侧的能力矩阵见 [support_features.md](support_features.md)。
+* 编译器侧的能力矩阵见 [support_features.md](../reference/support_features.md)。
 * **本轮全量验收配置关掉了 `CONFIG_KASAN`**（`/root/build-7.1-all/.config`，带 KASAN 的原
   配置留在 `.config.with_kasan`）。理由：KASAN 让每个对象膨胀一个量级、链接峰值内存
   >15 GB，而「进用户空间」不依赖它；`STACKPROTECTOR_STRONG`、`RANDSTRUCT_FULL`、
@@ -539,6 +539,6 @@ bash scripts/ci/cleanup_disk.sh --cache-prune-minutes 90   # 构建中途腾磁�
 
 ## 11. 相关文档
 
-* [dcc-kernel-build-verify-report.md](dcc-kernel-build-verify-report.md) — 实测结果、缺陷账目、复现链
-* [support_features.md](support_features.md) — 能力与缺口矩阵
+* [dcc-kernel-build-verify-report.md](../reports/dcc-kernel-build-verify-report.md) — 实测结果、缺陷账目、复现链
+* [support_features.md](../reference/support_features.md) — 能力与缺口矩阵
 * `scripts/kernel/pvh_verify.sh` 头部注释 — 为什么走 PVH、四阶段各自做什么

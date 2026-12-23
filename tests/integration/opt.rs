@@ -4506,7 +4506,7 @@ fn compound_assign_does_not_fold_non_integers() {
 ///
 /// 影响面：`-O2` 的 SQLite 套件里 12 个文件因此段错误（崩溃点
 /// `src/vdbesort.c:620` 读 `pFd->pMethods` 时 `pMethods == NULL`）。
-/// 详见 `docs/p12-physreg-spill-design.md` §5。
+/// 详见 `docs/architecture/p12-physreg-spill-design.md` §5。
 #[test]
 #[cfg(unix)]
 fn physreg_home_collision_is_revoked_before_delivery() {

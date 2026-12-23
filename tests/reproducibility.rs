@@ -407,7 +407,7 @@ int many(void) {
 ///
 /// 判据要「整文件相同」而不是「只看 `.text`」，所以夹具刻意不含字符串/浮点字面量 ——
 /// N10（并行 `.rodata` 按 worker 内部化）会改 `.rodata` 与符号地址，那还挂着，
-/// 见 `docs/p12-physreg-spill-design.md` N10 行与。
+/// 见 `docs/architecture/p12-physreg-spill-design.md` N10 行与。
 #[test]
 fn parallel_codegen_preserves_program_level_facts() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -33,7 +33,7 @@ Legend:
 | `GasTextOutput` | ✅ (host `as` available) |
 | `Dwarf(4)` | ✅ |
 
-代码质量相关的开关（默认全关，读数见 `docs/arch-perf-refactor-plan.md` §10.1）：
+代码质量相关的开关（默认全关，读数见 `docs/design/arch-perf-refactor-plan.md` §10.1）：
 `DCC_CONST_DISP_LOAD`、`DCC_DEST_LOAD`、`DCC_DEST_BASE`、`DCC_DEST_STORE`、
 `DCC_POSTINC_FOLD`、`DCC_DEAD_CONST_STMT` 六个是例外，2026-12-11 起默认开
 （合成读数见 §10.5 / §10.6，`=0` 逐个退回）。
@@ -59,7 +59,7 @@ Legend:
 | `DCC_REGALLOC_VERSION_CENSUS` | x86_64 | 打印「同基名多版本」与「可分号版本对」的读数（版本级寄存器分配的收益上界；诊断窗口，§10.9.3） |
 | `DCC_TEMP_BUCKET_DUMP` | x86_64 | 打印表达式临时槽的精确偏移，供帧访存分桶 |
 | `DCC_DEFASSIGN_HOME` | x86_64 | 单块内先定义后用的局部变量可进寄存器家；跨块条件初始化仍拒 |
-| `DCC_LOOP_PEEL` | x86_64 | `=1` 时在 `-O3` 剥出 `for (i=0;i<bound;i++)` 首轮（默认关，`+68.7%` 回归见 `docs/arch-perf-refactor-plan.md` §10.2） |
+| `DCC_LOOP_PEEL` | x86_64 | `=1` 时在 `-O3` 剥出 `for (i=0;i<bound;i++)` 首轮（默认关，`+68.7%` 回归见 `docs/design/arch-perf-refactor-plan.md` §10.2） |
 
 档位相关的派生（不新增开关，按 `-O` 自动生效）：
 

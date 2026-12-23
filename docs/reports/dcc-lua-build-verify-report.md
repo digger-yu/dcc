@@ -41,7 +41,7 @@ parity; method and re-measurement are in section 5.
 
 This file records final results only: build commands, result tables, the
 reproduce script and the open gaps. SQLite results are recorded separately in
-`docs/dcc-sqlite-build-verify-report.md`.
+`docs/reports/dcc-sqlite-build-verify-report.md`.
 
 **Re-run on 2026-12-16 with `29b4bb59`, not carried over:**
 `scripts/upstream/bench_lua.sh` (`OK`, four levels, output identical to `gcc -O2`), all
@@ -407,7 +407,7 @@ from 135 to 122 ms (−9.6%) and `-O3` from 135 to 128 ms (−5.2%), with `-O0`
 output (`bench_lua: OK`, 0 build-fail, 0 output-diff).
 
 SQLite numbers are measured by `scripts/upstream/bench_sqlite.sh` (upstream
-`speedtest1`) and recorded in `docs/dcc-sqlite-build-verify-report.md`.
+`speedtest1`) and recorded in `docs/reports/dcc-sqlite-build-verify-report.md`.
 
 ## 6. Reproduce
 
@@ -554,7 +554,7 @@ The remaining `-shared`, `--whole-archive` and ELF export defects these runs
 pinned earlier are fixed and covered by
 `tests/integration/c_link_debug.rs` and `scripts/checks/shared_object.sh`.
 Defects found by the SQLite runs are listed in
-`docs/dcc-sqlite-build-verify-report.md`.
+`docs/reports/dcc-sqlite-build-verify-report.md`.
 
 - Deep-corpus evidence: paths A/B/B-full cover the Lua official suite at all
   four levels (12 comparisons, line-identical after noise normalisation), and

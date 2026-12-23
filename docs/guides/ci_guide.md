@@ -44,7 +44,7 @@ CI 会在日志中显示 dcc 的真实报错位置。看:
 
 ### errors snapshot 不匹配
 
-诊断格式或列号变更后，snapshot 可能失败。详见 [diagnostics.md](./diagnostics.md) 第 10 节。在 Linux 上更新:
+诊断格式或列号变更后，snapshot 可能失败。详见 [diagnostics.md](../reference/diagnostics.md) 第 10 节。在 Linux 上更新:
 
 ```bash
 DCC_UPDATE_SNAPSHOTS=1 cargo test --test errors --release
@@ -63,13 +63,13 @@ bash scripts/fixtures/update_error_snapshots.sh
 `bzImage` 的 16 位 C（`arch/x86/boot/**`）已由 `src/codegen/x86_16/` 后端覆盖，all-dcc
 可直接产出 `bzImage` 并启动到 `/init`（验证报告第 8.16 节）；PVH `vmlinux` 是并行的
 第二条验收路线（`pvh_verify.sh`）。相关限制见 `kernel_build_guide.md` 第 9 节。
-详见 `docs/kernel_build_guide.md`。
+详见 `docs/guides/kernel_build_guide.md`。
 
 ## 6. 测试分层（Tier 0–3）
 
 DCC 的测试按**门禁强度**分四层。本节只做导航与概览；
 **每个 Tier 的权威命令清单只有一处**：
-[`tests/README.md`](../tests/README.md) 第 1.1 节「Tier 0 命令清单」。
+[`tests/README.md`](../../tests/README.md) 第 1.1 节「Tier 0 命令清单」。
 本节**有意不复制完整清单**，避免出现第二套真源后漂移。
 
 ```text
@@ -87,7 +87,7 @@ Tier 1  Linux CI（.github/workflows）
         └─ check_fixtures 落在 ci.yml 的 "Unit + integration tests" job（独立 step，不带 continue-on-error）
         └─ 两条 workflow 都故意**不加** paths-ignore：被 path filtering 跳过的 workflow，
           其 check 会停在 Pending，而 required status check 因此会把 docs-only PR 永远
-          挡死；何况矩阵门禁的输入之一就是 docs/backend_feature_matrix.md，过滤 docs
+          挡死；何况矩阵门禁的输入之一就是 docs/reference/backend_feature_matrix.md，过滤 docs
           等于让只改这个 .md 的 PR 跳过唯一能验证它的检查（假绿）。
         └─ parity / matrix 拆分前后 job 显示名逐字未变，branch protection 里按 name 配
           的 required status checks 不需要改。
@@ -111,7 +111,7 @@ Tier 3  可选深测
 - **优先级**：Tier 2 的内核红灯优先于测试体系自身的整改，不得被 Tier 0 的改造挤占。
 - **元门禁**：Tier 0 里 `selftest.sh` 的作用是证明 `check.sh` **真的会红**（反向注入 5 类违规，逐条 exit 1）；
   它自身失败同样视为主门禁失败。具体注入用例与期望标签见
-  [`tests/README.md`](../tests/README.md) 第 7 节 与该脚本头部注释。
+  [`tests/README.md`](../../tests/README.md) 第 7 节 与该脚本头部注释。
 - **fail-fast 会遮住其余 target**：`make test` 第一条红即早退，所以「只要 lib 里有一条已知红」
   时它给出的是**单个 target 的读数**（integration / cpp_abi / disasm_snapshot 等根本没跑）。
   要看跨全部 target 的总量得直接 `bash scripts/ci/cargo_test_summary.sh --no-fail-fast`

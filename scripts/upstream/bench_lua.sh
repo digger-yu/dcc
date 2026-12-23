@@ -4,14 +4,14 @@ export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 #
 # 用途: dcc 与 gcc 在 **Lua 运行时**性能上的端到端对照，覆盖构建、功能正确性、
 # 计时三条线，四档 -O0/-O1/-O2/-O3 全跑。数据来源：
-# `docs/dcc-lua-build-verify-report.md`。
+# `docs/reports/dcc-lua-build-verify-report.md`。
 #
 #   * 构建: `make posix` 四档（每档先 make clean，见下文）
 #   * 功能: 跑 luafull.lua（浮点/协程/模式匹配/递归），四档互比 + 与 gcc -O2 比
 #   * 计时: fib(32) best-of-N 墙钟，dcc 与 gcc 各四档（报告里逐档给出比值）
 #
 # SQLite 侧不在这里：见 `scripts/upstream/bench_sqlite.sh`（上游 speedtest1 负载），
-# 对应 `docs/dcc-sqlite-build-verify-report.md`。
+# 对应 `docs/reports/dcc-sqlite-build-verify-report.md`。
 #
 # 判据（退出码）:
 #   * 任一档构建失败                → 记 BUILD-FAIL，exit 1

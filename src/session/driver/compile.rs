@@ -748,7 +748,7 @@ fn bmf_search_dirs(cfg: &Config, input: &std::path::Path) -> Vec<PathBuf> {
 /// `.c`, 再 `Command::new($CC 或 "cc")` 交**宿主编译器**编成 `.o` (宿主 cc 非 0
 /// 退出时报 E0504 `C++ legacy backend host-cc failed`)。那等于"用 gcc 编译 dcc 的
 /// C++ 产物", 因此此前所有"legacy 编过"的证据都不构成后端能力
-/// (D1、Step 2；结论见 `docs/cpp_native_gcc_ledger_local.md` 的 D1)。
+/// (D1、Step 2；结论见 `docs/reference/cpp_native_gcc_ledger_local.md` 的 D1)。
 ///
 /// 现在的分工:
 /// - 宿主 cc 调用、临时 `.c` 落地、`E0504`/`E0503`/`E0202` 那套代码整体删除,
@@ -1699,7 +1699,7 @@ fn run_builtin_linker(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
 
         // 跨 TU pass 只改位码（DCE / 常量传播 / 内联），机器码是各 TU 编译期
         // 就定死的，所以这里只把死函数符号交给链接器剥离；要让内联结果落到
-        // 机器码，必须在链接期重新 codegen（尚未实现，见 docs/roadmap.md）。
+        // 机器码，必须在链接期重新 codegen（尚未实现，见 docs/reference/roadmap.md）。
         link::link_multi_tu(&inputs, &cfg.output, &link_cfg)
     } else {
         link::link_multi_tu(&inputs, &cfg.output, &link_cfg)

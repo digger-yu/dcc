@@ -2,9 +2,9 @@
 
 > 状态：方案（未落地）。参考：
 > - LLVM MIRFormat Reference Manual：<https://llvm.org/docs/MIRLangRef.html>
-> - 同批 SQLite 报告：`bench-results/sqlite/`、`docs/dcc-sqlite-build-verify-report.md`
-> - 前序实测与止损记录：`docs/perf-next-steps-plan.md`、
->   `docs/global-regalloc-cost-model-plan.md`、`docs/dcc-codegen-quality-gap.md`
+> - 同批 SQLite 报告：`bench-results/sqlite/`、`docs/reports/dcc-sqlite-build-verify-report.md`
+> - 前序实测与止损记录：`docs/design/perf-next-steps-plan.md`、
+>   `docs/design/global-regalloc-cost-model-plan.md`、`docs/reports/dcc-codegen-quality-gap.md`
 >
 > **一句话结论**：dcc 已经有可用的 x86_64 MIR 后端（`src/codegen/x86_64/mir/`），
 > 且实测在只覆盖约 8.5% 动态指令的情况下就带来 SQLite `-O2` 约 −3% 墙钟；
@@ -797,7 +797,7 @@ for name, cmd, envx in [
     ("legacy", ["/root/dcc/target/release/dcc"] + base + ["-o", "/tmp/legacy.o"], {}),
     ("gcc", ["gcc"] + base + ["-o", "/tmp/gcc.o"], {}),
 ]:
-    t0 = time.monotonic()
+    ../t0 = time.monotonic()
     p = subprocess.Popen(cmd, env={**os.environ, **envx},
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     _, st, ru = os.wait4(p.pid, 0)

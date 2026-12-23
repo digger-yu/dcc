@@ -99,7 +99,7 @@ ldd target/x86_64-unknown-linux-musl/release/dcc
 - 用途：部署到不同 Linux 发行版、容器环境
 - 命令：`cargo build --target x86_64-unknown-linux-musl`
 
-**dcc 交叉编译**（见 `docs/cross_compile.md`）：
+**dcc 交叉编译**（见 `docs/guides/cross_compile.md`）：
 - 目标：dcc **编译出的代码**运行在不同架构
 - 用途：为 ARM/RISC-V 等架构生成二进制
 - 命令：`dcc --target=aarch64-linux-gnu -o hello-arm hello.c`
@@ -111,7 +111,7 @@ ldd target/x86_64-unknown-linux-musl/release/dcc
 ### 问题 1: musl 目标未安装
 
 ```
-error[E0463]: can't find crate for `std`
+error[E0463]: ../can't find crate for `std`
 ```
 
 **解决:**
@@ -176,5 +176,5 @@ rustflags = ["-C", "target-feature=+crt-static"]
 ## 相关文档
 
 - [交叉编译指南](cross_compile.md) - dcc 交叉编译到其他架构
-- [架构文档](architecture.md) - 整体架构设计
+- [架构文档](../architecture/architecture.md) - 整体架构设计
 - [CI 指南](ci_guide.md) - 持续集成配置

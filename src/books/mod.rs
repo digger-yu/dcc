@@ -22,7 +22,7 @@
 //! 这里只做归属，不重述；逐字读数助手统一在 [`kit`]。
 //!
 //! 旧名 `src/d<编号>_books.rs`（含 `d543_cxx_books` / `alignas_books` / `conv_func_books`）
-//! 已按上表并入本目录；`docs/cpp_native_gcc_ledger_local.md` 里带日期的历史条目
+//! 已按上表并入本目录；`docs/reference/cpp_native_gcc_ledger_local.md` 里带日期的历史条目
 //! 仍按当时的旧文件名叙述，属存档，不再回改。
 
 mod c_parser;

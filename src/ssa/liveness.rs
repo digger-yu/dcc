@@ -1,6 +1,6 @@
 // src/ssa/liveness.rs —— 逐点活性与干涉表。
 //
-// `docs/p12-physreg-spill-design.md` 说得很具体：把 caller-saved 纳进来需要的是一张
+// `docs/architecture/p12-physreg-spill-design.md` 说得很具体：把 caller-saved 纳进来需要的是一张
 // 真正的干涉表（哪个值在哪段代码上活到哪个号上），
 // 而今天只有基名的 `[最早, 最晚]` 粗区间，且那个区间**只用来排序**，不参与
 // 「能不能共用一个号」的判断（`regalloc::plan_for` 里那条「一个号只给一个变量」的

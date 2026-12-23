@@ -1232,7 +1232,7 @@ int main(void) {
 ///
 /// 为什么**不**含 arm/mips32: 那是 ELF32 路径, `Elf32_Sym` 的字段顺序与 ELF64 不同
 /// (st_name/st_value/st_size/st_info/st_other/st_shndx), 现有写者按 ELF64 顺序落地,
-/// 属于已单独立项的另一处缺陷 (见 docs/backend_feature_matrix.md「已知行为分歧」),
+/// 属于已单独立项的另一处缺陷 (见 docs/reference/backend_feature_matrix.md「已知行为分歧」),
 /// 本轮范围是 ELF64, 把它混进来只会让这条锁的语义失真。
 #[test]
 #[cfg(unix)]
@@ -3897,7 +3897,7 @@ fn target_clones_libc_links_via_host_cc_and_builtin_failure_is_attributed() {
     let lower = stderr.to_lowercase();
     assert!(
         !ok,
-        "内置链接器仍不能供 libc 入口（docs/missing_features.md 的 libc 行，不属本包）；\n\
+        "内置链接器仍不能供 libc 入口（docs/reference/missing_features.md 的 libc 行，不属本包）；\n\
          若已能链上说明那个缺陷被修了，请同步翻本判据并更新 docs"
     );
     assert!(

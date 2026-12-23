@@ -1,6 +1,6 @@
 {
   "allow_missing": false,
-  "calibration_source": "docs/dcc-kernel-build-verify-report.md \u00a78.6/\u00a78.7",
+  "calibration_source": "docs/reports/dcc-kernel-build-verify-report.md \u00a78.6/\u00a78.7",
   "calibration_task_sum": 13104,
   "chain_file": "/root/dcc/scripts/baselines/pid1_chain.txt",
   "config_sha256": "fdc6ac16c1dc294a47c3af014b2fdfc0fc11f3f3915bff8da681be5f178fc93c",

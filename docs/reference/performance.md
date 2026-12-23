@@ -74,7 +74,7 @@ T_dcc = T_gcc / (S_macro * S_header * S_type * S_opt * S_dbg * S_codegen * S_io)
 |------|------|------|
 | 内核编译时间 (warm) | < GCC/2 | GitHub Actions 趋势 |
 | 二进制大小 (a.out) | 跟 GCC 同档 | CI artifact |
-| 错误诊断 LOC | 每条 < 200 字符 | `tests/errors.rs` snapshot；码表 [diagnostics.md](./diagnostics.md) |
+| 错误诊断 LOC | 每条 < 200 字符 | `tests/errors.rs` snapshot；码表 [diagnostics.md](diagnostics.md) |
 | 自举差 (dcc1 vs dcc2 字节差) | = 0 | CI diff |
 
 ### 本轮实测 (2026-11-25, R=15, `--check`)
@@ -185,13 +185,13 @@ parameter 'patterns'`：`const char *const patterns[]` 退化后的指针本身�
 
 **12-02 复测更正（这一格以前读的是残样）**：上表 `fs/open.i` 的两行是在该 TU
 「跑到诊断点就退出」的残样上量的——这几天内核 TU 根本编译不过，3.59 M 次分配只是
-完整编译（85.4 M 次）的 4%。内核 TU 打通后（`docs/alloc-arena-interning-plan.md` §8.10），
+完整编译（85.4 M 次）的 4%。内核 TU 打通后（`docs/design/alloc-arena-interning-plan.md` §8.10），
 同口径（perf self-time，R=10）实读：malloc 家族 **71.53%**（user 72.54%）、
 clone+drop **7.86%**；同机同旗标下，当前二进制相对 11-26 基线二进制墙钟 **×2.78**、
 分配次数 **×1.73**。⇒ 结论方向不变（未达标）。那两格「×2.78 / ×1.73」后来查明是
 `implicit_builtins::rewrite` 每个函数体整份克隆保护集（O(N²)，11-27 的大提交引入）造成的
 自身退化，已修：修后同一 TU 3.95 s、43.2 M 次、malloc 家族 51.38%、clone+drop 10.66%
-（见 `docs/alloc-arena-interning-plan.md` §8.11），即**回到 11-26 基线的水平**；基线那两格（51.30%/10.86%）是老二进制 R=3 的记录，老二进制已 strip
+（见 `docs/design/alloc-arena-interning-plan.md` §8.11），即**回到 11-26 基线的水平**；基线那两格（51.30%/10.86%）是老二进制 R=3 的记录，老二进制已 strip
 （无符号表）⇒ 无法同机复测份额，只能与墙钟/分配次数（可对比）一起看。
 
 按内核 TU 口径，两个 KPI（≤18% / ≤5%）**未达标**，且重构前后基本未动。另需说明：第 2.1 节/第 5.13 节
@@ -202,8 +202,8 @@ clone+drop **7.86%**；同机同旗标下，当前二进制相对 11-26 基线�
 W11–W16 实际拿到的是「`_int_malloc` 单次成本」的改善（同为 `fs/open.i`，move 腿
 7 578 样本 → clone 腿 2 696）与总体 ×1.018–×1.048 CPU，不是份额。要降份额需 arena +
 `Type` interning，已作为后续工作项写入方案 第 9.1.1 节/第 9.1.2 节；该两项的落地设计见
-`docs/alloc-arena-interning-plan.md`（分配策略：arena + interning，
-带实测尺寸表与 P0–P5 阶段判据）与 `docs/cross-block-regalloc-plan.md`
+`docs/design/alloc-arena-interning-plan.md`（分配策略：arena + interning，
+带实测尺寸表与 P0–P5 阶段判据）与 `docs/design/cross-block-regalloc-plan.md`
 （跨块寄存器分配器，带 R1–R6 阶段与失败形态清单）。
 
 **启动门禁**：gate 档（未压缩 cpio）在 #127 上 87 s 到达 `/init`，无 stack guard page/panic

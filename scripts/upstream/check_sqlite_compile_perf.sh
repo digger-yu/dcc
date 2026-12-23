@@ -2,7 +2,7 @@
 export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/upstream/check_sqlite_compile_perf.sh — SQLite 四档（-O0..-O3）编译期回归门禁。
 #
-# 口径来自 docs/dcc-sqlite-build-verify-report.md：
+# 口径来自 docs/reports/dcc-sqlite-build-verify-report.md：
 #   * 源文件：/root/sqlite-src-3540100/sqlite3.c（SQLite 3.54.1，单 TU）
 #   * 命令：  dcc -O<level> -c sqlite3.c -o <obj>
 #   * 基线：  5fdc69e9 的四档 dcc/gcc 比值：

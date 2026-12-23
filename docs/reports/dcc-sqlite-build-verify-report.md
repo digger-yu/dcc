@@ -272,7 +272,7 @@ them either way.
 
 ## 2026-12-13 (second pass): small-size `memcpy` inlining — −3.23% at `-O2`
 
-The root-cause analysis in `docs/dcc-codegen-quality-gap.md` ranked
+The root-cause analysis in `docs/reports/dcc-codegen-quality-gap.md` ranked
 "inline small constant-size `memcpy` calls" first: gcc expanded them into
 mov sequences, dcc called libc for every one, and the **dynamic** call count
 was 2.35× gcc's on the hot paths.
@@ -1189,7 +1189,7 @@ appear at `-O0` (0 crashes there), so it belongs to the `-O2` code paths.
 of 99 / 11 / 16 / 9 / 4 / 67 / 50 / 38 / 33 / 7 / 490 / 32954 tests
 respectively) ⇒ the crash family is the SSA physical-register-home
 interference defect, i.e. two live locals share one register home and one
-clobbers the other (`docs/p12-physreg-spill-design.md` §5 has the
+clobbers the other (`docs/architecture/p12-physreg-spill-design.md` §5 has the
 statement-level root cause).
 
 **Regression introduced by `f20264b8`** (bisected with the same build
@@ -1252,8 +1252,8 @@ WORK=/tmp/sqlite_verify_final2 LEVELS=2 \
     bash scripts/upstream/check_sqlite_verify.sh
 
 # runtime performance: source of the opening table; Lua numbers are in
-# docs/dcc-lua-build-verify-report.md. This run also feeds the compile-time and
-# peak-RSS data in section 7 of docs/dcc-gcc-bench-report.md.
+# docs/reports/dcc-lua-build-verify-report.md. This run also feeds the compile-time and
+# peak-RSS data in section 7 of docs/reports/dcc-gcc-bench-report.md.
 RUN_ROUNDS=5 SQLITE_DIR=/root/sqlite-src-3540100 \
     bash scripts/upstream/bench_sqlite.sh
 bash scripts/perf/bench_report.sh
@@ -1796,7 +1796,7 @@ speedtest driver):
 The verification hash is `23674002 573a4409d3d2efb9a2072aff97c6cefa6111b1b90cc7a0ef`
 for both gcc and dcc. Both rollback arms (`DCC_UNSTRUCT_SHARE=0`,
 `DCC_MOV_ADD_LEA=0`) were exercised during the A/B runs; the full details
-and gate results are in `docs/dcc-codegen-quality-gap.md` §2.27.
+and gate results are in `docs/reports/dcc-codegen-quality-gap.md` §2.27.
 
 4. **P0 switch/dispatch analysis IR exactness**: `Stmt::Switch` preludes now
    lower into a separate `sw.prelude` block outside the dispatch chain (only

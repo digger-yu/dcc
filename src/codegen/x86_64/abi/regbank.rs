@@ -2,7 +2,7 @@
 //
 // 寄存器占用的**唯一真源**。
 //
-// 设计见 `docs/p12-physreg-spill-design.md`。在引入本类型之前，
+// 设计见 `docs/architecture/p12-physreg-spill-design.md`。在引入本类型之前，
 // 「谁占着哪个物理寄存器」这件事在后端有四套各自维护的判据：
 //   1. `Codegen::reg_bindings`  ——  名字 → (号, 声明类型)，只回答「谁住在这儿」；
 //   2. `Codegen::reg_allocated`  ——  u8 位图，表达式溅出池的发号依据；
@@ -38,7 +38,7 @@ pub type Bank = crate::location::RegBank;
 /// `callee_save_patch_sites` 与 bit 0x01/0x02/0x04/0x08），换序就是换产物。
 const POOL: [u8; 4] = [3, 12, 14, 15]; // rbx, r12, r14, r15
 
-/// 表达式求值的**落点寄存器**（见 `docs/p12-physreg-spill-design.md`）。
+/// 表达式求值的**落点寄存器**（见 `docs/architecture/p12-physreg-spill-design.md`）。
 ///
 /// 这是「结果恒在 %rax」那条发射约定的**唯一出处**。以前它以内联字面量 `0` 的形式
 /// 抄在了 252 个调用点上（实测 `grep -rE 'gen_expr\([^)]*, 0\)'`），而抄本不能回答

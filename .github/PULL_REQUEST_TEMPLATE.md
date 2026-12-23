@@ -23,7 +23,7 @@
       子文件内不写 `use` / `mod`，路径一律 `../fixtures/`）
 - [ ] 已本地跑过 `bash scripts/fixtures/check.sh` 且 exit 0（未把 `UNREFERENCED:` / `MISSING:` /
       `FORBIDDEN-NAME:` / `FORBIDDEN-ARCHIVE-REF:` / `DIR-MISMATCH:` 留给自己）
-- [ ] 覆盖索引已加行：`docs/test_coverage.md` 里能看到「主题文件 | 测试函数 | fixture | 判据 | Tier」对应条目
+- [ ] 覆盖索引已加行：`docs/reference/test_coverage.md` 里能看到「主题文件 | 测试函数 | fixture | 判据 | Tier」对应条目
       （由 `bash scripts/fixtures/coverage_index.sh` 重新生成，不手工编辑生成区）
 
 元门禁（证明上面那条门禁**真的会红**，而非假绿）：

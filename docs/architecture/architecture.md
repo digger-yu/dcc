@@ -4,14 +4,14 @@
 
 | 问题 | 权威 |
 |---|---|
-| 某后端现在能做什么 | [`backend_feature_matrix.md`](backend_feature_matrix.md)（探针支撑） |
+| 某后端现在能做什么 | [`backend_feature_matrix.md`](../reference/backend_feature_matrix.md)（探针支撑） |
 | 新增后端要改哪些点 | [`adding_new_isa.md`](adding_new_isa.md) |
-| 缺什么、为什么缺 | [`missing_features.md`](missing_features.md) |
-| 性能读数、开关 A/B、优化档位、复杂度坍塌 | [`arch-perf-refactor-plan.md`](arch-perf-refactor-plan.md) §10 |
+| 缺什么、为什么缺 | [`missing_features.md`](../reference/missing_features.md) |
+| 性能读数、开关 A/B、优化档位、复杂度坍塌 | [`arch-perf-refactor-plan.md`](../design/arch-perf-refactor-plan.md) §10 |
 | 分层与共享契约 | 本文 |
 
 后端清单、目录布局、共享层模块为 2026-12-02 快照；其余以代码为准，性能读数见
-[`arch-perf-refactor-plan.md`](arch-perf-refactor-plan.md) §10。
+[`arch-perf-refactor-plan.md`](../design/arch-perf-refactor-plan.md) §10。
 
 ## 1. 分层
 
@@ -142,7 +142,7 @@ is_loop_exit_pure_return}`。这是"判据只有一份"的共享，不是层次�
 规模预算同样先于 switch 展开判定（`ssa-shape-budget`）。超限的函数保持 AST 原形，产物仍然
 正确：`MAX_SSA_STATEMENTS = 8192`、`MAX_IFCHAIN_ARMS = 1024`、`MAX_SSA_BLOCKS = 2048`。
 阈值来源与病理形状见
-[`arch-perf-refactor-plan.md`](arch-perf-refactor-plan.md) §10.3。
+[`arch-perf-refactor-plan.md`](../design/arch-perf-refactor-plan.md) §10.3。
 
 ### 5.3 pass 调度
 
@@ -190,7 +190,7 @@ is_loop_exit_pure_return}`。这是"判据只有一份"的共享，不是层次�
 
 四组开关（`DCC_LEA_MUL` / `DCC_ALU_IDENT` / `DCC_LOOP_HOME` / `DCC_LEAF_HOME`）、
 微基准与热点函数读数、以及"默认关"的决定，见
-[`arch-perf-refactor-plan.md`](arch-perf-refactor-plan.md) §10.1。
+[`arch-perf-refactor-plan.md`](../design/arch-perf-refactor-plan.md) §10.1。
 
 ## 7. 门禁
 

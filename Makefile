@@ -168,7 +168,7 @@ check-sqlite-runtime: build
 	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" SQLITE_SRC="$(SQLITE_SRC)" \
 	  bash scripts/upstream/check_sqlite_runtime_perf.sh
 
-# 渲染件写到 docs/dcc-gcc-bench-report.md（入仓）；原始样本在 bench-results/（gitignore）。
+# 渲染件写到 docs/reports/dcc-gcc-bench-report.md（入仓）；原始样本在 bench-results/（gitignore）。
 bench-report:
 	DCC_REPO="$(DCC_REPO)" REPORT_OUT="$(REPORT_OUT)" bash scripts/perf/bench_report.sh
 

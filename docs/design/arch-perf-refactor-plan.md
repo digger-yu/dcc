@@ -1,14 +1,14 @@
 # dcc 架构级性能重构方案（v2：收益优先）
 
 > 状态：v2，2026-12-03，代码基线 `b76d90e6`。替换 v1（v1 为"先驳再立、防守优先"，本版把**提升性能**作为第一目标重排）。
-> 事实来源：`docs/performance.md`、`docs/alloc-arena-interning-plan.md`、`docs/dcc-kernel-build-verify-report.md`，以及本文作者的现场实测（标注"本文实测 · 2026-12-03"）。
+> 事实来源：`docs/reference/performance.md`、`docs/design/alloc-arena-interning-plan.md`、`docs/reports/dcc-kernel-build-verify-report.md`，以及本文作者的现场实测（标注"本文实测 · 2026-12-03"）。
 > 不改任何源码；本文只交付方案与判据。所有命令可直接复制执行。
 
 ---
 
 ## 一页速览
 
-- **主 KPI 一句话**：内核 warm 编译时间 **< GCC/2**（`docs/performance.md:73-77`）。**现状：`fs/open.i` -O2 = dcc 2.64 s vs gcc 0.66 s = ×4.0，-O1 = ×3.0**（2026-12-03 实测，gcc 腿已进 `perf.json`，§9.1），距目标还需再快约 6–8×。
+- **主 KPI 一句话**：内核 warm 编译时间 **< GCC/2**（`docs/reference/performance.md:73-77`）。**现状：`fs/open.i` -O2 = dcc 2.64 s vs gcc 0.66 s = ×4.0，-O1 = ×3.0**（2026-12-03 实测，gcc 腿已进 `perf.json`，§9.1），距目标还需再快约 6–8×。
 - **"每 pass 克隆 AST"若真去实现，不会提速**——它已经是现状（39 处 `run_pass` 全部原地改写，唯一整模块 `clone()` 是正确性断言副本）。这一条收益 **0**，见 §1。
 - **但"clone 面"值得打**，只是对象不同：**"每函数复制整表"** 已抓到两次，实测 **−26.5%**（D742 名册）与 **−66%**（`implicit_builtins::rewrite` 的 `globals.clone()`）。见 §1.3。
 - **最大单一开销是分配**：内核 TU 口径 malloc 家族 **51.38%**、clone+drop **10.66%**（12-02 读数，待按新基线重测）；单 TU 分配 **27.17 M 次 / 2.97 GB**（2026-12-03 重录，§9.2）——比 12-02 记录的 43.20 M 少 37%。
@@ -20,7 +20,7 @@
 
 ### 0.1 主 KPI：内核 warm 编译时间 < GCC/2
 
-仓库既有定义（`docs/performance.md:73-77`）：内核编译时间（warm）目标 `< GCC/2`；二进制大小与 GCC 同档；诊断每条 <200 字符。
+仓库既有定义（`docs/reference/performance.md:73-77`）：内核编译时间（warm）目标 `< GCC/2`；二进制大小与 GCC 同档；诊断每条 <200 字符。
 问题在于**这个 KPI 从来没有被实测过**：`scripts/kernel/perf_baseline.sh --check` 的判据是"相对 dcc 自身冻结基线不退化"（`:637` 时间 ≤基线×1.02、`:650` RSS ≤基线×1.05），`scripts/baselines/perf.json` 的字段里**没有 gcc 侧读数**（顶层键：`dcc/dcc_sha256/inputs/measurements/metric/rounds/...`）。
 
 主 KPI 已进夹具（`perf_baseline.sh` 的 gcc 腿，§9.1）。2026-12-03 实测（同机，`fs/open.i` vs 同一条 `.cmd` 的 `fs/open.c`）：
@@ -433,8 +433,8 @@ R=15 bash scripts/kernel/perf_baseline.sh --check
 
 | 主题 | 位置 | 数值/结论 |
 |---|---|---|
-| 主 KPI 定义 | `docs/performance.md:73-77` | 内核 warm 编译时间 < GCC/2 |
-| 分配份额（内核 TU 口径） | `docs/performance.md:183-195` | 51.38% / 10.66%；3.95 s / 43.2 M |
+| 主 KPI 定义 | `docs/reference/performance.md:73-77` | 内核 warm 编译时间 < GCC/2 |
+| 分配份额（内核 TU 口径） | `docs/reference/performance.md:183-195` | 51.38% / 10.66%；3.95 s / 43.2 M |
 | 份额构成（glibc 侧） | alloc-arena `:977-981` | `_int_malloc` 28.61%、`consolidate` 13.85%、`memmove` 9.43%、`_int_free` 7.47% |
 | 站点级归因 | alloc-arena `:841-852` | reserve 9.8% / format 8.3% / parse_type_mode 7.0% / Option clone 4.6% |
 | TyBox 效果 | alloc-arena `:890-899` | 33–64 B calls −58.2%；calls −13.3% |
@@ -509,7 +509,7 @@ R=15 bash scripts/kernel/perf_baseline.sh --check
 ⇒ 被拒的 body-splice **回落到 `ExprSubst`**，最终代码逐字节相同，预算只省掉"试一次"的成本（噪声内）。
 
 **另一个硬约束**：`DCC_OPT_SKIP=function_inline` ⇒ `rc=1`，
-`error[E0311]: impossible constraint in 'asm'`（`arch_static_branch_jump` 的 `key`/`branch` 要常量）⇒ **强制内联是正确性依赖**，不能当成本项裁掉，L5 的"内联预算"必须绕开 `always_inline`/static-key 路径。
+`error[E0311]: ../impossible constraint in 'asm'`（`arch_static_branch_jump` 的 `key`/`branch` 要常量）⇒ **强制内联是正确性依赖**，不能当成本项裁掉，L5 的"内联预算"必须绕开 `always_inline`/static-key 路径。
 
 **结论**：L1 的内联预算路线收益 ≈ 0，改走"进 `function_inline` 内部计时 + `forward_memory_values`/`drop_unused_static_inline_defs` 的廉价门"（§3 L1 已改）。旋钮保留（默认关闭），作为后续实验工具。
 
@@ -909,7 +909,7 @@ N1–N3 是本次按顺序做的三项，执行结果见 §9.10.1。
 
 **`opt_equivalence.sh` 的两条红不是本次引入的**：`c_nested_loops_run.c`（`-O2/-O3` 超时）
 与 `c_uint64_to_double_rounding.c`（`-O2/-O3` `rc=3`）在 `2501161d`（12-07，早于本轮全部
-提交）的二进制上同样复现，`docs/dcc-sqlite-build-verify-report.md` §「Session total」也早已
+提交）的二进制上同样复现，`docs/reports/dcc-sqlite-build-verify-report.md` §「Session total」也早已
 把它们登记为 pre-existing（另一条 `enum.c` 已被 `807b502b` 修掉）。这两个是优化器常量折叠
 的口径缺口（`nested_loops_run` 是 `-O2` 死循环，`uint64_to_double_rounding` 是把
 `(double)0x8000000000000001` 按 RNE 折死、无视运行时 `fescr`），与并行默认值无关，
@@ -1060,7 +1060,7 @@ done
 
 ## §10 从 `architecture.md` 移入的性能内容
 
-> 2026-12-09 由 [`architecture.md`](architecture.md) 移出：以下只涉及读数、开关 A/B、档位与复杂度坍塌，与分层结构无关。分层与三层寄存器结构仍留在架构文档。
+> 2026-12-09 由 [`architecture.md`](../architecture/architecture.md) 移出：以下只涉及读数、开关 A/B、档位与复杂度坍塌，与分层结构无关。分层与三层寄存器结构仍留在架构文档。
 
 ### 10.1 寄存器分配与指令选择（原架构 §6.2–§6.5）
 

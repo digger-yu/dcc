@@ -561,7 +561,7 @@ fn attr_target_clones_compile_and_run() {
 // `c_link_debug.rs` 也在用同一批取数助手。
 
 /// **已修**（前身是三态哨兵 `target_clones_diverts_to_static_link_is_known_defect`，
-/// / 三 / `docs/missing_features.md` 的 IFUNC 行）：IFUNC 不再把链接从
+/// / 三 / `docs/reference/missing_features.md` 的 IFUNC 行）：IFUNC 不再把链接从
 /// 动态降级为静态。
 ///
 /// 旧形状：`.o` 里 IFUNC 符号的 `st_value` 直指实现体、全 `.o` 无 CPUID 也无 resolver

@@ -8,11 +8,11 @@
 // 准。而 x86_64 后端唯一被**所有**消费者承认的寄存器所有权通道是绑定表
 // （`Codegen::reg_bindings`，由 `VarDecl::register_name` 驱动）：序言保存、表达式溅出
 // 池、内联汇编的寄存器规划、宽度口径、asm 输出写回，现在全都读同一张表 ——
-// 设计现状逐条记录在 docs/p12-physreg-spill-design.md。
+// 设计现状逐条记录在 docs/architecture/p12-physreg-spill-design.md。
 //
 // 原设计要求中的字面形态（`ast::Ident` 携带寄存器号 + codegen 不再分配 + 真
 // SPILL/RELOAD）需要重写单遍发射模型（三条硬约束见下文）。**2026-10 已完成**
-// （见 `docs/p12-physreg-spill-design.md`）：这里做的是它的**实质价值**：分配结果真
+// （见 `docs/architecture/p12-physreg-spill-design.md`）：这里做的是它的**实质价值**：分配结果真
 // 进入产物，并且可以用产物差异验证（教训：pass 接错位置时，开与关的汇编会逐字节相同）。
 //
 // # 为什么默认只做「整个生命期待在一个寄存器里」
@@ -311,7 +311,7 @@ pub struct Plan {
     pub spilled: Vec<(String, i64)>,
     /// 被拒的名字与原因（只为 dump 与测试服务；顺序确定）
     pub rejected: Vec<(String, &'static str)>,
-    /// 量化读数（`docs/p12-physreg-spill-design.md`）：只服务诊断与
+    /// 量化读数（`docs/architecture/p12-physreg-spill-design.md`）：只服务诊断与
     /// 「值不值得做字面形态」的判定，**不参与任何分配决定**，因此产物零影响；
     /// 仅在 `DCC_REGALLOC_DUMP=1` 时才计算（`max_overlap` 是 O(n²)）。
     pub stats: PlanStats,
@@ -399,7 +399,7 @@ pub struct PlanStats {
     /// 这不是「分配失败」的计数，而是「IR 上的判据在重建后的 AST 上不成立」的
     /// 计数：号按 IR 发了，而重建把一次「读变量」推迟到了别的局部之后，于是两个
     /// 局部在最终形态下会同时活着。撤掉更冷的那个（退回栈槽）是唯一安全的处置。
-    /// 口径见 `docs/p12-physreg-spill-design.md` §5。
+    /// 口径见 `docs/architecture/p12-physreg-spill-design.md` §5。
     pub ast_live_conflicts: usize,
 }
 
@@ -705,7 +705,7 @@ fn validate_against_rebuilt(func: &Function, plan: &Plan, rebuilt: &Block) {
 /// IR 上 `c.2` 只活到 `_tcast_1`（紧跟定义），`a.1/a.2` 在它之后 ⇒ 两者**看起来**
 /// 不重叠 ⇒ 号可以共用；AST 上 `c` 却从第 1 条活到最后一条，跨过了 `a` 的两条
 /// 赋值 ⇒ 两者**确实**重叠 ⇒ 同号 ⇒ `c` 的值被 `a` 覆盖，返回的是 `a`。
-/// 最小复现与 SQLite 的 12 个崩溃见 `docs/p12-physreg-spill-design.md` §5。
+/// 最小复现与 SQLite 的 12 个崩溃见 `docs/architecture/p12-physreg-spill-design.md` §5。
 ///
 /// # 判据（两侧都要成立）
 ///
@@ -1558,7 +1558,7 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
         // 里唯一可变的东西（见下面的 `order`），号槽编号不能跟着顺序走 —— 否则同一个号
         // 会因候选不同而被记在两张表里。
         let canonical = auto_pool();
-        // M1（点位化跨 call 判定，`docs/cross-block-regalloc-plan.md` §5）：
+        // M1（点位化跨 call 判定，`docs/design/cross-block-regalloc-plan.md` §5）：
         // 值真的需要穿过 call 的候选优先拿 callee-saved，不需要的优先拿延伸池。
         //
         // 两个代价不同源：callee-saved 号的代价是**函数级**一次 save/restore
@@ -1789,7 +1789,7 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                 //     它们本来就没有溢出带（见本节注释），退回普通栈局部。
                 // 拿 `rejected={pool-full=…}` 当「结构化池满」会把非结构化函数的
                 // 拒绑算进来（实测 `kernel/sched/fair.i -O2`：834 vs 真正的 11），
-                // 这正是 `docs/cross-block-regalloc-plan.md` §12 要求补的那个口径。
+                // 这正是 `docs/design/cross-block-regalloc-plan.md` §12 要求补的那个口径。
                 if shared_slots && (!ctx.unstructured || shared_all) {
                     // 按干涉表找最低编号的可复用槽。spill 槽恒为 8B
                     // （`layout.rs::SPILL_SLOT_BYTES`），能进候选的类型也都被
@@ -1896,7 +1896,7 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     plan.loc = loc;
     rtime("to_loc_map", &rt);
     rt = std::time::Instant::now();
-    // 量化读数（`docs/p12-physreg-spill-design.md`）。只服务于诊断，**不参与任何
+    // 量化读数（`docs/architecture/p12-physreg-spill-design.md`）。只服务于诊断，**不参与任何
     // 分配决定**，因此产物零影响。
     //
     // 分两档：`DCC_REGALLOC_STATS` 要的四个计数（候选/拒绑/池满/其中不跨 call）都是
@@ -4352,7 +4352,7 @@ mod tests {
 
     /// M1 的**产物面**：不跨 call 的值优先拿延伸池号，真跨 call 的值拿 callee-saved。
     ///
-    /// 代价模型（`docs/cross-block-regalloc-plan.md` §5 M1）：callee-saved 号付的是
+    /// 代价模型（`docs/design/cross-block-regalloc-plan.md` §5 M1）：callee-saved 号付的是
     /// 函数级一次 push/pop（`callee_plan` 按 homes 位图），延伸池号付的是**每次 call**
     /// 一对 store/load（`abi/call.rs::persist/restore_ext_homes`）。所以最优配对是
     /// 「跨 call 的值占 callee-saved、不跨 call 的值占延伸池」—— 本用例钉住它不会

@@ -1067,7 +1067,7 @@ fn build_elf_rel_generic(
     // `.symtab` 的 sh_size=0x49=73 不是 24 的倍数, readelf/objdump -t 读出乱码名 +
     // BAD[...] 节索引, dcc 自研链接器 (src/link/object.rs 按 24 步进) 也跟着读错。
     // 之前为守"非 mips64 零漂移"护栏只修了 MSB 分支并把缺陷记入
-    // docs/backend_feature_matrix.md; 已修 LE 分支, 顺手把分叉彻底消除 ——
+    // docs/reference/backend_feature_matrix.md; 已修 LE 分支, 顺手把分叉彻底消除 ——
     // 全零填充本就不需要端序, 保留 `if is_be` 分叉只会让下一次再错一遍。
     symtab.extend_from_slice(&[0u8; 24]);
     for (slot, &i) in sym_order.iter().enumerate() {

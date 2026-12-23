@@ -686,7 +686,7 @@ fn cpp_sfinae_smoke() {
 
 /// 零引用件处置判定（tests/fixtures/README.md）: `tests/fixtures/cpp/enhanced_sfinae.cpp` 此前**零引用**, 在此挂载。
 ///
-/// 为什么落 `cpp_lang.rs`: 按 `docs/test_coverage.md`「C++ ABI 五主题」的口径，
+/// 为什么落 `cpp_lang.rs`: 按 `docs/reference/test_coverage.md`「C++ ABI 五主题」的口径，
 /// 本夹具是模板语义, 不进 `cpp_abi_*`。具体地,
 /// 夹具全是**模板元语义** —— `enable_if<B,T>::type` 作默认类型形参与返回类型、
 /// `enable_if_t` 别名模板、`is_pointer<T*>` 偏特化、`void_t` 检测惯用法、`||` 组合条件;
@@ -878,7 +878,7 @@ int main() {
 
 /// 零引用件处置判定（tests/fixtures/README.md）: `tests/fixtures/cpp/g11_template_templates.cpp` 此前**零引用**, 在此挂载。
 ///
-/// 为什么落 `cpp_lang.rs`（按 `docs/test_coverage.md`「C++ ABI 五主题」的口径，
+/// 为什么落 `cpp_lang.rs`（按 `docs/reference/test_coverage.md`「C++ ABI 五主题」的口径，
 /// 模板相关不进 `cpp_abi_*`）: 夹具主体是**模板模板
 /// 形参** `template<typename T, template<typename> class Container>` 的识别 + 单态化 +
 /// 代码生成; 读数全在语义侧, 与 mangled 名/COMDAT 无关。

@@ -167,7 +167,7 @@ pub struct Target {
     pub align_jumps: u32,
     /// -falign-functions=N: 函数入口对齐边界 (2 的幂, 0=后端默认 1)
     pub align_functions: u32,
-    /// `-m16`：i386 机器模型 + `.code16gcc` 指令流（见 docs/x86-16-backend-plan.md）。
+    /// `-m16`：i386 机器模型 + `.code16gcc` 指令流（见 docs/design/x86-16-backend-plan.md）。
     ///
     /// 语义不是「8086 程序」：指针/`long`/栈槽/near call 全是 32 位，只有**代码宽度**
     /// 是 16 位 —— 默认操作数 16、32 位操作加 `0x66`；默认地址 16、32 位寻址加 `0x67`。

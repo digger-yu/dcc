@@ -40,7 +40,7 @@
  * 影响面：`-O2` 的 SQLite 套件里 12 个文件因此段错误（`decimal`/`sort5`/
  * `sort2`/`index4`/`sortfault`/`collate5`/`dbstatus2`/`vacuummem`/`wal3`/
  * `sort`/`orderby1`/`index5`，崩溃点 `src/vdbesort.c:620` 读 `pFd->pMethods`
- * 时 `pMethods == NULL`）。详见 `docs/p12-physreg-spill-design.md` §5。
+ * 时 `pMethods == NULL`）。详见 `docs/architecture/p12-physreg-spill-design.md` §5。
  *
  * 通过: exit 0（末行 `physreg_home_collision: OK`），四档与 gcc 输出一致。
  */

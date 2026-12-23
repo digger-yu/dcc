@@ -144,7 +144,7 @@ impl LocMap {
     /// 情形无法表示。它必须是**可计数、可点名**的，不能默默取其一是谁：
     /// 「一个号不得发给两个变量，以及它的反面「同基名塌缩后两个版本共享一个家」」
     /// 这两条判据就是用实测错值换来的（准入条件逐条记录在
-    /// `docs/p12-physreg-spill-design.md` 第 7 条）。
+    /// `docs/architecture/p12-physreg-spill-design.md` 第 7 条）。
     ///
     /// 输出序按基名字典序（确定序）。
     pub fn fold_by_base(&self) -> Vec<(String, Option<Location>)> {
@@ -390,7 +390,7 @@ impl Splits {
 // 两者就重叠，rustc 直接报 E0119 —— 也就是「有人给这张表加了 derive(Clone)」
 // 这件事的代价从「静默复制位置表」变成「crate 编不过」。
 //
-// 这不是装饰：`docs/p12-physreg-spill-design.md` 要的正是
+// 这不是装饰：`docs/architecture/p12-physreg-spill-design.md` 要的正是
 // 「让编译器点名，不留兜底」。`Function` 带着 `#[derive(Clone)]`，新字段若可复制，
 // 4 个克隆点一个都不会报错（实测见 第 2 条）。
 mod clone_guard {

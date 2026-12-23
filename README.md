@@ -34,7 +34,7 @@ torture suite 100 % pass on x86_64 (see Testing).
 
 ## Why no LLVM
 
-Recorded in [`docs/adr.md`](./docs/adr.md); in short:
+Recorded in [`docs/architecture/adr.md`](./docs/architecture/adr.md); in short:
 
 - **Build cost.** LLVM is ~1 M lines of C++ and tens of minutes to bootstrap. dcc is one
   `cargo build --release`, and `dcc -c` writes the object file directly from its own
@@ -52,7 +52,7 @@ Recorded in [`docs/adr.md`](./docs/adr.md); in short:
 
 Cost paid: fewer optimizations, and per-architecture gaps that must be tracked explicitly
 instead of being inherited. Those gaps are published by artifact probe, not by claim —
-[`docs/backend_feature_matrix.md`](./docs/backend_feature_matrix.md).
+[`docs/reference/backend_feature_matrix.md`](./docs/reference/backend_feature_matrix.md).
 
 Related decisions: Rust, not C++ (ADR-001); AST-as-IR (ADR-002); global type registry so the
 kernel's ~30 k header includes are parsed once (ADR-003); `-std=gnu23` by default to match host
@@ -171,7 +171,7 @@ from build artifacts — `scripts/checks/backend_features.sh` fails CI when the 
 ## Supported C subset
 
 Default `-std=gnu23` (`D813`: parity with host gcc 15; the kernel build path passes
-`-std=gnu11` explicitly). Full matrix: [`docs/c_standard.md`](./docs/c_standard.md).
+`-std=gnu11` explicitly). Full matrix: [`docs/reference/c_standard.md`](./docs/reference/c_standard.md).
 
 | Standard | Covered |
 |---|---|
@@ -188,12 +188,12 @@ RTTI, operators, exceptions, lambdas, templates with real monomorphization and p
 specialization, concepts/SFINAE, coroutines, modules with ODR checks, and 54 standard headers
 (`src/cpp/stdlib/headers/`).
 Both paths land in the same C back end — there is no separate C++ code generator. Details in
-[`docs/support_features.md`](./docs/support_features.md).
+[`docs/reference/support_features.md`](./docs/reference/support_features.md).
 
 ## Known limitations
 
-Authoritative lists: [`docs/missing_features.md`](./docs/missing_features.md) (with the evidence
-behind each entry) and [`docs/backend_feature_matrix.md`](./docs/backend_feature_matrix.md).
+Authoritative lists: [`docs/reference/missing_features.md`](./docs/reference/missing_features.md) (with the evidence
+behind each entry) and [`docs/reference/backend_feature_matrix.md`](./docs/reference/backend_feature_matrix.md).
 
 - **Cross back ends are not x86-64.** AArch64/RISC-V/ARM/MIPS pass arithmetic, float, bitfields,
   varargs, DWARF and `.eh_frame` probes, but fail on cross-TU call symbols (`CoreCall`), TLS
@@ -281,20 +281,20 @@ allows that set to shrink.
 | Kernel build + QEMU boot | `scripts/kernel/pvh_verify.sh`, `scripts/kernel/full_check.sh`, `scripts/kernel/qemu_boot_matrix.sh` · `kernel-bench.yml` |
 | Self-hosting | `make bootstrap` |
 
-Feature → fixture → test index is generated into [`docs/test_coverage.md`](./docs/test_coverage.md);
+Feature → fixture → test index is generated into [`docs/reference/test_coverage.md`](./docs/reference/test_coverage.md);
 contribution rules for tests live in [`tests/README.md`](./tests/README.md).
 
 ## Benchmark vs GCC
 
 `make bench` compares gcc `-O0/-O2` with dcc `-O0/-O2` on a turing-machine simulator
 (busy beaver 5, ~47 M steps, pointer-chasing heavy): runtime, compile time, `.text` size and
-assembly size. `make bench-report` renders `docs/dcc-gcc-bench-report.md` — bash and awk only, no
+assembly size. `make bench-report` renders `docs/reports/dcc-gcc-bench-report.md` — bash and awk only, no
 python, no jq.
 
 ```bash
 make bench PIN_CPU=2          # turing machine workload (busy beaver 5)
 make bench-sqlite PIN_CPU=2   # SQLite amalgamation: compile time + V2 SQL workload
-make bench-report             # -> docs/dcc-gcc-bench-report.md
+make bench-report             # -> docs/reports/dcc-gcc-bench-report.md
 ```
 
 Both compilers are invoked with no extra flags. (Historically dcc needed
@@ -317,7 +317,7 @@ The test program is cloned once into `tests/bench/turing_machine/` (gitignored) 
 
 ## Roadmap
 
-Full milestone history: [`docs/roadmap.md`](./docs/roadmap.md). Done: C89–C23 + GNU, C++ subset
+Full milestone history: [`docs/reference/roadmap.md`](./docs/reference/roadmap.md). Done: C89–C23 + GNU, C++ subset
 with modules/coroutines/ODR, six code-generating back ends, built-in ELF+PE linker, LTO,
 sanitizers, DWARF/BTF/objtool support, the whole profiling stack, self-hosting, Linux 7.1
 x86_64 full tree → vmlinux + QEMU + `/init` (PVH and all-dcc `bzImage`),

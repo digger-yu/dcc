@@ -14459,7 +14459,7 @@ impl Sema {
                 // 先驱动一次 pending 常量折叠（只填值、不动已有值，无静默错值风险），
                 // 再重试一次 —— 这样 `ns::s2<3>::value` 这类自指的编译期常量能在本路径
                 // 收敛（这是 GCC configure 的 C++14 探针 `test_variadic_templates` 挡住
-                // 的唯一一块，见 docs/cpp_native_gcc_ledger_local.md 的 D176）。
+                // 的唯一一块，见 docs/reference/cpp_native_gcc_ledger_local.md 的 D176）。
                 self.finish_pending_static_const_folds();
                 if let Some(v) = self.tpl_instance_constant_value(name, args, member) {
                     return Ok(

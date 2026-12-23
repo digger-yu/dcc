@@ -5,8 +5,8 @@
 > 正确性闭环完成（§5.22，P2-2 单点视为完成）；P2-3 推广/默认化已完成
 > （§5.23：模型门控默认覆盖结构化函数，Lua 第二热函数复测并修复误罚）。** 本文回答三件事：值不值得做、模型长什么样、先在
 > `sqlite3VdbeExec` 怎样证伪/证实。
-> 事实来源：`docs/dcc-codegen-quality-gap.md`（下称质量文档）、
-> `docs/perf-next-steps-plan.md` §4、`docs/cross-block-regalloc-plan.md`（已结案 v2），
+> 事实来源：`docs/reports/dcc-codegen-quality-gap.md`（下称质量文档）、
+> `docs/design/perf-next-steps-plan.md` §4、`docs/design/cross-block-regalloc-plan.md`（已结案 v2），
 > 以及 2026-12-17 对当前工作树 `target/release/dcc` 的复测。
 > 不碰的既有否决项见 `perf-next-steps-plan.md` §5，本文不重复立项。
 

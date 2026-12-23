@@ -1115,7 +1115,7 @@ impl<'a> Parser<'a> {
     /// 无设计符的初值列要按**顶层**成员走（一枚匿名联合整体算一步），只有指定位才按摊平表查名子；
     /// 两者混用时游标必须能换算，否则 `{ .p = 1, { .name = "x" }, .q = 3 }` 会把内层花括号
     /// 摊到 `name`（`char *`）上而假报 `E1163`（内核 `trace_event_call` 一族，见
-    /// docs/alloc-arena-interning-plan.md §8.10）。
+    /// docs/design/alloc-arena-interning-plan.md §8.10）。
     fn d879_flatten_mapped(fields: &[Field]) -> (Vec<(String, Type)>, Vec<usize>) {
         fn go(
             fields: &[Field],
@@ -1146,7 +1146,7 @@ impl<'a> Parser<'a> {
     /// `spec_addr_space`/`decl_auto_type`），而外层声明随后读的正是这几个字段 ⇒ 进出都要快照/回写。
     /// 不隔离的现量：`const int v __attribute__((aligned(_Alignof(struct S)))) = 1;` 假报
     /// `E1172 conflicting type qualifiers`（内核 `fair_sched_class` 那一形，见
-    /// docs/alloc-arena-interning-plan.md §8.10）。
+    /// docs/design/alloc-arena-interning-plan.md §8.10）。
     fn parse_type_operand_isolated(&mut self) -> Option<Type> {
         let saved_storage = self.decl_storage;
         let saved_attrs = self.decl_attrs.clone();
@@ -2505,7 +2505,7 @@ impl<'a> Parser<'a> {
                             // `_Alignof` 同一道屏障）。少了这一格，`typeof(*(&runqueues))`
                             // （`runqueues` 是只有前置声明的 `struct rq`）会假报
                             // `invalid use of undefined type`——内核 `this_cpu_*` 一族全靠它，
-                            // 见 docs/alloc-arena-interning-plan.md §8.10。
+                            // 见 docs/design/alloc-arena-interning-plan.md §8.10。
                             let d1018_saved = std::mem::replace(&mut self.d1018_complain, false);
                             let d1018_operand = self.parse_expr();
                             self.d1018_complain = d1018_saved;

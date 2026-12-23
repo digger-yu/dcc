@@ -471,7 +471,7 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
     // 每函数只**借走**共享的那两本（`mem::take` 是 O(1) 搬运），登记完再搬回来、摘掉本函数
     // 新加的名字。旧写法在每个函数体上 `global_types.clone()` —— 与
     // `implicit_builtins::rewrite` 同一形状的 O(函数数 × 全局数)：
-    // `kernel/sched/fair.i -O1` 里这一格独占 4.67 s（`docs/alloc-arena-interning-plan.md` §8.12）。
+    // `kernel/sched/fair.i -O1` 里这一格独占 4.67 s（`docs/design/alloc-arena-interning-plan.md` §8.12）。
     drop(s_setup);
     let mut shared_var_types = global_types.clone();
     let mut shared_volatile = global_vol.clone();

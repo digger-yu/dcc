@@ -19,7 +19,7 @@
 | `cpp_abi_{template,eh,rtti,virtual,overload,lifecycle}/` | C++ Itanium ABI 的 GCC 差分夹具，按**目录名**被 `tests/cpp_abi_gcc_cross_check.rs` 动态发现 | 在 `.rs` 里逐个硬编码**夹具文件**清单（主题组名仍需登记，见 第 3 节） |
 | `gcc_tools/` | libiberty 探测组合（`config.h`/`gstdint.h`/`libdecnumber_combined.c`/`test_decbasic.c`） | 未登记进白名单 |
 | `corpus/` | 真实 `.o` 二进制样本（`io_delay.o`、`fair.o`、`clz_ctz.o`） | 源码 |
-| `probe/` | 后端能力探针（由 `scripts/checks/backend_features.sh` 消费，结果对应 [`docs/backend_feature_matrix.md`](../../docs/backend_feature_matrix.md)） | 本体系的语言/行为面主题化改动 |
+| `probe/` | 后端能力探针（由 `scripts/checks/backend_features.sh` 消费，结果对应 [`docs/reference/backend_feature_matrix.md`](../../docs/reference/backend_feature_matrix.md)） | 本体系的语言/行为面主题化改动 |
 | `_archive/` | 无测试引用的历史件 | **任何 `include_str!` / `.join()` / `Path` 引用** |
 
 三条边界说明：
@@ -131,7 +131,7 @@ C++ 侧同理：语义属模板等**语言面**的补测进 `cpp_lang.rs`，不�
 - **测试函数名**（`fn m27_attr_alias…`）的改名原载
   `docs/cpp_test_naming_unification_plan.md`（该「修复过程记录」类文档已随上游 docs 清理
   退役）；结论以本文与代码注释为准：
-  若 `fn m27_*` 与新夹具名不一致，允许，但必须能在 `docs/test_coverage.md` 索引里检索到。
+  若 `fn m27_*` 与新夹具名不一致，允许，但必须能在 `docs/reference/test_coverage.md` 索引里检索到。
 
 ---
 
@@ -152,5 +152,5 @@ C++ 侧同理：语义属模板等**语言面**的补测进 `cpp_lang.rs`，不�
 3. `bash scripts/fixtures/check.sh` 绿（五类标签：`MISSING` / `UNREFERENCED` /
    `FORBIDDEN-ARCHIVE-REF` / `FORBIDDEN-NAME` / `DIR-MISMATCH` 全部为空）
 4. `bash scripts/fixtures/selftest.sh` 绿（门禁本身仍会红）
-5. 重新生成覆盖索引：`bash scripts/fixtures/coverage_index.sh`，确认新行进入 `docs/test_coverage.md`
+5. 重新生成覆盖索引：`bash scripts/fixtures/coverage_index.sh`，确认新行进入 `docs/reference/test_coverage.md`
 6. 跑主题测试绿（如 `cargo test --test integration asm_`）

@@ -2,7 +2,7 @@
 export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/checks/shared_object.sh — dcc `-shared` 产物：ELF 结构断言 + 真实加载
 #
-# 为什么单列一个脚本：docs/dcc-lua-build-verify-report.md 对五个
+# 为什么单列一个脚本：docs/reports/dcc-lua-build-verify-report.md 对五个
 # `libs/*.so` 的描述是**叙述性表格**，不是可复跑的门禁。本脚本把它变成判据：
 #
 #   A. 结构：每个 libN.so 由 dcc 自己编（`-fPIC -shared`，走宿主 ld，不得回退

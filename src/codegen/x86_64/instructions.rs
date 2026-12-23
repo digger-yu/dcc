@@ -4773,7 +4773,7 @@ impl Codegen {
     }
 
     /// 生成期新增家之前问一次**解算表**：新家的最低字节是否还在帧里。越过帧底就是
-    /// 后端不变量破坏，必须报错而不是继续长帧（`docs/p12-physreg-spill-design.md`）。
+    /// 后端不变量破坏，必须报错而不是继续长帧（`docs/architecture/p12-physreg-spill-design.md`）。
     ///
     /// 口径是**单一标量** `low_off` 与 `LayoutMap::frame_base()` 的比较，不是「变量区字节 +
     /// sret 区字节」：两者各住自己的带，相加就是把同一段字节数两次，判据会比它声称

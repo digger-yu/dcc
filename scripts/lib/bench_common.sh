@@ -3,7 +3,7 @@
 #
 # 从 `bench_lua_sqlite.sh` 抽出。那个脚本已按语言拆成 `bench_lua.sh` 与
 # `bench_sqlite.sh`（SQLite 侧后来又把重复的第二种驱动并回同一脚本），分别喂两份独立的
-# 验证报告（`docs/dcc-lua-build-verify-report.md` / `docs/dcc-sqlite-build-verify-report.md`）。
+# 验证报告（`docs/reports/dcc-lua-build-verify-report.md` / `docs/reports/dcc-sqlite-build-verify-report.md`）。
 # 这里只放**与负载无关、且两边必须逐字一致**的部分，避免两地各自演化：
 #
 #   * bash >= 4 与 ITERATIONS 的前置校验

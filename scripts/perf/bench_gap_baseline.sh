@@ -14,7 +14,7 @@ export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 #
 # 刻意不采集硬件计数器：本机 perf 的 PMU 读数为 0（guest 无 vPMU），
 # 拿 `perf stat` 只会得到全 0 的假数据。指令数/分支走 callgrind，
-# 见 docs/dcc-codegen-quality-gap.md §3。
+# 见 docs/reports/dcc-codegen-quality-gap.md §3。
 #
 # 用法：
 #   bench_gap_baseline.sh build  <dir> <label>=<cc> [<label>=<cc> ...]

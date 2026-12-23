@@ -97,7 +97,7 @@ Documentation/process/programming-language.rst）。下列条目描述
   C23，`__STDC_VERSION__` 暂报 `202312L`（C2Y 仍是草案），不再折成 C23)
 - 与 GCC 15.3 的符合性缺口（`_BitInt` 中间运算精度、`hardbool`、DFP、`_Float16`
   表示、`#pragma GCC target/optimize` 的语义，以及「`-std` 不做逐条语法门禁」这条全局差异）
-  逐条列在 [`missing_features.md`](./missing_features.md) 的「C / C++ 标准符合性缺口」一节
+  逐条列在 [`missing_features.md`](missing_features.md) 的「C / C++ 标准符合性缺口」一节
 
 ## GNU 扩展
 

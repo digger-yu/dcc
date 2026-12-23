@@ -8,13 +8,13 @@ export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 #
 # 用法: bash scripts/perf/bench_report.sh [结果目录]
 #   DCC_REPO=... RESULTS_DIR=... REPORT_OUT=... bash scripts/perf/bench_report.sh
-# 产出: 默认写到 docs/dcc-gcc-bench-report.md（**入仓**的渲染件），并打印到 stdout。
+# 产出: 默认写到 docs/reports/dcc-gcc-bench-report.md（**入仓**的渲染件），并打印到 stdout。
 #   原始样本留在 bench-results/（已 gitignore，不入仓）。
 set -o pipefail
 
 REPO=${DCC_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 RESULTS_DIR=${1:-${RESULTS_DIR:-$REPO/bench-results}}
-OUT=${REPORT_OUT:-$REPO/docs/dcc-gcc-bench-report.md}
+OUT=${REPORT_OUT:-$REPO/docs/reports/dcc-gcc-bench-report.md}
 
 [ -d "$RESULTS_DIR" ] || { echo "error: 结果目录不存在: $RESULTS_DIR (先跑 scripts/perf/bench_vs_gcc.sh)" >&2; exit 1; }
 [ -f "$RESULTS_DIR/metadata.txt" ] || { echo "error: 缺少 $RESULTS_DIR/metadata.txt" >&2; exit 1; }

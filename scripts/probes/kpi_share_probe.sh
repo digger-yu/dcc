@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
-# 分配器份额探针（`docs/dcc-kernel-build-verify-report.md`）：
+# 分配器份额探针（`docs/reports/dcc-kernel-build-verify-report.md`）：
 # 把同一份预处理的 TU 连编 R 次，用 `perf report -s comm,symbol` 的 self-time 归属，
 # 算 malloc 家族（malloc/free/cfree/realloc/calloc/unlink_chunk/memmove）与
 # clone+drop（clone/drop_in_place）各占 dcc self-time 的比例。

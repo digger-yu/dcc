@@ -84,7 +84,7 @@ fn d142_existing_lvalue_seats_are_untouched() {
 /// shapes honestly — no silent green.
 #[test]
 fn d142_ledger_residual_is_documented() {
-    let ledger = include_str!("../../docs/cpp_native_gcc_ledger_local.md");
+    let ledger = include_str!("../../docs/reference/cpp_native_gcc_ledger_local.md");
     assert!(ledger.contains("- [x] 🟢 **D142**"), "D142 is closed against real GCC 15.3.0");
     assert!(
         ledger.contains("Outer_ctor_complete") && ledger.contains("-103 114 86"),
@@ -235,7 +235,7 @@ fn d155_argument_delivery_uses_the_cast_peeling_source() {
 fn d148_residual_households_are_documented() {
     let agg = include_str!("../codegen/x86_64/emit/expr/aggregate.rs");
     let top = include_str!("../codegen/x86_64/emit/functions.rs");
-    let ledger = include_str!("../../docs/cpp_native_gcc_ledger_local.md");
+    let ledger = include_str!("../../docs/reference/cpp_native_gcc_ledger_local.md");
     assert!(
         agg.contains("**D148**") && top.contains("**D150 / D157**"),
         "the fixes keep their provenance at the two seats"

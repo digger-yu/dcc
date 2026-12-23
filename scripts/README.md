@@ -29,7 +29,7 @@
 | `scripts/ci/cargo_test_summary.sh` | 跑 `cargo test --release` 并给出跨 target 总计 + 失败/忽略清单；退出码透传 cargo，自身不判绿。原始日志最上面带元信息头（开始/结束时间按北京时间、命令行、git 版本、耗时、cargo 退出码）—— cargo 原话开头必然是编译 `warning:`，没这个头看着像日志被截断 |
 | `scripts/ci/cleanup_disk.sh` | `make clean-cache`：清调试与内核编译残留、缓存，并盘点 `.work_tmp/` |
 | `scripts/ci/test_all.sh` | `tests/fixtures/smoke` 端到端冒烟的薄编排，不复制断言逻辑；由 `make test-all` 接入 |
-| `scripts/ci/trigger.sh` | 显示当前 remote/分支/HEAD 并 `git push` 触发 CI（见 `docs/ci_guide.md`） |
+| `scripts/ci/trigger.sh` | 显示当前 remote/分支/HEAD 并 `git push` 触发 CI（见 `docs/guides/ci_guide.md`） |
 
 ## `hooks/` — git 钩子（安装、提交前门禁、cargo 结论缓存）
 
@@ -45,7 +45,7 @@
 |------|------|
 | `scripts/build/bootstrap.sh` | `make bootstrap`：dcc0 → dcc1 → dcc2 与字节/语义对比 |
 | `scripts/build/msan_runtime.sh` | 构建 dcc 自带的 MemorySanitizer 运行时。 |
-| `scripts/build/static.sh` | musl 全静态构建 dcc 自身（见 `docs/static_build.md`） |
+| `scripts/build/static.sh` | musl 全静态构建 dcc 自身（见 `docs/guides/static_build.md`） |
 
 ## `checks/` — 产物 / 仓库不变量门禁与只读对账
 
@@ -53,7 +53,7 @@
 |------|------|
 | `scripts/checks/arm_mips_golden.sh` | ARM/MIPS 字节基线；`make golden-cross` 跑 `verify` 模式——基线缺失或产物漂移都置红，禁止 CI 里悄悄重写 |
 | `scripts/checks/asm_text_parity.sh` | `-c` 直产 vs `-S --asm-fallback=gas` 经真 `<triple>-as` 汇编后的指令文本一致（CI `ci.yml` 的 parity job） |
-| `scripts/checks/backend_features.sh` | 后端能力行为探针，与 `docs/backend_feature_matrix.md` 逐格对账，不一致即 CI 红（`ci.yml` 的 matrix job） |
+| `scripts/checks/backend_features.sh` | 后端能力行为探针，与 `docs/reference/backend_feature_matrix.md` 逐格对账，不一致即 CI 红（`ci.yml` 的 matrix job） |
 | `scripts/checks/debug_key_allowlist.txt` | Debug-key 静态普查 allowlist（W09） |
 | `scripts/checks/debug_key_census.sh` | — Debug-key 静态普查门。 |
 | `scripts/checks/disasm_coverage.sh` | 自家 `-S` 反汇编逐字命中率；`make disasm-cov` 传 `LEVELS="0 2" CEILING=0`，CEILING 必须是显式数字，否则上限=本次实测值、永不红 |
@@ -75,7 +75,7 @@
 | 文件 | 用途 |
 |------|------|
 | `scripts/fixtures/check.sh` | fixture 引用完整性 / 命名 / 目录规则，硬失败无过渡开关 |
-| `scripts/fixtures/coverage_index.sh` | 重写 `docs/test_coverage.md` 生成区并跑全部交叉校验；改完 `tests/**` 后运行 |
+| `scripts/fixtures/coverage_index.sh` | 重写 `docs/reference/test_coverage.md` 生成区并跑全部交叉校验；改完 `tests/**` 后运行 |
 | `scripts/fixtures/scan_all.sh` | 全量扫描 `tests/fixtures/c/*.c`，与 gcc 逐字符差分 |
 | `scripts/fixtures/selftest.sh` | 元测试用例：5 类反向注入逐条 `exit 1`，证明上一条真的会红 |
 | `scripts/fixtures/update_error_snapshots.sh` | 生成/刷新 `tests/fixtures/errors/*.stderr.snap`（`DCC_UPDATE_SNAPSHOTS=1`） |
@@ -105,8 +105,8 @@
 | 文件 | 用途 |
 |------|------|
 | `scripts/perf/bench_gap_baseline.sh` | — gcc / dcc-old / dcc-current 三方基线。 |
-| `scripts/perf/bench_phase_e.sh` | 阶段 E 性能冒烟：mmap + 分块 codegen + `-O2`（`docs/support_features.md` 登记） |
-| `scripts/perf/bench_report.sh` | 把 `bench-results/` 渲染成入仓的 `docs/dcc-gcc-bench-report.md`（`make bench-report`）：纯 bash/awk，不依赖 python/jq；PMU 不可读时明说不给 cycles/instructions，不臆造 IPC |
+| `scripts/perf/bench_phase_e.sh` | 阶段 E 性能冒烟：mmap + 分块 codegen + `-O2`（`docs/reference/support_features.md` 登记） |
+| `scripts/perf/bench_report.sh` | 把 `bench-results/` 渲染成入仓的 `docs/reports/dcc-gcc-bench-report.md`（`make bench-report`）：纯 bash/awk，不依赖 python/jq；PMU 不可读时明说不给 cycles/instructions，不臆造 IPC |
 | `scripts/perf/bench_vs_gcc.sh` | gcc vs dcc 全流程基准（`make bench`）：图灵机 bb5 负载的运行时、单 TU 编译期、体积与静态汇编规模。**8 配置（gcc/dcc × O0..O3）**，每轮把全部配置各跑一次并**轮转顺序**再取中位数——串行计时会把宿主降频整段算到先跑的配置头上（实测同一二进制单次运行能差 2x）。正确性 oracle 固定是 `*_gcc-O0`。绑核只作用于运行时，编译阶段还原满核（dcc 是多线程编译器，绑单核会把「被剥夺并行度」记成「编译慢」） |
 | `scripts/perf/cg_func_diff.sh` | — 两份 callgrind 输出的**按函数**动态指令差（Ir）。 |
 | `scripts/perf/e_per_step.sh` | 按 opcode 执行权重折算的「每 VM 步机器指令数」E/步（静态条数不当墙钟代理时的中间量） |
@@ -125,8 +125,8 @@
 | `scripts/opt/ab_pair.sh` | 同轮交替配对计时（median(r) + 95%CI + 符号检验 + 同二进制 dup 臂）：所有墙钟判据的唯一口径 |
 | `scripts/opt/frame_cs_plan_ab.sh` | **callee-saved 按需化的帧收益 A/B**：用构建树里的 `.<base>.o.cmd` 重编同一 TU 两遍，一遍默认、一遍 `DCC_CS_PLAN_ALL=1`（旧的四个保存槽），输出逐函数帧和 / 中位数 / 改善数 |
 | `scripts/opt/mir_coverage_scoreboard.sh` | 汇总 `DCC_MIR_STATS` 接受/拒绝原因，可用 callgrind 估算 MIR 动态指令覆盖率 |
-| `scripts/opt/pass_audit.sh` | **中端管线体检**（`docs/dcc-kernel-build-verify-report.md`）：逐 pass 量两件事实 —— 命中率（`DCC_OPT_SKIP=<pass>` 后 `.o` 字节变不变）与边际耗时（同一对交替 `REPS` 次取中位数，与 `ab_pair.sh` 同一轮配对纪律）。pass 名单从 `src/opt.rs` 的 `opt_skipped("…")` 现抽，不两份清单；`REPS=1 TIMING=0` 是只量命中率的快档（一个内核 `.i` 在 -O2 就 12 s） |
-| `scripts/opt/reg_quality_metrics.sh` | **寄存器分配/指令选择的三列读数**（`insn` / 帧访存条数 / 最大回边区间的 instr+访存），TSV 输出便于 A/B。口径写在脚本头：AT&T 反汇编、按 `--cc` 选帧寄存器集合（dcc=`r13`、gcc=`rbp/rsp`）、循环体取「向后跳转里跨度最大的一对」。配套微基准在 `tests/bench/regpressure/p{4,8,12}.c`；读数与结论见 `docs/arch-perf-refactor-plan.md` §10.1 |
+| `scripts/opt/pass_audit.sh` | **中端管线体检**（`docs/reports/dcc-kernel-build-verify-report.md`）：逐 pass 量两件事实 —— 命中率（`DCC_OPT_SKIP=<pass>` 后 `.o` 字节变不变）与边际耗时（同一对交替 `REPS` 次取中位数，与 `ab_pair.sh` 同一轮配对纪律）。pass 名单从 `src/opt.rs` 的 `opt_skipped("…")` 现抽，不两份清单；`REPS=1 TIMING=0` 是只量命中率的快档（一个内核 `.i` 在 -O2 就 12 s） |
+| `scripts/opt/reg_quality_metrics.sh` | **寄存器分配/指令选择的三列读数**（`insn` / 帧访存条数 / 最大回边区间的 instr+访存），TSV 输出便于 A/B。口径写在脚本头：AT&T 反汇编、按 `--cc` 选帧寄存器集合（dcc=`r13`、gcc=`rbp/rsp`）、循环体取「向后跳转里跨度最大的一对」。配套微基准在 `tests/bench/regpressure/p{4,8,12}.c`；读数与结论见 `docs/design/arch-perf-refactor-plan.md` §10.1 |
 | `scripts/opt/region_home_sweep.sh` | 区内家开着时的**值等价全语料扇扫**：每份源在 -O1/-O2/-O3 各编两遍（门关 vs `DCC_REGION_HOME=1`），比的是方案的**四元组**：退出码、stdout sha256、stderr sha256、**执行目录落盘文件树** sha256（指针打印归一化手法与 `opt_equivalence.sh` 一致），并先跑一次「门关 vs 门关」自比对证明判据本身稳定（不稳报 `REGION-UNSTABLE` 而不是拿它判机制）。为什么不复用 `opt_equivalence.sh`：它比的是「同一产物四档互等」，而本机制的判据是「**开与关**两档互等」——推迟/缓存类前提被破坏时症状是别处读垃圾，只有拿门关当参照才看得见。`DEFER=0` 可只扇读侧服务那一半 |
 
 ## `kernel/` — Linux 内核构建、验证、复现与启动矩阵
@@ -207,8 +207,8 @@
 
 | 文件 | 用途 |
 |------|------|
-| `scripts/upstream/bench_lua.sh` | Lua 5.5.1 **运行时**性能对比基准（手工）：四档 dcc vs gcc 构建 + `luafull.lua` 功能正确性判据 + `fib(32)` best-of-N 计时（`docs/dcc-lua-build-verify-report.md` 的数据来源）。每档先 `make clean`——`make` 不跟踪 CFLAGS，只删二进制会复用上一档 `.o` |
-| `scripts/upstream/bench_sqlite.sh` | SQLite amalgamation 基准（`make bench-sqlite`）：`sqlite3.c`+`shell.c` 的**8 配置（gcc/dcc × O0..O3）**编译墙钟 / 峰值 RSS（轮询 `VmHWM`），加**上游 speedtest1**（`--verify --testset main,cte,orm,fp`）运行时墙钟与 `Verification Hash`（全部查询结果的内容哈希，跨档也必须同号）。SQLite 侧**唯一**的基准脚本：编译期数据喂 `docs/dcc-gcc-bench-report.md` 第 7 节，运行时/哈希喂 `docs/dcc-sqlite-build-verify-report.md`。不带任何额外开关（历史上那枚 `-Wno-incompatible-pointer-types` 是绕 dcc 的 E1207 误报——字段声明符把外层 `(params)` 接到了错误的层级，现已修）。默认 testset 不含 `rtree`：`--verify` 下第 111 步连 gcc 参照也跑不完（实测两个二进制同过 150 s 未返回）；`json`/`star` 只出空哈希，同样不进默认集 |
+| `scripts/upstream/bench_lua.sh` | Lua 5.5.1 **运行时**性能对比基准（手工）：四档 dcc vs gcc 构建 + `luafull.lua` 功能正确性判据 + `fib(32)` best-of-N 计时（`docs/reports/dcc-lua-build-verify-report.md` 的数据来源）。每档先 `make clean`——`make` 不跟踪 CFLAGS，只删二进制会复用上一档 `.o` |
+| `scripts/upstream/bench_sqlite.sh` | SQLite amalgamation 基准（`make bench-sqlite`）：`sqlite3.c`+`shell.c` 的**8 配置（gcc/dcc × O0..O3）**编译墙钟 / 峰值 RSS（轮询 `VmHWM`），加**上游 speedtest1**（`--verify --testset main,cte,orm,fp`）运行时墙钟与 `Verification Hash`（全部查询结果的内容哈希，跨档也必须同号）。SQLite 侧**唯一**的基准脚本：编译期数据喂 `docs/reports/dcc-gcc-bench-report.md` 第 7 节，运行时/哈希喂 `docs/reports/dcc-sqlite-build-verify-report.md`。不带任何额外开关（历史上那枚 `-Wno-incompatible-pointer-types` 是绕 dcc 的 E1207 误报——字段声明符把外层 `(params)` 接到了错误的层级，现已修）。默认 testset 不含 `rtree`：`--verify` 下第 111 步连 gcc 参照也跑不完（实测两个二进制同过 150 s 未返回）；`json`/`star` 只出空哈希，同样不进默认集 |
 | `scripts/upstream/build_sqlite_wide_fixture.sh` | 造**宽能力 testfixture**（在 `$SQ_RUN/argv-ref.txt` 的官方 recipe 上叠加 FTS3/FTS3_PARENTHESIS/FTS4/STAT4/SNAPSHOT/RTREE/UNLOCK_NOTIFY），专治 `check_sqlite_allfiles.sh` 里 174 个 NO-CAP（95 个 `fts*` 首当其冲）。能力宏只影响源码文本里出现该宏的 TU，故只重编 **10/88** 个（`sqlite3.c`、`test1.c`、`test_config.c`、`test_tclsh.c`、`test_thread.c`、`ext/fts3/fts3_term.c`、`ext/fts3/fts3_test.c`、`ext/rtree/test_rtreedoc.c`、`src/test_rtree.c`、`tclsqlite-ex.c`）再与其余未动对象链接；产物与 `$SQ_RUN` 同构（src 符号链接、argv-ref.txt、testfixture-ref/testfixture-dcc-O$L、带编译器指纹的 summary.txt），可直接喂给上一条。用 `PRAGMA compile_options` 自证能力（`sqlite3_compileoption_used` 是 C API，testfixture 无同名 TCL 命令）；只重编 `sqlite3.c` 不够——`ext/fts3/fts3_term.c` 在无 FTS3 时编成空对象，链接死在 `undefined reference to sqlite3Fts3InitTerm`。默认不列 FTS5（dcc -O2 编该 TU 峰值 6.8 GB 被 OOM 杀）与 SCANSTATUS（宏名是 `SQLITE_ENABLE_STMT_SCANSTATUS`）。宽能力下 163 个候选里 121 个开始真实执行（349 988 用例，全部一致），其余 42 个需要的是**相反**的能力（`!wal`/`!vtab`/`!crashtest`…）或 ICU |
 | `scripts/upstream/check_lua_suite_diff.sh` | Lua 5.5 官方 `all.lua` 三条路径（路径 A = `ltests` 内部断言构建，路径 B-full = stock `make linux` 产物跑全量，路径 B = 同一 stock 产物加 `-e "_U=true"` 用户模式）× dcc `-O0`…`-O3` vs gcc `-O$REF_LEVEL` 基线。除结构判据（rc、`final OK !!!`、`***** FILE` 个数硬相等、进度点宽带）外，还跑两条自证：**同一棵 gcc 树跑两遍归一化后必须相同**（证明噪声分类表完整），以及往基线里注入语义差异**必须逐个判红**（证明本脚本不恒绿） |
 | `scripts/upstream/check_sqlite_allfiles.sh` | 补 `quick.test` 失败名集合之外的**逐文件完整覆盖**：`test/*.test` 去掉 13 个 runner（all/quick/full/permutations/soak/…）后逐个**独立进程**跑完，gcc -O2 参照与 dcc 各档比「归一化结果行逐字相同 + `0 errors out of N tests` + N 相同 + rc=0」。gcc 自己失败/崩溃/超时/能力关闭的文件不判 dcc，但仍比失败名集合，dcc 多出的失败名或崩溃照判。结果行必须归一化：失败态是 `name...`（不带 Ok），个别性能用例把实测毫秒写进行内，`walsetlk*` 把 pid 写进名字（`...-1.3.(504266)`），`thread002` 多线程输出顺序不定，故还必须抹掉 `.(<digits>)` 并按名字排序；不归一化会把同一个通过记成差异。**结果行为空但汇总行仍写 `0 errors out of 1 tests` 的文件记 `NO-CAP` 而不算通过**（`ifcapable !xxx` 只调 `finish_test`，它自己算一条伪用例：首版脚本会把 174 个能力关闭的文件记成假绿）；空日志 + rc=0 的记 `NO-TESTS`，与「跑到一半崩了」的 `REF-INCOMPLETE` 分开。可疑项重跑一对复核；参照或 dcc 自身两遍不一致的记 `UNSTABLE`（`crash.test` 实测同一 gcc 连跑四次得到 900/927/900/885 条子用例），不误判。每文件独立超时，超时后按名字清理 fork 出来的子 testfixture；沿用同一把机器级锁与 `$SQ_RUN` 前置。读数：-O2 全树 1 183 个文件里 1 000 个真实执行（977 757 用例，998 一致 + 2 个两侧都不稳定），174 个 NO-CAP，9 个参照自身不干净（8 个没汇总行 + `zipfile` 在 gcc 下也失败 1 例）；-O3 同构 |

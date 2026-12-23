@@ -380,7 +380,7 @@ data = {
     "allow_missing": allow_missing == "1",
     "config_sha256": csha,
     "calibration_task_sum": int(calib) if calib.isdigit() else None,
-    "calibration_source": "docs/dcc-kernel-build-verify-report.md",
+    "calibration_source": "docs/reports/dcc-kernel-build-verify-report.md",
     "metric": "undeduplicated static frames via objdump -d --disassemble=<sym>",
     "sums": measured if is_meas else None,
     "diagnostic_partial_sums": measured,

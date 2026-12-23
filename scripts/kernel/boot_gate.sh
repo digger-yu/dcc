@@ -5,7 +5,7 @@
 #   cmdline: nokaslr debug_pagealloc=off sched_proxy_exec=0 kfence.sample_interval=0
 #   initramfs: **未压缩** cpio（避免把 gzip 解压路径的栈深算进门禁）
 #   判据: 到 "Run /init as init process"，且日志无 stack guard page / panic / oops。
-#   依据 docs/dcc-kernel-build-verify-report.md kselftest 命令行与
+#   依据 docs/reports/dcc-kernel-build-verify-report.md kselftest 命令行与
 #   更正（debug_pagealloc=off 是 gate 档必需项）。
 #
 # target 档（之后硬门）：
@@ -86,7 +86,7 @@ STRICT="${STRICT:-0}"
 # 里的普通函数（主线同样没有 noinstr），任何编译器拿到同样的
 # -fsanitize-coverage=trace-pc 都会给它插桩。内核源码树/`.config` 是冻结的
 # 共享资源，因此门禁只能跳过这个**调试自检 initcall**；与既有先例
-# （docs/dcc-kernel-build-verify-report.md：门禁保留
+# （docs/reports/dcc-kernel-build-verify-report.md：门禁保留
 # initcall_blacklist=init_trace_selftests）同类。
 # 判据本身不降低：仍要求日志出现 “Run /init as init process”，且无
 # stack guard page / panic / oops。内核树补齐注解后设

@@ -1,8 +1,8 @@
 # 下一步性能优化方案（基于 SQLite 产物级实测，2026-12-17）
 
 > 状态：方案（未落地）。事实来源是本机 `sqlite3.c` 3.54.1 的交叉 A/B 与 callgrind
-> 归因，命令可复制（§6）。姊妹文档：`docs/dcc-codegen-quality-gap.md`（根因与历轮实测，
-> 下称「质量文档」）、`docs/cross-block-regalloc-plan.md`（全局分配设计）。
+> 归因，命令可复制（§6）。姊妹文档：`docs/reports/dcc-codegen-quality-gap.md`（根因与历轮实测，
+> 下称「质量文档」）、`docs/design/cross-block-regalloc-plan.md`（全局分配设计）。
 >
 > **一句话结论**：当前 dcc 编译的 SQLite 比 gcc `-O2` 慢约 1.8×，差距**均匀覆盖所有
 > 测试项**（1.5–2.3×），不是单点热点；绝对热点是 `sqlite3VdbeExec`（动态指令 26.3%）。
@@ -145,7 +145,7 @@ t = −4.00 (df=4) ⇒ **统计显著**。
 
 ## 4. P2（立项调研）：为全局寄存器分配建 spill/版本/活性联合代价模型
 
-> **2026-12-17 调研结论**：详见 `docs/global-regalloc-cost-model-plan.md`。
+> **2026-12-17 调研结论**：详见 `docs/design/global-regalloc-cost-model-plan.md`。
 > 关键前置发现：当前 `MAX_DISPATCH_STRICT_IR_BLOCKS = 1024` 会把 VdbeExec
 > （2491 块）挡在严格路径外，`DCC_DISPATCH_STRUCT=1` 对 VdbeExec **无作用**；
 > §2.22 的「严格 opt-in 11 504 / 36.701 B / 9.59 s」实际是跳过严格构建后的默认
@@ -216,7 +216,7 @@ grep RHSWHY /tmp/perf-compare/rhs-why.log | head
 
 ## 7. 方向修订（2026-12-17，MIR 后端）
 
-> 状态更新：P0/P1/P2 已按 `docs/mir-backend-next-plan.md` §7 落地；SQLite `-O2`
+> 状态更新：P0/P1/P2 已按 `docs/design/mir-backend-next-plan.md` §7 落地；SQLite `-O2`
 > MIR 接受 2262/2400 函数（94.2% 静态，callgrind main 动态约 92.5%），
 > 四档 `--verify` 哈希与 legacy/gcc 基线一致。MIR 仍为 `DCC_MIR=1` opt-in，
 > P3 默认化另立门禁。

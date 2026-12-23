@@ -5,7 +5,7 @@
  * `libclang_rt.msan` 走的是「IR 层直接访问 shadow + `__msan_warning`」，而 dcc 的
  * 插桩发的是 `__msan_check_load_N` / `__msan_check_store_N` / `__msan_poison`。
  * 符号集不同，靠 `-fsanitize=memory` 让宿主 cc 自己找库是找不到的（见
- * `driver.rs::sanitizer_link_deps` 的 msan 分支与 docs/support_features.md）。
+ * `driver.rs::sanitizer_link_deps` 的 msan 分支与 docs/reference/support_features.md）。
  *
  * ABI（由 `src/sanitizer.rs` 发射，签名固定，改了要两边一起改）：
  *   void __msan_init(void);                        TU 入口调用一次

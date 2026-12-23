@@ -826,7 +826,7 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     //
     // 不做这一步就只能回到旧形状：`.o` 里 IFUNC 与实现体**同址**、全 `.o` 无 CPUID，
     // 于是链接期只能由内置链接器现场拼 CPUID 字节流，产物静默从动态降级为静态
-    // （docs/missing_features.md 的 IFUNC 行）。
+    // （docs/reference/missing_features.md 的 IFUNC 行）。
     // 展开后宿主 `cc`/`ld` 能原生处理该 `.o`，`driver.rs` 里那条改道分支因此不再需要。
     if matches!(cfg.target.arch, crate::cli::Arch::X86_64) {
         let mut expand_diags: Vec<Diagnostic> = Vec::new();

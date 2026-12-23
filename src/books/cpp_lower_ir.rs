@@ -94,7 +94,7 @@ fn d418_the_reverted_sema_experiment_left_no_trace() {
 /// recorded rather than being silently closed.
 #[test]
 fn d418_residual_households_are_documented() {
-    let ledger = include_str!("../../docs/cpp_native_gcc_ledger_local.md");
+    let ledger = include_str!("../../docs/reference/cpp_native_gcc_ledger_local.md");
     assert!(ledger.contains("- [x] 🟢 **D418**"), "D418 is closed against real g++ 15.3.0");
     // D142 and D141 were closed by the following rounds (d142_books.rs /
     // d141_books.rs).
@@ -108,7 +108,7 @@ fn d418_residual_households_are_documented() {
 
 // D531 book (src/books/cpp_lower_ir.rs): `*(A + k) op= v` used to read correctly but drop
 // the write. The root is **not** the array-to-pointer decay site (two earlier
-// experiments there were both reverted, see docs/cpp_native_gcc_ledger_local.md D531).
+// experiments there were both reverted, see docs/reference/cpp_native_gcc_ledger_local.md D531).
 //
 // Chain of custody, measured on `/root/dcc`'s x86_64 native backend:
 //   * HIR has no explicit [conv.array] node: `garr + 1` keeps the **array** type.

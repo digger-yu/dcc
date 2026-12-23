@@ -146,7 +146,7 @@ fn expr_id_is_a_bare_u32_handle() {
 
 #[test]
 fn program_owns_its_arena() {
-    // `docs/alloc-arena-interning-plan.md` §3.2：arena 归 Program owned，句柄只对产生它的 arena 有效。
+    // `docs/design/alloc-arena-interning-plan.md` §3.2：arena 归 Program owned，句柄只对产生它的 arena 有效。
     let mut p = super::Program {
         decls: Vec::new(),
         arena: crate::node_pool::NodePool::default(),

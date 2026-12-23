@@ -8,7 +8,7 @@
 > （最近一次全量 `cargo test --release`：lib 4071 通过 / 0 ignored，
 > integration 1882 通过 / 6 ignored）。
 >
-> 缺失特性与已知限制详见 `docs/missing_features.md`
+> 缺失特性与已知限制详见 `docs/reference/missing_features.md`
 
 ## 核心门禁
 
@@ -34,7 +34,7 @@
 
 | 特性 | 说明 |
 |------|------|
-| 线性扫描寄存器分配 (P12) | `-O3` 启用；SSA 层按活跃区间把局部变量绑定到物理寄存器家（callee-saved `POOL` 4 个：rbx/r12/r14/r15 + caller-saved 延伸池 r8/r9 默认开启），家经 `VarDecl::home` / `LocMap` 进入产物；候选号在 caller 边界走 persist/restore 窗口保护，寄存器耗尽时把活区间溢出到 `Location::Spill` 栈槽并在 def/use 点物化；asm clobber、嵌套函数、EH 已接入守护；DWARF 对有寄存器家的局部发 `DW_OP_regN`。设计文档见 `docs/p12-physreg-spill-design.md` |
+| 线性扫描寄存器分配 (P12) | `-O3` 启用；SSA 层按活跃区间把局部变量绑定到物理寄存器家（callee-saved `POOL` 4 个：rbx/r12/r14/r15 + caller-saved 延伸池 r8/r9 默认开启），家经 `VarDecl::home` / `LocMap` 进入产物；候选号在 caller 边界走 persist/restore 窗口保护，寄存器耗尽时把活区间溢出到 `Location::Spill` 栈槽并在 def/use 点物化；asm clobber、嵌套函数、EH 已接入守护；DWARF 对有寄存器家的局部发 `DW_OP_regN`。设计文档见 `docs/architecture/p12-physreg-spill-design.md` |
 | UBSAN IR 层插桩 (P12b) | `-O3` 启用; 在优化后的 SSA IR 上扫描可能 UB 的指令 (除法/取余/移位/有符号加减乘/取反), 插入 `__dcc_ubsan_*` guard; 与 AST 层 sanitizer 互补: AST 层在 SSA 构造前插桩, 优化可能消除检查; IR 层在优化后插桩, 能捕获优化新建的操作; 编译期已知安全的操作 (如除以非零常量) 跳过插桩; guard 作为 pass hint 在 SSA→AST 重建时自动过滤 |
 | AST-GVN 循环头作废 | `-O2` 的 `ast_gvn`（`src/ast_gvn.rs`）在改写 `while`/`for` 条件**之前**先按循环体（含 `for` 的 step）里的写把「可用表达式表 + 拷贝表」作废：条件每轮重求值，体内被写的名字在第二轮起不再等于循环开始时的值。旧实现把 `copies[b] = a` 带进 `while (b)` 改成 `while (a)`，而 `a`/`b` 在体内各自改写 ⇒ 计数变量归零后条件仍读另一个变量，形成死循环（实测 `lib/raid6/mktables` 空转 15 小时，`gfpow()` 的 `gfmul(a, a)` 内联后两个形参来自同一实参）；同一族洞也堵了 `switch`/`goto`/标签/`asm goto`/C++ `invoke` 等未建模语句（旧 `_ => {}` 让表原样穿过，现整表作废）。报障开关 `DCC_GVN_LOOPTRACE=1` 把「旧实现会改错」的循环头打到 stderr。回归用例 `tests/fixtures/opt/gvn_loop_header_copy.c`（集成测试 `gvn_loop_header_copy_stays_out_of_loop_condition`，-O0/-O2/-O3 均应有限步退出且 GF 自校验通过） |
 | `do{…}while(0)` 常量拍平 | `-O1` 起的 `fold_branches_stmt` 在 `Stmt::Do` 的条件折成常量 0 时把循环**拍平成块**（与 `while`/`for` 同一判据：条件里无未解析的 `__builtin_constant_p`、被丢的臂里没有仍被引用的活标号），并把块内 `break`/`continue` 改写成 `goto __inl<N>__doend`（合成标号走 `is_inliner_label` 豁免）。内核的 `WRITE_ONCE`/`KUNIT_BASE_BINARY_ASSERTION`/`kvm_cpu_cap_init` 全用 `do{}while(0)` 包，不拍平每个宏留 3 条死回跳（`mov $0,%eax; test %eax,%eax; jne <自身>`），开了 `-fsanitize-coverage=trace-cmp` 后每条比较再多一次 `__sanitizer_cov_trace_cmp4` 调用。语义判据：`do{ … }while(0)` 里的 `break`/`continue`（含嵌套循环里的）落到正确位置（最小夹具三档对拍）；内核侧 `lib/tests/overflow_kunit.o` 的 `mini_same_type` 1825 → 1377 字节 |
@@ -77,7 +77,7 @@
 
 CLI 矩阵：`-fprofile-generate[=dir]` / `-fprofile-use=file` / `-fauto-profile=file` / `-flbr-profile=file` / `-ftest-coverage` / `-fprofile-arcs` / `-ftopdownmetrics` / `-fmemory-profile` / `-fopenmp` / `-fcuda` / `-fhip` / `-fopenmp-targets=triple,...` / `--offload-arch=triple`。
 
-详见 `docs/profiling.md`。
+详见 `docs/guides/profiling.md`。
 
 ## 预处理与宏
 

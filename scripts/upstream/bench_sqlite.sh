@@ -3,8 +3,8 @@ export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/upstream/bench_sqlite.sh — SQLite amalgamation 的 gcc vs dcc 基准（编译期 + 运行时）
 #
 # 这是 SQLite 侧**唯一**的基准脚本，两份报告共用它的输出：
-#   * 编译期中位数 / 峰值 RSS → `docs/dcc-gcc-bench-report.md` 第 7 节（`make bench-report` 渲染）
-#   * 运行时 speedtest1 墙钟 / Verification Hash → `docs/dcc-sqlite-build-verify-report.md` 第 5 节
+#   * 编译期中位数 / 峰值 RSS → `docs/reports/dcc-gcc-bench-report.md` 第 7 节（`make bench-report` 渲染）
+#   * 运行时 speedtest1 墙钟 / Verification Hash → `docs/reports/dcc-sqlite-build-verify-report.md` 第 5 节
 #
 # 三个相位，8 配置（gcc/dcc × O0..O3）交错轮转取中位数：
 #   1. 编译期: `sqlite3.c + shell.c` 单命令直编，记墙钟与峰值 RSS。

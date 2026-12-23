@@ -2,11 +2,11 @@
 
 > 状态：v2（2026-12-01）。v1 经三位审查（事实核验 / 类型系统 / 分配器）后修订：
 > **尺寸归因错、P1 目标虚高、P3 工作量低估**三处已改，详见 §1.6。
-> 需求来源：`docs/dcc-kernel-build-verify-report.md` §8.23.7——两项分配器 KPI 未达标，
+> 需求来源：`docs/reports/dcc-kernel-build-verify-report.md` §8.23.7——两项分配器 KPI 未达标，
 > "none can be closed by re-running: they need an allocation-strategy change
 > (arena + interning), a cross-block register allocator"。KPI 见该报告 §8.23.4
 > （`malloc` family ≤18%，clone+drop ≤5%）。
-> 姊妹文档：`docs/cross-block-regalloc-plan.md`（v2，同批修订）。
+> 姊妹文档：`docs/design/cross-block-regalloc-plan.md`（v2，同批修订）。
 
 ---
 
@@ -131,7 +131,7 @@ clone 的 self 时间与**单次拷贝字节数**成正比：`BlockItem` 704 B �
 
 审查同时纠正了 v1 的 14 处行号/符号引用（`symbol.rs`、`tokens.rs`、`node_pool.rs`、
 `reporting.rs`→`diagnostics.rs`、`location.rs`、`home_overrides` 落点等），已并入 §1.4 与本篇各处。
-**v2 复审另核对了 7 个脚本、6 个环境变量、`docs/p12-physreg-spill-design.md` 的存在性，
+**v2 复审另核对了 7 个脚本、6 个环境变量、`docs/architecture/p12-physreg-spill-design.md` 的存在性，
 全部命中**（`dcc_alloc_count.sh`/`opt_equivalence.sh`/`reproducible_output.sh`/
 `rex_hygiene.sh`/`frame_baseline.sh`/`frame_hist.sh`/`perf_baseline.sh`
 均存在；`DCC_EXT_POOL`@`regalloc.rs:135`、`DCC_AUTO_HOME`@`functions.rs:367`（默认 0 关闭）、
@@ -226,7 +226,7 @@ AST 以**所有权**流转，且至少三处跨线程/跨阶段共享：
 
 ### 3.4 提交纪律
 
-每阶段一个 PR：改动、开关、判据读数、`docs/performance.md` 份额表更新、
+每阶段一个 PR：改动、开关、判据读数、`docs/reference/performance.md` 份额表更新、
 失败形态登记（§7）。**尺寸探针必须入库**（P0），否则下一轮无法审计"数字从哪来"。
 
 ---
@@ -993,7 +993,7 @@ clone+drop **7.86%**——离 ≤18% / ≤5% 差得很远。同时，同一个 T
    `fs/open.i` 从 4.1 s 抬到 11.5 s；在定位之前，任何「份额降了」的读数都不可信。
 2. P5 的 AST 接线（`ExprId`/`Sym` 进 `Expr`）——现在的读数是它的**起点**，
    不再用残样数字做基线。
-3. 份额回填 `docs/performance.md` 第 9 节（已按本轮读数更正）。
+3. 份额回填 `docs/reference/performance.md` 第 9 节（已按本轮读数更正）。
 4. 最后再跑 `perf_baseline.sh --check`（R=15，约 37 分钟）；它现在会以
    「墙钟 ×2.78」判 FAIL，那是真退化、不是夹具问题。
 5. 二进制必须**未 strip**（`CARGO_PROFILE_RELEASE_STRIP=none`；`Cargo.toml` 里
@@ -1300,11 +1300,11 @@ memory.i -O0 ×1.000、dev.i -O0 ×0.999、dev.i -O1 ×0.991；RSS 也是 18/18 
 
 ## 9. 与其他文档的关系
 
-- `docs/performance.md`：§1.3 与 §1.5 的数字出自此文与报告 §8.23.4；P1/P2 完成后回填份额表。
-- `docs/dcc-kernel-build-verify-report.md` §8.23.7：需求原话（arena + interning）。
-- `docs/cross-block-regalloc-plan.md`（v2）：共用 P4；该文 §4.4 的"段名不用 `format!`"
+- `docs/reference/performance.md`：§1.3 与 §1.5 的数字出自此文与报告 §8.23.4；P1/P2 完成后回填份额表。
+- `docs/reports/dcc-kernel-build-verify-report.md` §8.23.7：需求原话（arena + interning）。
+- `docs/design/cross-block-regalloc-plan.md`（v2）：共用 P4；该文 §4.4 的"段名不用 `format!`"
   与本方案 §4 P2 第 6 条是同一条规则。
-- `docs/p12-physreg-spill-design.md`：spill 槽与 `LocMap` 所有权边界，本方案不改。
+- `docs/architecture/p12-physreg-spill-design.md`：spill 槽与 `LocMap` 所有权边界，本方案不改。
 
 ---
 

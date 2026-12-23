@@ -1778,7 +1778,7 @@ fn run_ssa_passes(
                         // 内联进使用点（把一次「读变量」推迟到别的局部之后）⇒ 重建后
                         // 的 AST 上两个局部可能真的同时活着，而号已经共用。撞号时把
                         // 更冷的那个退回栈槽（撤掉它的家）—— 少绑一个只是少一点收益，
-                        // 撞号则是静默错值。口径见 `docs/p12-physreg-spill-design.md` §5。
+                        // 撞号则是静默错值。口径见 `docs/architecture/p12-physreg-spill-design.md` §5。
                         let _s = crate::pass_probe::span("run_ssa_passes#ast_live_recheck");
                         crate::ssa::regalloc::revoke_ast_live_conflicts(&mut ssa, &mut plan, body);
                         crate::ssa::regalloc::deliver(

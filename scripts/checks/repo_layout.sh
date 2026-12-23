@@ -8,6 +8,8 @@
 #   4. tests/ 顶层 cargo target 只允许 8 个白名单文件。
 #   5. scripts/ 顶层只允许 README.md 与约定领域目录。
 #   6. scripts/README.md 必须索引 scripts/ 下全部文件（baselines 原始数据除外）。
+#   7. docs/ 顶层只允许 README.md 与约定领域目录；docs/README.md 必须索引全部
+#      文档；docs 内相对 .md 链接与仓库内 docs/ 引用必须指向存在的文件。
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -80,6 +82,48 @@ if [ -f scripts/README.md ]; then
 else
     err "缺少 scripts/README.md"
 fi
+
+# 7. docs/ layout, index, and link integrity
+while IFS= read -r f; do
+    case "${f#docs/}" in
+        README.md|architecture|guides|reference|design|reports) ;;
+        *) err "docs/ 顶层出现未归位条目: $f" ;;
+    esac
+done < <(find docs -mindepth 1 -maxdepth 1 | sort)
+
+if [ -f docs/README.md ]; then
+    while IFS= read -r f; do
+        grep -qF -- "$f" docs/README.md || err "docs/README.md 未索引: $f"
+    done < <(find docs -type f -name '*.md' ! -path 'docs/README.md' | sort)
+else
+    err "缺少 docs/README.md"
+fi
+
+while IFS= read -r f; do
+    while IFS= read -r link; do
+        case "$link" in
+            http://*|https://*|mailto:*|\#*) continue ;;
+            *.md) ;;
+            *) continue ;;
+        esac
+        target="${link%%#*}"
+        [ -z "$target" ] && continue
+        case "$target" in
+            /*) resolved="$target" ;;
+            *) resolved="$(dirname "$f")/$target" ;;
+        esac
+        [ -f "$resolved" ] || err "docs 内链接失效: $f -> $link"
+    done < <(grep -oE '\]\([^)]+\)' "$f" | sed -E 's/^\]\(//; s/\)$//' | sort -u)
+done < <(find docs -type f -name '*.md' | sort)
+
+while IFS= read -r ref; do
+    [ -z "$ref" ] && continue
+    # 已下线的历史文档在说明文字中被提及，不要求存在。
+    case "$ref" in
+        docs/cpp_test_naming_unification_plan.md) continue ;;
+    esac
+    [ -f "$ref" ] || err "引用了不存在的文档路径: $ref"
+done < <(git grep -h -o -E 'docs/[A-Za-z0-9_./-]+\.md' -- . ':!docs/**' 2>/dev/null | sort -u)
 
 if [ "$fail" -ne 0 ]; then
     echo "repo_layout: FAIL" >&2

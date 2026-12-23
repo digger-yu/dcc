@@ -3,7 +3,7 @@
 > 最后更新：2026-12-01 — 基于当前源码、测试与脚本审计
 > （2026-12-01 新增「C / C++ 标准符合性缺口」一节，对照宿主 gcc 15.3）
 >
-> 已支持特性详见 `docs/support_features.md`。本文件只记录仍不支持、
+> 已支持特性详见 `docs/reference/support_features.md`。本文件只记录仍不支持、
 > 明确降级、仍为 stub/no-op，或缺少测试契约的项目。
 
 ## 后端 codegen 限制
@@ -33,7 +33,7 @@
 ## C / C++ 标准符合性缺口（对照 GCC 15.3）
 
 > 本节只回答一件事：**标准文本里的哪些东西 dcc 还没有**。平台、链接、自举类缺口见本文件
-> 其余小节；已支持项见 `docs/c_standard.md` 与 `docs/support_features.md`。
+> 其余小节；已支持项见 `docs/reference/c_standard.md` 与 `docs/reference/support_features.md`。
 > 状态取自源码与 `tests/skip/` 基线，不取自计划文档；每条都给复核入口。
 
 ### 全局差异：`-std` 不做逐条语法门禁
@@ -54,7 +54,7 @@ C99/C11 语法，`-std=c99` 仍接受 C23 语法 —— gcc 会逐条拒。**这
 | `_BitInt(N)` 位精确 | 值模型按宽度映射到 8/16/32/64 位宿主类型。**x86_64 已在四条转换边界做 N 位截断/回绕**（初值/赋值/强制转换/实参返回，`gen_bitint_truncate`）；仍缺：中间运算用承载宽度（`_BitInt(7) 100+100` 提前回绕）、`__builtin_*_overflow` 按宿主宽度、C2Y N3747 的结果精度传播、>64 位、非 x86_64 后端 | `src/codegen/x86_64/emit/expr/int_ops.rs` 的 `gen_bitint_truncate`；`tests` 的 `bitint_narrow_wraparound_is_bit_precise`；`tests/skip/gcc_dg_skip.txt` 的 `bitint-*.c` |
 | `constexpr` 的求值强制 | 已强制（`E0011`）。本轮补齐两处：聚合初值逐元素检查（旧实现把整个 `InitList` 丢给 `eval_full`，全常量的结构体/数组初值被**误拒**）、指针初值只许空指针（`'constexpr' pointer initializer is not null`）。仍宽松：`constexpr` 函数按 `inline` + `always_inline` 处理，而 gcc 直接报错 | `src/frontend/parser/` 的 `constexpr_init_violation` |
 | `_Decimal32/64/128` | 无 DFP：拼写映射到 `float`/`double`/`long double`；riscv64/arm 解析期即 `E1193` | `src/frontend/parser/` 的 `KwDecimal*` 分支与 `d980_spelling_in_scope` |
-| `_Float16` 真实表示 | 退化成 `float`（`sizeof` 为 4） | `docs/c_standard.md` |
+| `_Float16` 真实表示 | 退化成 `float`（`sizeof` 为 4） | `docs/reference/c_standard.md` |
 | `_Float128x` | 一律拒（与 gcc 15.3 默认钩子的行为对齐，因为默认钩子也交不出该类型） | `src/frontend/parser/` 的 `d980_spelling_in_scope` |
 | `[[attributes]]` | 标准 7 枚全有语义（deprecated/fallthrough/nodiscard/maybe_unused/noreturn/unsequenced/reproducible），一条 `[[a, b]]` 按顶层逗号逐条生效；`[[gnu::…]]` 命名空间映射到 `__attribute__` 同一批字段，`[[using gnu: …]]` 也认；无命名空间的未知属性交 `W0505`（同 gcc `-Wattributes` 的 warning 定位）。GNU 名字中带复杂参数的一小撮（`format`/`alloc_size`/`target_clones`…）静默接受不改语义 | `src/frontend/parser/` 的 `parse_std_attributes` / `apply_gnu_std_attribute` |
 | GCC 15 专有 `hardbool` 属性 | 未支持，14 个 torture 用例整族跳过。**不是「加个属性」级别的活**：需要 `Type` 携带 (falseval, trueval) 位模式、转换时归一化到这两个值、比较/位域/SysV 传参按该表示走 ABI，且宿主只有 gcc 13（不认 `hardbool`）做不了逐值对拍 | `tests/skip/gcc_dg_skip.txt` |
@@ -80,7 +80,7 @@ C++26）。C++98/03 见上文「全局差异」。
 | C++20 concepts | 约束求值只覆盖 `sizeof(T)<=N` / `same_as` / `derived_from` 一类，非完整约束求解 |
 | C++23 | 多下标、`<expected>`、`<flat_map>`、`<print>` 已有；缺 `<stacktrace>`、`<mdspan>`、`<generator>`、`import std` |
 
-**核心语义缺口**（比缺头文件更致命；来源是 `docs/cpp_native_gcc_ledger_local.md` 的 288 条 ⚪，
+**核心语义缺口**（比缺头文件更致命；来源是 `docs/reference/cpp_native_gcc_ledger_local.md` 的 288 条 ⚪，
 这里只摘影响面最大的）：
 
 1. 重载解析不完整：构造决议的宽容档只比元数、不问形参类型；braced 临时一条可行性都不问；
@@ -105,7 +105,7 @@ C++26）。C++98/03 见上文「全局差异」。
 
 ```bash
 cat tests/skip/gcc_dg_skip.txt                              # C：gcc dg 已知缺口
-grep -c '^- \[ \] ⚪' docs/cpp_native_gcc_ledger_local.md    # C++：账本未支持项条数
+grep -c '^- \[ \] ⚪' docs/reference/cpp_native_gcc_ledger_local.md    # C++：账本未支持项条数
 sed -n '/fn level(/,/^    }/p' src/cpp/feature_matrix.rs      # C++：能力矩阵真源
 sed -n '2589,2640p' src/session/cli/                               # -std 映射（含 c++98/c2y 折档）
 ```

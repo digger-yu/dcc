@@ -869,7 +869,7 @@ pub struct Codegen {
     pub tls_var_models: HashMap<String, String>,
     pub func_alignments: HashMap<String, usize>,
     // 寄存器占用真源：池定义 + 两个位图 + 钉住集合，全在 `RegBank` 里
-    // 见 `abi/regbank.rs` 头注释与 docs/p12-physreg-spill-design.md。
+    // 见 `abi/regbank.rs` 头注释与 docs/architecture/p12-physreg-spill-design.md。
     // 旧的 `callee_saved_pool` / `reg_allocated` / `callee_saved_used` 三个裸字段
     // 已收进本类型：位图仍是内部表示，但外部只能经查询方法读，写路径只剩
     // `claim`/`alloc_temp`/`release`/`reset` 四条。

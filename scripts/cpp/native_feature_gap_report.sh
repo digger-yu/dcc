@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Step 0 — 把"现状"变成可重跑的事实 (C++ native 缺口报告的第一步；
-# 结论见 docs/cpp_native_gcc_ledger_local.md)。
+# 结论见 docs/reference/cpp_native_gcc_ledger_local.md)。
 #
 # 这个脚本做三件事, 顺序固定:
 #   1. 先构建再探测: 默认 `nice -n 10 cargo build --release -j2`, 并校验 target/release/dcc

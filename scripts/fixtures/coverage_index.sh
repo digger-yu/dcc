@@ -2,7 +2,7 @@
 export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # scripts/fixtures/coverage_index.sh — 测试覆盖索引全量生成器（L-C 的核心）
 #
-# 权威规格: docs/test_coverage.md（本文的结构 / 索引的维护契约 / 主题划分口径 /
+# 权威规格: docs/reference/test_coverage.md（本文的结构 / 索引的维护契约 / 主题划分口径 /
 #           判据与 Tier 口径 / C++ ABI 五主题）+ tests/README.md （主题子文件规则）
 #           + tests/fixtures/README.md（fixture 引用面）
 # 依赖: 仅 bash + coreutils + awk/sed/grep/find —— 不使用 python/perl/ruby/jq
@@ -14,7 +14,7 @@ export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 #   tests/common/harness/*.rs     harness 子模块（elf / cpp_frontend / driver_cli / probe）
 #   tests/fixtures/               磁盘真值（fixture 解析与存在性）
 # 输出:
-#   只重写 docs/test_coverage.md 中
+#   只重写 docs/reference/test_coverage.md 中
 #     <!-- BEGIN GENERATED --> ... <!-- END GENERATED -->
 #   包裹的区域；区间外的人工校订内容一字不改（落盘前用哈希双向核对）。
 #   全部内容由代码 + 磁盘真值推导、不含时间戳，因此重复执行字节级幂等。
@@ -161,7 +161,7 @@ export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 set -o pipefail
 export LC_ALL=C
 
-DOC="docs/test_coverage.md"
+DOC="docs/reference/test_coverage.md"
 BEGIN_MARK='<!-- BEGIN GENERATED -->'
 END_MARK='<!-- END GENERATED -->'
 FAILS=0

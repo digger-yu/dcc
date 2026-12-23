@@ -83,7 +83,7 @@ fn d141_the_new_arm_reuses_the_d405_single_sources() {
 /// still-red households stay red.
 #[test]
 fn d141_ledger_residual_is_documented() {
-    let ledger = include_str!("../../docs/cpp_native_gcc_ledger_local.md");
+    let ledger = include_str!("../../docs/reference/cpp_native_gcc_ledger_local.md");
     assert!(ledger.contains("- [x] 🟢 **D141**"), "D141 is closed against real g++ 15.3.0");
     assert!(
         ledger.contains("Outer{Inner{{1,2,3}}}") && ledger.contains("-103 114 86"),

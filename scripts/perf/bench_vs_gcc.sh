@@ -20,7 +20,7 @@ export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 #   PIN_CPU=2 ROUNDS=20 bash scripts/perf/bench_vs_gcc.sh
 #   TM_DIR=/path/to/turing_machine bash scripts/perf/bench_vs_gcc.sh
 # 产出: bench-results/ (metadata.txt, configs.tsv, runtime_summary.tsv, ...)
-#       渲染件由 bench_report.sh 写到 docs/dcc-gcc-bench-report.md
+#       渲染件由 bench_report.sh 写到 docs/reports/dcc-gcc-bench-report.md
 set -o pipefail
 
 REPO=${DCC_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}

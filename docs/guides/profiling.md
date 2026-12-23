@@ -77,7 +77,7 @@ n_vp         : u32 LE         含 value profile 的站点数
 vp[]         :                n_vp × {
    site_idx : u32 LE
    n_targets: u32 LE
-   targets[]: { name_len u32, name UTF-8, count u64 }
+   targets[]: ../{ name_len u32, name UTF-8, count u64 }
 }
 n_counters   : u32 LE         M
 counter[]    : u64 LE         M
@@ -387,11 +387,11 @@ dealloc <frames...> = <count>
 magic    : "MEMPROFD" 8 bytes
 version  : u32 LE (1)
 n_allocs : u32 LE
-alloc[]  : n_frames(u32) frames[](len(u32)+bytes) count(u64) bytes(u64)
+alloc[]  : n_frames(u32) frames[](../len(u32)+bytes) count(u64) bytes(u64)
 n_life   : u32 LE
 life[]   : alloc_frames(...) dealloc_frames(...) bytes(u64)
 n_deallocs: u32 LE
-dealloc[]: n_frames(u32) frames(...) count(u64)
+dealloc[]: ../n_frames(u32) frames(...) count(u64)
 ```
 
 `read(path)` 自动检测文本/二进制格式 (检查 "MEMPROFD" magic)。文本头
@@ -558,7 +558,7 @@ pub struct OffloadEntry {
 
 ```
 magic 8B "DCC_OFFL" | version u8 = 1 | n_entries u16 |
-entries[]: kind u8 | func u16+bytes | file u16+bytes |
+entries[]: ../kind u8 | func u16+bytes | file u16+bytes |
            line u32 | col u32 | triple u16+bytes |
            has_arch u8 | arch u16+bytes (has_arch=1 时)
 ```
@@ -715,9 +715,9 @@ runtime dispatch / topdown sum / offload json roundtrip。
 
 ## 10. 相关文档
 
-* `docs/roadmap.md` — 里程碑 M0–M19
-* `docs/architecture.md` — 整体架构
-* `docs/performance.md` — 性能模型 + 加速来源
-* `docs/missing_features.md` — 缺失特性与已知限制
-* `docs/support_features.md` — 已支持特性清单
+* `docs/reference/roadmap.md` — 里程碑 M0–M19
+* `docs/architecture/architecture.md` — 整体架构
+* `docs/reference/performance.md` — 性能模型 + 加速来源
+* `docs/reference/missing_features.md` — 缺失特性与已知限制
+* `docs/reference/support_features.md` — 已支持特性清单
 * `src/profile/mod.rs` — `ProfileConfig` 定义

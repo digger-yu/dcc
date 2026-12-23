@@ -4535,7 +4535,7 @@ fn asm_text_call_keeps_static_func_source_name_at_all_levels() {
 ///   * 警告不得改变产物，也不得让编译失败（两侧同一份源都 rc=0，且都能跑对）。
 ///
 /// 这条判据之前不存在：修之前 dcc 对同一个构造零诊断，也就是「寄存器跨不过调用」这件事
-/// 只有编译器知道（`docs/p12-physreg-spill-design.md`）。
+/// 只有编译器知道（`docs/architecture/p12-physreg-spill-design.md`）。
 #[test]
 #[cfg(unix)]
 fn global_register_binding_on_call_clobbered_reg_warns_like_gcc() {

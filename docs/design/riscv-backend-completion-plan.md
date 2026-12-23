@@ -52,10 +52,10 @@
 ```
 FeatureSet（src/codegen/shared/features.rs）
    == 探针实测（scripts/checks/backend_features.sh，读 ELF 节名/符号/UND/文本）
-   == 文档（docs/backend_feature_matrix.md 的 GENERATED 块）
+   == 文档（docs/reference/backend_feature_matrix.md 的 GENERATED 块）
 ```
 
-CI 由 `consistency.yml:151-199` 强制：`--check docs/backend_feature_matrix.md` 不一致即 `rc=1` 判红；`rc=3`（产物不可解析）由下一步单独判红。**本方案新增的每一项能力，都必须同时给出探针判据、`FeatureSet` 变更与矩阵行**，否则不予落地（否则就是把"计划"写成"已支持"）。
+CI 由 `consistency.yml:151-199` 强制：`--check docs/reference/backend_feature_matrix.md` 不一致即 `rc=1` 判红；`rc=3`（产物不可解析）由下一步单独判红。**本方案新增的每一项能力，都必须同时给出探针判据、`FeatureSet` 变更与矩阵行**，否则不予落地（否则就是把"计划"写成"已支持"）。
 
 ### 1.2 现状实测（riscv64）
 
@@ -122,7 +122,7 @@ CI 由 `consistency.yml:151-199` 强制：`--check docs/backend_feature_matrix.m
 ### P0-4 间接调用未实现，且静默生成对 `unknown` 的 `jal`
 
 - **现状证据**：`emit/expr/call.rs:1-14,193-275`：`callee` 不是 `ExprKind::Local` 时 `callee_final = "unknown"`，随后 `emit_jal_to("unknown")` 会造一个名为 `unknown` 的 UND 符号并 `jal` 过去；不报错、不诊断。
-- **期望语义**：`(*fp)(a)`、`tbl[i](x)`、结构体成员函数指针、`__attribute__((ifunc))` 之外的一切间接调用都应以 `jalr ra, rs, 0` 形式调用求值后的地址，不得产生符号引用。
+- **期望语义**：`(*fp)(a)`、`tbl[i](../x)`、结构体成员函数指针、`__attribute__((ifunc))` 之外的一切间接调用都应以 `jalr ra, rs, 0` 形式调用求值后的地址，不得产生符号引用。
 - **改造点**：`gen_call` 分支化：`Local` → 直接调用（CALL_PLT）；其它 → 先求值到临时寄存器（a 系列 + 栈槽），再 `jalr`；返回值/参数传递路径不变。同时 `emit_jalr` 需要从"只有 `ret`"扩展成通用三操作数形式。
 - **验收判据**：`tests/fixtures/probe/indirect_call.c`（函数指针、函数指针数组、结构体成员）编出后 `readelf -s` 不含 `unknown`；QEMU 运行输出正确；`objdump -d` 含 `jalr`。
 - **回归面**：直接调用的重定位类型（§7 的 CALL vs CALL_PLT）；`sret` 函数经指针调用；变参函数经指针调用。
@@ -853,7 +853,7 @@ riscv32 一旦 `has_backend()=true`：
 
 1. `consistency.yml:190-199` 会要求 riscv32 的 `-c` 产物可被宿主 binutils 解析；
 2. `registry_backend_list_is_consistent` 要求 `backend_for(RiscV32)` 存在；
-3. 探针脚本的 `map_triple` 与 `docs/backend_feature_matrix.md` 的 riscv32 列必须同步；
+3. 探针脚本的 `map_triple` 与 `docs/reference/backend_feature_matrix.md` 的 riscv32 列必须同步；
 4. `scripts/checks/reproducible_output.sh` 的 `ARCHES`、`torture_test.sh` 的 triple 映射酌情加入。
 
 因此 §9 的 PR 必须是"注册 + 探针 + 矩阵 + ARCHES"四件套，不允许只开注册。
@@ -900,7 +900,7 @@ riscv32 一旦 `has_backend()=true`：
 | `scripts/checks/asm_text_parity.sh` | `ARCHES` 加 `riscv64`（解除 `:53-57` 的收窄） |
 | `scripts/checks/reproducible_output.sh` | 加入 rv64 的 `-c` 产物 sha256 基线；riscv32 注册后同步 |
 | `scripts/upstream/torture_test.sh` | 接 riscv64/riscv32 的交叉链接 + QEMU 运行 |
-| `docs/backend_feature_matrix.md` | 新增/升级的能力行；GENERATED 块由脚本重生，**禁止手改** |
+| `docs/reference/backend_feature_matrix.md` | 新增/升级的能力行；GENERATED 块由脚本重生，**禁止手改** |
 | `consistency.yml` | 交叉 binutils 装齐（`riscv64-linux-gnu-*`、`qemu-user`）；缺依赖即失败，不空跑 |
 
 ### 10.3 并发与资源纪律（必须写进脚本）
@@ -1026,7 +1026,7 @@ qemu-system-riscv64 -machine virt -bios none -kernel a.elf -nographic
 ./target/release/dcc --target riscv64-unknown-linux-gnu --dump-ir-coverage
 
 # 门禁
-bash scripts/checks/backend_features.sh --dcc ./target/release/dcc --check docs/backend_feature_matrix.md
+bash scripts/checks/backend_features.sh --dcc ./target/release/dcc --check docs/reference/backend_feature_matrix.md
 bash scripts/checks/asm_text_parity.sh --arch riscv64
 bash scripts/upstream/torture_test.sh --arch riscv64
 ```
