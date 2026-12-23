@@ -108,7 +108,7 @@ struct BodyFacts {
 /// 同样成立，但源码局部的**答案随档位变**：`int x = 1; __builtin_constant_p(x)`
 /// 在 gcc 里 -O0 答 0、-O1 以上答 1（`execute/builtin-constant.c` 就押在这条上）。
 /// 本仓跟 GCC 对齐，`tests/fixtures/c/constp.c` 与 `mem_forward.c` 用 `__OPTIMIZE__`
-/// 分别断言两端，因此 `scripts/check_opt_equivalence.sh` 看到的仍是档位无关的行为。
+/// 分别断言两端，因此 `scripts/checks/opt_equivalence.sh` 看到的仍是档位无关的行为。
 /// 内联临时量不在此列：它根本不是源码里的对象，而是「调用点那个实参」的副本，
 /// gcc 对它的答案恒为 1（内核 `BUILD_BUG_ON` 族就靠这一点折掉）。
 fn is_inline_generated(name: &str) -> bool {

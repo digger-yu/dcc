@@ -1,13 +1,13 @@
 # va_arg 跨 TU（2 文件）gcc 差分用例
 
 这里的用例必须是 **callee.c + caller.c 两个翻译单元分别用 gcc / dcc 编译后混合
-链接**才能判定，所以不能放进 `../va_arg/`（那里由 `dcc_gcc_diff.sh *.c` 单文件
+链接**才能判定，所以不能放进 `../va_arg/`（那里由 `gcc_diff.sh *.c` 单文件
 全量扫，也进不了 `include_str!` 型 cargo 夹具）。
 
 跑法：
 
 ```sh
-scripts/dcc_gcc_diff.sh --mix <name>_callee.c <name>_caller.c
+scripts/checks/gcc_diff.sh --mix <name>_callee.c <name>_caller.c
 ```
 
 四组前缀均已注册为常驻用例（`tests/integration/c_abi_vararg.rs` 里的

@@ -26,12 +26,13 @@ pub(crate) use elf::*;
 #[allow(unused_imports)]
 pub(crate) use probe::*;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::ops::{Deref, DerefMut};
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Clone, Copy, Default)]
@@ -192,7 +193,7 @@ pub(crate) fn temp_tag() -> String {
 ///
 /// 集成用例的夹具零第三方文件：不读宿主的 `/usr/src` 或任何发行版内核头，
 /// 换一台机器 clone 下来跑 `cargo test`，输入与断言完全一致。真实内核头的
-/// 覆盖由 `scripts/kernel_full_check.sh` 的全树构建负责。
+/// 覆盖由 `scripts/kernel/full_check.sh` 的全树构建负责。
 pub(crate) fn write_kernel_style_headers(root: &std::path::Path) {
     fs::create_dir_all(root.join("include/linux")).expect("mkdir include/linux");
     fs::create_dir_all(root.join("include/asm-generic")).expect("mkdir include/asm-generic");
@@ -1090,7 +1091,7 @@ pub(crate) fn host_link_cpp_object_and_run_capture(
 /// `dccpp_string_*`, 只经宿主 g++ 链接会留 undefined reference.
 /// 运行时必须用 **C 编译器** 预编: 把 `.c` 直接丢给 g++ 会按 C++ mangling
 /// `dccpp_*`, 反而自造 undefined reference (与
-/// `tests/cpp_abi_gcc_cross_check.rs` / `scripts/cpp_abi_gcc_cross_check.sh` 同一理由).
+/// `tests/cpp_abi_gcc_cross_check.rs` / `scripts/cpp/abi_gcc_cross_check.sh` 同一理由).
 #[allow(dead_code)]
 pub(crate) fn host_link_cpp_object_and_run_capture_with_runtime(
     name: &str,
@@ -1658,7 +1659,7 @@ pub(crate) fn path_decision_in(stderr: &[u8]) -> &'static str {
 // 以下助手由 `tests/integration/*.rs` 上移（主题子文件里 `^fn` 数必须 ==
 // `#[test]` 数 —— 被多条用例共用的助手不属于主题文件）。函数体逐字保持原语义，
 // 只把可见性收敛成 `pub(crate)`、并把原先依赖壳 `use std::env` 的写法改成全路径。
-// 每个助手的判据类别登记在 `scripts/gen_coverage_index.sh` 头部的推断表里。
+// 每个助手的判据类别登记在 `scripts/fixtures/coverage_index.sh` 头部的推断表里。
 
 /// 取某个函数的 asm 函数体（从 `<name>:` 到下一个行首标签或伪指令行）。
 ///
@@ -2025,7 +2026,7 @@ pub(crate) fn dcc_asm_with_pipe(name: &str, src: &str, ssa_off: Option<&str>) ->
 
 // 发射形态断言：问「发射层到底发了哪条指令」时的公共入口
 //
-// 为什么用 `-S` 文本而不是 objdump：这是**同一个编码器**的记录，`check_asm_text_parity.sh`
+// 为什么用 `-S` 文本而不是 objdump：这是**同一个编码器**的记录，`asm_text_parity.sh`
 // 已保证它与 `.text` 字节逐条对应；另写一份反汇编解析只多一处会漂移的口径。
 // 为什么只按助记符判、不按整行文本判：寄存器家与槽偏移会随 regalloc 调整，
 // 钉整行等于把「哪条指令」这个判据绑到跑分无关的分配结果上。
@@ -2498,4 +2499,980 @@ pub(crate) fn objdump_insns_of(obj: &std::path::Path, func: &str, watched: &[&st
         }
     }
     lines
+}
+
+/// gcc 在本套件的 `LC_ALL=C` 环境里把诊断消息里的引号打成 ASCII（`'x'`），
+/// dcc 始终输出弯引号（`‘x’`）⇒ 两侧逐字对比前先统一成 ASCII。只动引号，
+/// 句子文字、行列号不受影响。
+pub(crate) fn ascii_quotes(s: &str) -> String {
+    s.replace(['\u{2018}', '\u{2019}'], "'")
+        .replace(['\u{201c}', '\u{201d}'], "\"")
+}
+
+pub(crate) const TOOL_CONTRACT_SCRIPT: &str = "scripts/cpp/native_feature_gap_report.sh";
+
+// ---- 由 tests/integration 主题子文件提升的助手（主题子文件只允许 #[test] fn）----
+
+pub(crate) fn d821_section_bytes(obj: &std::path::Path) -> Vec<u8> {
+    let out = obj.with_extension("tdata.bin");
+    let ok = Command::new("objcopy")
+        .args(["-O", "binary", "--only-section=.tdata"])
+        .arg(obj)
+        .arg(&out)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok {
+        let _ = fs::remove_file(&out);
+        panic!("d821: objcopy 读不出 {} 的 .tdata", obj.display());
+    }
+    let bytes = fs::read(&out).unwrap_or_default();
+    let _ = fs::remove_file(&out);
+    bytes
+}
+
+pub(crate) fn d821_tdata_syms(obj: &std::path::Path) -> Vec<(String, u64, u64)> {
+    let idx = {
+        let out = Command::new("readelf")
+            .args(["-SW", &obj.to_string_lossy()])
+            .output()
+            .expect("readelf -SW");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find(|l| {
+                let (Some(_), Some(b)) = (l.find('['), l.find(']')) else {
+                    return false;
+                };
+                l[b + 1..].trim_start().starts_with(".tdata")
+            })
+            .map(|l| {
+                let (a, b) = (l.find('[').unwrap(), l.find(']').unwrap());
+                l[a + 1..b].trim().to_string()
+            })
+            .unwrap_or_default()
+    };
+    let out = Command::new("readelf")
+        .args(["-sW", &obj.to_string_lossy()])
+        .output()
+        .expect("readelf -sW");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut syms = Vec::new();
+    for l in text.lines().skip(2) {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() < 8 || f[3] != "TLS" || f[6] != idx {
+            continue;
+        }
+        let size: u64 = f[2].parse().unwrap_or(0);
+        if size == 0 {
+            continue;
+        }
+        let val = u64::from_str_radix(f[1], 16).unwrap_or(0);
+        syms.push((f[7].to_string(), val, size));
+    }
+    syms
+}
+
+pub(crate) fn d822_rela(obj: &std::path::Path, sec: &str) -> Vec<(u64, String, String)> {
+    let out = Command::new("readelf")
+        .args(["-rW"])
+        .arg(obj)
+        .output()
+        .expect("readelf -rW");
+    let txt = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut cur = String::new();
+    let mut rows = Vec::new();
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("Relocation section '") {
+            cur = rest.split('\'').next().unwrap_or("").to_string();
+            continue;
+        }
+        if cur != sec {
+            continue;
+        }
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 5 || !f[0].chars().all(|c| c.is_ascii_hexdigit()) || f[0].len() < 16 {
+            continue;
+        }
+        rows.push((u64::from_str_radix(f[0], 16).unwrap_or(0), f[2].to_string(), f[4..].join("")));
+    }
+    rows
+}
+
+pub(crate) fn d822_section_len(obj: &std::path::Path, name: &str) -> Option<u64> {
+    let out = Command::new("readelf")
+        .args(["-SW"])
+        .arg(obj)
+        .output()
+        .expect("readelf -SW");
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if let Some(i) = f.iter().position(|x| *x == name) {
+            if f.len() > i + 4 {
+                return u64::from_str_radix(f[i + 4], 16).ok();
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn d822_sym_kinds(obj: &std::path::Path) -> Vec<(String, String, String)> {
+    let out = Command::new("readelf")
+        .args(["-sW"])
+        .arg(obj)
+        .output()
+        .expect("readelf -sW");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip(2)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() < 8 || (f[3] != "OBJECT" && f[3] != "TLS") {
+                return None;
+            }
+            Some((f[7].to_string(), f[3].to_string(), f[6].to_string()))
+        })
+        .collect()
+}
+
+pub(crate) fn d823_gcc_first_error(stderr: &str) -> Option<(u32, u32, String)> {
+    for line in stderr.lines() {
+        if let Some(pos) = line.find(": error: ") {
+            let head = &line[..pos];
+            let parts: Vec<&str> = head.rsplit(':').collect();
+            if parts.len() >= 3 {
+                // rsplit 出来的顺序是 [列, 行, 路径]：搞反过一次，整列读空 ⇒ 尺当场自证坏了才好
+                let (Ok(col), Ok(lin)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) else {
+                    continue;
+                };
+                return Some((lin, col, ascii_quotes(line[pos + 9..].trim())));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn d823_dcc_first_error(stderr: &str) -> Option<(u32, u32, String)> {
+    let lines: Vec<&str> = stderr.lines().collect();
+    for i in 0..lines.len() {
+        if let Some(msg) = lines[i].strip_prefix("error[E1006]: ") {
+            let mut lin = 0u32;
+            let mut col = 0u32;
+            if i + 1 < lines.len() {
+                let nxt = lines[i + 1].trim();
+                if let Some(arrow) = nxt.strip_prefix("--> ") {
+                    let parts: Vec<&str> = arrow.rsplit(':').collect();
+                    if parts.len() >= 3 {
+                        lin = parts[1].parse().unwrap_or(0);
+                        col = parts[0].parse().unwrap_or(0);
+                    }
+                }
+            }
+            return Some((lin, col, ascii_quotes(msg.trim())));
+        }
+    }
+    None
+}
+
+pub(crate) fn d827_sym_size(obj: &std::path::Path, name: &str) -> Option<u64> {
+    let out = Command::new("readelf")
+        .args(["-sW"])
+        .arg(obj)
+        .output()
+        .expect("readelf -sW");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() > 7 && f[7] == name {
+                f[2].parse::<u64>().ok()
+            } else {
+                None
+            }
+        })
+        .next_back()
+}
+
+pub(crate) fn d721_dcc_first_error(stderr: &str, code: &str) -> Option<(u32, u32, String)> {
+    let lines: Vec<&str> = stderr.lines().collect();
+    let head = format!("error[{code}]: ");
+    for i in 0..lines.len() {
+        if let Some(msg) = lines[i].strip_prefix(head.as_str()) {
+            let (mut lin, mut col) = (0u32, 0u32);
+            if i + 1 < lines.len() {
+                if let Some(arrow) = lines[i + 1].trim().strip_prefix("--> ") {
+                    let parts: Vec<&str> = arrow.rsplit(':').collect();
+                    if parts.len() >= 3 {
+                        lin = parts[1].parse().unwrap_or(0);
+                        col = parts[0].parse().unwrap_or(0);
+                    }
+                }
+            }
+            return Some((lin, col, ascii_quotes(msg.trim())));
+        }
+    }
+    None
+}
+
+pub(crate) fn d838_gcc_diags(stderr: &str) -> Vec<(String, String, u32, u32)> {
+    let mut out = vec![];
+    for line in stderr.lines() {
+        let l = line.trim_end();
+        for kind in ["error", "warning", "note", "fatal"] {
+            let pat = format!(": {kind}: ");
+            if let Some(pos) = l.rfind(&pat) {
+                let mut it = l[..pos].rsplit(':');
+                let col: u32 = match it.next().and_then(|c| c.parse().ok()) {
+                    Some(c) => c,
+                    None => continue,
+                };
+                let lin: u32 = match it.next().and_then(|c| c.parse().ok()) {
+                    Some(c) => c,
+                    None => continue,
+                };
+                if it.next().is_none() {
+                    continue;
+                }
+                out.push((kind.to_string(), ascii_quotes(l[pos + pat.len()..].trim()), lin, col));
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn d838_dcc_diags(stderr: &str) -> Vec<(String, String, u32, u32)> {
+    let lines: Vec<&str> = stderr.lines().collect();
+    let mut out = vec![];
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        let mut hit: Option<(String, String)> = None;
+        for sev in ["error", "warning", "note"] {
+            let open = format!("{sev}[");
+            if let Some(rest) = t.strip_prefix(&open) {
+                if let Some(pos) = rest.find("]: ") {
+                    hit = Some((sev.to_string(), rest[pos + 3..].trim().to_string()));
+                    break;
+                }
+            }
+            if let Some(rest) = t.strip_prefix(&format!("{sev}: ")) {
+                hit = Some((sev.to_string(), rest.trim().to_string()));
+                break;
+            }
+        }
+        if let Some((kind, msg)) = hit {
+            let (lin, col) = match lines.get(i + 1).map(|l| l.trim()) {
+                Some(arrow) if arrow.starts_with("--> ") => {
+                    let parts: Vec<&str> = arrow[4..].rsplit(':').collect();
+                    if parts.len() >= 3 {
+                        (parts[1].parse().unwrap_or(0), parts[0].parse().unwrap_or(0))
+                    } else {
+                        (0, 0)
+                    }
+                },
+                _ => (0, 0),
+            };
+            out.push((kind, ascii_quotes(&msg), lin, col));
+        }
+    }
+    out
+}
+
+pub(crate) fn d851_drop_notes(
+    v: Vec<(String, String, u32, u32)>,
+) -> Vec<(String, String, u32, u32)> {
+    v.into_iter()
+        .filter(|(kind, _, _, _)| kind != "note")
+        .collect()
+}
+
+/// `.text` 原始字节（按节提取）。
+pub(crate) fn symmem_text_bytes(obj: &std::path::Path) -> Vec<u8> {
+    let bin = obj.with_extension("text.bin");
+    let out = Command::new("objcopy")
+        .args(["-O", "binary", "-j", ".text"])
+        .arg(obj)
+        .arg(&bin)
+        .output()
+        .expect("objcopy");
+    assert!(out.status.success(), "objcopy: {:?}", out);
+    let bytes = fs::read(&bin).expect("read .text");
+    let _ = fs::remove_file(&bin);
+    bytes
+}
+
+/// `.rela.text` 里 32S 重定位的 `(offset, "sym+addend")` 列表。
+pub(crate) fn symmem_abs32_relocs(obj: &std::path::Path) -> Vec<(u64, String)> {
+    let out = Command::new("readelf")
+        .args(["-rW"])
+        .arg(obj)
+        .output()
+        .expect("readelf -rW");
+    assert!(out.status.success(), "readelf: {:?}", out);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut rels = Vec::new();
+    for line in text.lines() {
+        if !line.contains("R_X86_64_32S") {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // 形如：`000000000004  00030000000b R_X86_64_32S  0000000000000000 steal_time + 10`
+        if cols.len() < 5 {
+            continue;
+        }
+        let Ok(off) = u64::from_str_radix(cols[0], 16) else {
+            continue;
+        };
+        let sym = cols[4].to_string();
+        let addend = cols.get(5).copied().unwrap_or("");
+        let addend = if addend == "+" {
+            cols.get(6).copied().unwrap_or("0")
+        } else {
+            "0"
+        };
+        rels.push((off, format!("{sym}+{addend}")));
+    }
+    rels
+}
+
+/// 取 `name:` 到该函数 `ret` 之间的汇编（D336 的逐函数指纹用）。
+pub(crate) fn gate_fn_body(asm: &str, name: &str) -> String {
+    let mut out = String::new();
+    let mut hit = false;
+    for line in asm.lines() {
+        if !hit {
+            hit = line.trim_end() == format!("{name}:");
+            continue;
+        }
+        if line.trim() == "ret" {
+            return out;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// 判断函数体里是否存在「同时含 `mnem` 与 `operand` 的一行」。
+pub(crate) fn gate_body_has(mnemonic: &str, operand: &str, body: &str) -> bool {
+    body.lines()
+        .any(|l| l.contains(mnemonic) && l.contains(operand))
+}
+
+/// 「取帧内复数带的地址，紧接着从那个地址按分量宽度载入」这一对指令是否存在。
+///
+/// 为什么不能只查「函数体里有没有 `movsd (%rax), %xmm0`」：物化复数值本身的那次拷贝
+/// 也从 `(%rax)` 载入，形态一模一样。实测把 `complex_to_scalar_take_real` 的发载删掉
+/// （只留类型改写）后，`decl_int` 里仍然留着 `lea vc(%rip), %rax` + `movsd (%rax), %xmm0`
+/// 一对，那种指纹全绿而执行值全红 —— 恒绿的假门禁。取地址→载入这个**相邻关系**才是
+/// 「交付点自己重新读了实部」的证据。
+pub(crate) fn gate_band_component_load(body: &str, mnemonic: &str) -> bool {
+    let mut prev_band_addr = false;
+    for l in body.lines() {
+        let t = l.trim();
+        if prev_band_addr && t.starts_with(mnemonic) && t.contains("(%rax)") {
+            return true;
+        }
+        prev_band_addr = t.starts_with("lea -") && t.ends_with("(%r13), %rax");
+    }
+    false
+}
+
+/// 编译成 `.o`（`-c`），返回对象路径。用例都跑 `-O2`：内联的成本模型与档位闸门
+/// 在那之上才生效（`-O0` 只留强制内联的语句展开，测不出矩阵的两档口径）。
+pub(crate) fn m37_object(name: &str, src: &str, envs: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = std::env::temp_dir();
+    let sp = dir.join(format!("dcc-{name}-{}.c", temp_tag()));
+    let op = dir.join(format!("dcc-{name}-{}.o", temp_tag()));
+    fs::write(&sp, src).expect("write m37 fixture");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_dcc"));
+    cmd.args(["-c", "-std=gnu23", "-fno-PIE", "-O2"]);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.arg("-o").arg(&op).arg(&sp).output().expect("run dcc");
+    let _ = fs::remove_file(&sp);
+    assert!(
+        out.status.success(),
+        "{name}: 编译失败\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    op
+}
+
+pub(crate) fn m37_nm(obj: &std::path::Path) -> String {
+    let out = Command::new("nm").arg(obj).output().expect("nm");
+    assert!(out.status.success(), "nm 失败: {}", obj.display());
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+pub(crate) fn m37_disasm(obj: &std::path::Path) -> String {
+    let out = Command::new("objdump")
+        .args(["-dr"])
+        .arg(obj)
+        .output()
+        .expect("objdump -dr");
+    assert!(out.status.success(), "objdump -dr 失败: {}", obj.display());
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+/// `nm` 里有没有这个名字的**定义**（`U` 是未定义引用，不算）。
+pub(crate) fn m37_defined(nm: &str, sym: &str) -> bool {
+    nm.lines().any(|l| {
+        let mut it = l.split_whitespace();
+        match (it.next(), it.next(), it.next(), it.next()) {
+            (Some(_addr), Some(kind), Some(name), None) => {
+                name == sym && kind != "U" && kind != "u"
+            },
+            _ => false,
+        }
+    })
+}
+
+/// `objdump -dr` 里有没有到 `sym` 的调用重定位（`R_X86_64_PC32 sym-0x4` 这一形）。
+pub(crate) fn m37_calls(dump: &str, sym: &str) -> bool {
+    dump.lines().any(|l| {
+        let Some(pos) = l.find("R_X86_64") else {
+            return false;
+        };
+        let target = l[pos..].split_whitespace().last().unwrap_or("");
+        let target = target.split(['-', '+']).next().unwrap_or("");
+        target == sym
+    })
+}
+
+/// 单行验收：产物判据 + 运行判据。
+pub(crate) fn m37_check(case: &M37Case) -> Result<(), String> {
+    let obj = m37_object(case.name, case.src, &[]);
+    let nm = m37_nm(&obj);
+    let dump = m37_disasm(&obj);
+    let has_def = m37_defined(&nm, case.callee);
+    let has_call = m37_calls(&dump, case.callee);
+    let _ = fs::remove_file(&obj);
+
+    match case.attr {
+        M37Attr::Always | M37Attr::Flatten | M37Attr::PlainMustInline => {
+            if has_def {
+                return Err(format!(
+                    "{}: callee `{}` 仍有 out-of-line 定义（属性/通道没生效）\n{nm}",
+                    case.name, case.callee
+                ));
+            }
+            if has_call {
+                return Err(format!(
+                    "{}: 仍有到 `{}` 的调用重定位（调用点没展开）\n{dump}",
+                    case.name, case.callee
+                ));
+            }
+        },
+        M37Attr::NoInline => {
+            if !has_def {
+                return Err(format!(
+                    "{}: noinline 的 callee `{}` 没有外带定义\n{nm}",
+                    case.name, case.callee
+                ));
+            }
+            if !has_call {
+                return Err(format!("{}: noinline 的调用点没有被保留\n{dump}", case.name));
+            }
+        },
+        M37Attr::Plain => {},
+    }
+
+    // 运行判据：展开了但算错，符号表看不出来。
+    let (out, exe) =
+        run_compile_and_run_flags(&format!("m37-run-{}", case.name), case.src, &["-O2"]);
+    if !out.status.success() {
+        let _ = fs::remove_file(&exe);
+        return Err(format!(
+            "{}: 链接期编译失败\n{}",
+            case.name,
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let code = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    if code != 0 {
+        return Err(format!("{}: 运行结果错（exit={code}）", case.name));
+    }
+    Ok(())
+}
+
+pub(crate) fn m37_admission(name: &str, src: &str) {
+    let envs: &[(&str, &str)] = &[("DCC_INLINE_EXPR_STATIC", "1")];
+    let (out, exe) = run_compile_and_run_env(&format!("m37-admission-{name}"), src, &["-O2"], envs);
+    assert!(
+        out.status.success(),
+        "m37 准入 {name}: 编译失败\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let code = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(code, 0, "m37 准入 {name}: 运行结果错（exit={code}）");
+}
+
+/// 单独跑一次「编译+链接+运行」判据（矩阵外的小用例共用）。
+pub(crate) fn m37_runs_like(name: &str, src: &str) {
+    let (out, exe) = run_compile_and_run_flags(name, src, &["-O2"]);
+    assert!(
+        out.status.success(),
+        "{name}: 编译失败\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let code = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(code, 0, "{name}: 运行结果错（exit={code}）");
+}
+
+pub(crate) fn cpp_symbol_repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+pub(crate) fn cpp_symbol_dcc_bin() -> PathBuf {
+    // 与 scripts/cpp/abi_gcc_cross_check.sh 不同: 这里测的是 C++ 产物, debug 构建里
+    // native 后端同样可用, 但 release 更接近真实使用, 所以优先 release。
+    let rel = cpp_symbol_repo_root().join("target/release/dcc");
+    if rel.exists() {
+        return rel;
+    }
+    cpp_symbol_repo_root().join("target/debug/dcc")
+}
+
+/// 编译一个夹具并返回它**定义**的外部符号集合（不解译, 因为要比的正是编码本身）。
+pub(crate) fn cpp_mangled_defined_symbols(
+    compile: &mut Command,
+    obj: &Path,
+) -> Option<BTreeSet<String>> {
+    let status = compile.output().ok()?;
+    if !status.status.success() {
+        return None;
+    }
+    let nm = Command::new("nm")
+        .args(["--defined-only", "-g"])
+        .arg(obj)
+        .output()
+        .ok()?;
+    let mut set = BTreeSet::new();
+    for line in String::from_utf8_lossy(&nm.stdout).lines() {
+        // 形如 `0000000000000000 T _Z4gfooi` / `                 W _Z...`
+        let mut it = line.split_whitespace();
+        let (Some(_addr), Some(_kind), Some(name)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        // 跳过编译器自身的辅助符号, 它们不属于 ABI 契约面
+        if name.starts_with(".") || name.starts_with("_ZTI") || name.starts_with("_ZTS") {
+            continue;
+        }
+        set.insert(name.to_string());
+    }
+    Some(set)
+}
+
+pub(crate) fn tool_contract_repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
+}
+
+pub(crate) fn tool_contract_work_dir(tag: &str) -> PathBuf {
+    // 每个用例一个独立目录: cargo test 默认多线程跑, 共用目录会让用例之间互相
+    // 覆盖报告文件 (脚本是 `mv` 落地的), 断言就会读到别人的结果。
+    let dir = std::env::temp_dir().join(format!("dcc-cpp-gap-report-{}-{tag}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("创建临时目录失败");
+    dir
+}
+
+/// 伪造一个 dcc 二进制, mtime 设为 now + offset_secs。
+pub(crate) fn tool_contract_fake_bin_with_mtime(
+    dir: &Path,
+    name: &str,
+    offset_secs: i64,
+) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, "#!/bin/sh\nexit 0\n").expect("写伪造二进制失败");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("系统时间早于 epoch")
+        .as_secs() as i64
+        + offset_secs;
+    let status = Command::new("touch")
+        .args(["-d", &format!("@{stamp}")])
+        .arg(&p)
+        .status()
+        .expect("touch 不可用");
+    assert!(status.success(), "用 touch 设置伪造二进制 mtime 失败");
+    p
+}
+
+/// 以 dry-run 跑脚本: 不构建、不探测、不碰 cargo 锁。
+/// 返回的 `stdout` 是终端输出, `stderr` 是落地报告正文 (两者分开便于分别断言)。
+/// `env_extra` 覆盖默认环境变量 (例如 `SKIP_BUILD=0` 才会打印出构建命令)。
+pub(crate) fn tool_contract_run(
+    dir: &Path,
+    dcc_bin: &Path,
+    env_extra: &[(&str, &str)],
+    extra: &[&str],
+) -> Output {
+    let report = dir.join(format!("report-{}.txt", extra.join("_").replace('=', "-")));
+    // 注意: 必须 `bash <脚本> <参数>` 而不是 `bash -c <脚本> <参数>` —— 后者会把
+    // 参数当成 -c shell 的位置参数, 脚本本身收不到任何 argv。
+    let mut cmd = Command::new("bash");
+    cmd.arg(TOOL_CONTRACT_SCRIPT)
+        .current_dir(tool_contract_repo())
+        .env("DCC_BIN", dcc_bin)
+        .env("REPORT_OUT", &report)
+        // 矩阵与探测产物也指向临时目录, 保证不读也不写仓库里的 .work_tmp
+        .env("MATRIX_OUT", dir.join("feature_matrix_report.txt"))
+        .env("WORK_DIR", dir.join("probe"))
+        .env("SKIP_BUILD", "1")
+        .arg("--dry-run")
+        .args(extra);
+    for (k, v) in env_extra {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("启动脚本失败");
+    let mut combined = out.stdout.clone();
+    combined.extend_from_slice(&out.stderr);
+    let report_text = fs::read_to_string(&report).unwrap_or_default();
+    Output {
+        status: out.status,
+        stdout: combined,
+        stderr: report_text.into_bytes(),
+    }
+}
+
+pub(crate) fn tool_contract_text(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+pub(crate) fn tool_contract_report_text(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).to_string()
+}
+
+/// 矩阵行的属性口径。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum M37Attr {
+    /// 属性在 callee 上：必须展开。
+    Always,
+    /// 属性在 caller 上（`__attribute__((flatten))`）：必须展开。
+    Flatten,
+    /// 普通 `static inline`：行为正确即可。
+    Plain,
+    /// 普通 `static inline`，且闸门打开后必须展开（表达式位置 body-splice 通道）。
+    PlainMustInline,
+    /// `noinline`：必须留在产物里。
+    NoInline,
+}
+
+pub(crate) struct M37Case {
+    name: &'static str,
+    callee: &'static str,
+    attr: M37Attr,
+    src: &'static str,
+}
+
+/// 矩阵本体。四维取值都至少出现一次：
+///   位置：语句 / 表达式 / 循环条件 / 丢弃值 / asm 操作数 / asm goto 操作数 / 初始化器
+///   属性：always_inline / flatten / 普通 static inline / noinline
+///   实参：无副作用 / 有副作用 / 取地址（`&p->field`）/ 函数指示符 / 常量
+///   体形：直落 return / if / switch / 循环 / asm / VLA / typeof
+pub(crate) const M37_CASES: &[M37Case] = &[
+    // always_inline
+    M37Case {
+        name: "m37_stmt_always_ret",
+        callee: "ai",
+        attr: M37Attr::Always,
+        src: r#"
+__attribute__((always_inline)) static inline int ai(int x) { return x * 2; }
+int main(void) { return ai(21) == 42 ? 0 : 1; }
+"#,
+    },
+    M37Case {
+        name: "m37_expr_always_if",
+        callee: "ai",
+        attr: M37Attr::Always,
+        src: r#"
+__attribute__((always_inline)) static inline int ai(int x) { if (x > 0) return 2 * x; return -x; }
+int main(void) { return (ai(5) + ai(-3)) == 13 ? 0 : 1; }
+"#,
+    },
+    M37Case {
+        name: "m37_expr_always_const",
+        callee: "ai",
+        attr: M37Attr::Always,
+        src: r#"
+__attribute__((always_inline)) static inline int ai(int x) { return x * 3; }
+int main(void) { return (ai(14) + 1) == 43 ? 0 : 1; }
+"#,
+    },
+    M37Case {
+        name: "m37_expr_always_addr_arg",
+        callee: "ad",
+        attr: M37Attr::Always,
+        src: r#"
+struct P { int f; };
+__attribute__((always_inline)) static inline int ad(int *p) { return *p + 1; }
+int main(void) { struct P p; p.f = 41; return (ad(&p.f) + 1) == 43 ? 0 : 1; }
+"#,
+    },
+    M37Case {
+        name: "m37_expr_always_fndesig_arg",
+        callee: "ac",
+        attr: M37Attr::Always,
+        src: r#"
+__attribute__((always_inline)) static inline int ac(int (*fn)(int), int x) { return fn(x); }
+static int twice(int x) { return 2 * x; }
+int main(void) { return (ac(twice, 20) + 3) == 43 ? 0 : 1; }
+"#,
+    },
+    M37Case {
+        name: "m37_stmt_always_sideeffect_arg",
+        callee: "ai",
+        attr: M37Attr::Always,
+        src: r#"
+__attribute__((always_inline)) static inline int ai(int x) { return x * 2; }
+int main(void) { int x = 3; int r = ai(x++); return (r == 6 && x == 4) ? 0 : 1; }
+"#,
+    },
+    M37Case {
+        name: "m37_loopcond_always_switch",
+        callee: "ai",
+        attr: M37Attr::Always,
+        src: r#"
+__attribute__((always_inline)) static inline int ai(int x) {
+    switch (x) { case 1: return 1; case 2: return 1; default: return 0; }
+}
+int main(void) { int s = 0; for (int i = 1; ai(i); i++) s += i; return s == 3 ? 0 : 1; }
+"#,
+    },
+    M37Case {
+        name: "m37_discard_always_void",
+        callee: "av",
+        attr: M37Attr::Always,
+        src: r#"
+__attribute__((always_inline)) static inline void av(int *p) { *p += 3; }
+int main(void) { int v = 1; av(&v); return v == 4 ? 0 : 1; }
+"#,
+    },
+    M37Case {
+        name: "m37_asm_operand_always_ret",
+        callee: "ai",
+        attr: M37Attr::Always,
+        src: r#"
+__attribute__((always_inline)) static inline int ai(int x) { return x * 2; }
+int main(void) {
+    int r;
+    __asm__ volatile("movl %1, %0" : "=r"(r) : "r"(ai(4)));
+    return r == 8 ? 0 : 1;
+}
+"#,
+    },
+    M37Case {
+        name: "m37_asm_goto_operand_always_ret",
+        callee: "ai",
+        attr: M37Attr::Always,
+        src: r#"
+__attribute__((always_inline)) static inline int ai(int x) { return x * 2; }
+int main(void) {
+    int r = 0;
+    __asm__ goto("testl %0, %0\n\tjne %l[miss]" : : "r"(ai(0)) : : miss);
+    r = 1;
+    goto done;
+miss:
+    r = 2;
+done:
+    return r == 1 ? 0 : 1;
+}
+"#,
+    },
+    M37Case {
+        name: "m37_init_always_typeof",
+        callee: "at",
+        attr: M37Attr::Always,
+        src: r#"
+__attribute__((always_inline)) static inline int at(int x) { typeof(x) y = x + 1; return (int)y; }
+int main(void) { int a = at(4); return a == 5 ? 0 : 1; }
+"#,
+    },
+    M37Case {
+        name: "m37_stmt_always_loop_body",
+        callee: "al",
+        attr: M37Attr::Always,
+        src: r#"
+__attribute__((always_inline)) static inline int al(int n) {
+    int s = 0;
+    for (int i = 0; i < n; i++) s += i;
+    return s;
+}
+int main(void) { return al(5) == 10 ? 0 : 1; }
+"#,
+    },
+    M37Case {
+        name: "m37_stmt_always_asm_body",
+        callee: "aa",
+        attr: M37Attr::Always,
+        src: r#"
+__attribute__((always_inline)) static inline int aa(int x) {
+    int r;
+    __asm__("leal 1(%1), %0" : "=r"(r) : "r"(x));
+    return r;
+}
+int main(void) { return aa(41) == 42 ? 0 : 1; }
+"#,
+    },
+    // VLA 体只在**语句位置**展开：表达式位置包出来的 `({…})` 没有块出口的
+    // `emit_vla_restore`（见 `inline_decision` 的 VlaStmtOnly 判据）。
+    M37Case {
+        name: "m37_stmt_always_vla_body",
+        callee: "avl",
+        attr: M37Attr::Always,
+        src: r#"
+__attribute__((always_inline)) static inline int avl(int n) {
+    int v[n];
+    for (int i = 0; i < n; i++) v[i] = i * 3;
+    return v[n - 1];
+}
+int main(void) {
+    long s = 0;
+    for (int k = 1; k < 1000; k++) s += avl((k % 7) + 1);
+    return s == 8991 ? 0 : 1; /* 内联后每次求值都要归还动态栈，否则循环里爆栈 */
+}
+"#,
+    },
+    // 同一个 VLA 体换成**表达式位置**（初始化器）：`({…})` 出口同样要归还动态栈，
+    // 而且必须只归还本表达式那一段（外侧活着的 VLA 不能被一起扔掉）。
+    M37Case {
+        name: "m37_expr_always_vla_body",
+        callee: "avx",
+        attr: M37Attr::Always,
+        src: r#"
+__attribute__((always_inline)) static inline int avx(int n) {
+    int v[n];
+    for (int i = 0; i < n; i++) v[i] = i * 3;
+    return v[n - 1];
+}
+int main(void) {
+    long s = 0;
+    for (int k = 1; k < 1000; k++) {
+        int t = avx((k % 7) + 1);
+        s += t;
+    }
+    return s == 8991 ? 0 : 1;
+}
+"#,
+    },
+    // flatten（属性在 caller 上）
+    M37Case {
+        name: "m37_expr_flatten_plain_callee",
+        callee: "si",
+        attr: M37Attr::Flatten,
+        src: r#"
+static inline int si(int x) { if (x > 0) return 2 * x; return -x; }
+__attribute__((flatten)) int caller(int x) { return si(x) + 1; }
+int main(void) { return caller(5) == 11 ? 0 : 1; }
+"#,
+    },
+    // noinline
+    M37Case {
+        name: "m37_stmt_noinline_if",
+        callee: "ni",
+        attr: M37Attr::NoInline,
+        src: r#"
+__attribute__((noinline)) static int ni(int x) { if (x > 0) return 2 * x; return -x; }
+int main(void) { return ni(5) == 10 ? 0 : 1; }
+"#,
+    },
+    M37Case {
+        name: "m37_expr_noinline_ret",
+        callee: "ni",
+        attr: M37Attr::NoInline,
+        src: r#"
+__attribute__((noinline)) static int ni(int x) { return x + 5; }
+int main(void) { return (ni(37) + 1) == 43 ? 0 : 1; }
+"#,
+    },
+    // 普通 static inline（行为正确；后来两条转正为必须展开）
+    M37Case {
+        name: "m37_expr_plain_if",
+        callee: "pi",
+        attr: M37Attr::PlainMustInline,
+        src: r#"
+static inline int pi(int x) { if (x > 0) return 2 * x; return -x; }
+int main(void) { return (pi(5) + 1) == 11 ? 0 : 1; }
+"#,
+    },
+    M37Case {
+        name: "m37_expr_plain_init",
+        callee: "pt",
+        attr: M37Attr::PlainMustInline,
+        src: r#"
+static inline int pt(int x) { typeof(x) y = x + 1; return (int)y; }
+int main(void) { return (pt(4) + 1) == 6 ? 0 : 1; }
+"#,
+    },
+    M37Case {
+        name: "m37_stmt_plain_switch",
+        callee: "ps",
+        attr: M37Attr::Plain,
+        src: r#"
+static inline int ps(int x) { switch (x) { case 1: return 10; default: return 30; } }
+int main(void) { return ps(1) == 10 ? 0 : 1; }
+"#,
+    },
+    M37Case {
+        name: "m37_loopcond_plain_loop",
+        callee: "pl",
+        attr: M37Attr::Plain,
+        src: r#"
+static inline int pl(int n) { int s = 0; for (int i = 0; i < n; i++) s += i; return s; }
+int main(void) {
+    int s = 0;
+    for (int i = 0; pl(i) < 3; i++) s++;
+    return s == 3 ? 0 : 1;
+}
+"#,
+    },
+    M37Case {
+        name: "m37_discard_plain_void",
+        callee: "pv",
+        attr: M37Attr::Plain,
+        src: r#"
+static inline void pv(int *p) { *p += 2; }
+int main(void) { int v = 0; pv(&v); pv(&v); return v == 4 ? 0 : 1; }
+"#,
+    },
+    M37Case {
+        name: "m37_asm_operand_plain_ret",
+        callee: "pk",
+        attr: M37Attr::Plain,
+        src: r#"
+static inline int pk(int x) { return x + 1; }
+int main(void) {
+    int r;
+    __asm__ volatile("movl %1, %0" : "=r"(r) : "r"(pk(4)));
+    return r == 5 ? 0 : 1;
+}
+"#,
+    },
+    M37Case {
+        name: "m37_stmt_plain_vla_body",
+        callee: "pvl",
+        attr: M37Attr::Plain,
+        src: r#"
+static inline int pvl(int n) { int v[n]; for (int i = 0; i < n; i++) v[i] = i; return v[n - 1]; }
+int main(void) { return pvl(4) == 3 ? 0 : 1; }
+"#,
+    },
+];
+
+pub(crate) fn cpp_symbol_fixtures() -> Vec<PathBuf> {
+    let dir = cpp_symbol_repo_root().join("tests/fixtures/cpp_mangling");
+    let mut out: Vec<PathBuf> = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|x| x == "cpp").unwrap_or(false))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    out.sort();
+    out
 }

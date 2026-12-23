@@ -1499,7 +1499,7 @@ impl Codegen {
     /// 开关：`DCC_DISPTAB_RBP=0` 关掉「跳表基址常驻 `%rbp`」。
     ///
     /// 它是**归因用的闸门**，不是「要不要开」的悬案：默认开，关掉后产物与之前逐字节
-    /// 相同（`scripts/ab_pair.sh` 靠它做同轮配对）。env 只读一次，理由与 `blockopt::level()`
+    /// 相同（`scripts/opt/ab_pair.sh` 靠它做同轮配对）。env 只读一次，理由与 `blockopt::level()`
     /// 同一条：发射途中换规则会造出没人能复现的产物。
     fn disptab_rbp_on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3987,7 +3987,7 @@ impl Codegen {
         };
         let want_stats = crate::ssa::regalloc::stats_enabled();
         // `DCC_TEMP_BUCKET_DUMP`：把表达式临时槽的**精确偏移**打出来，供
-        // `scripts/temp_access_buckets.sh` 把反汇编里的 `[r13+off]` 访存分成
+        // `scripts/probes/temp_access_buckets.sh` 把反汇编里的 `[r13+off]` 访存分成
         // 「变量家 / 表达式槽 / 其它带」三桶。只写 stderr，不进产物。
         let want_bucket = std::env::var_os("DCC_TEMP_BUCKET_DUMP").is_some();
         if !want_plan && !want_stats && !want_bucket {

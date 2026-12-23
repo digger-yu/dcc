@@ -97,7 +97,7 @@ value only makes "render the whole TU" explicit (see the comment on
   `GasTextOutput`).
 * `tests/integration/c_asm.rs::gas_fallback_produces_linkable_object`
   pins the P7-3 wiring for aarch64.
-* `scripts/check_asm_text_parity.sh` compares `.text` bytes
+* `scripts/checks/asm_text_parity.sh` compares `.text` bytes
   between direct `-c` and `-S --asm-fallback=gas` for every (fixture,
   arch) pair. Missing `<triple>-as` prints an explicit skip so CI
   never reports a silent green.

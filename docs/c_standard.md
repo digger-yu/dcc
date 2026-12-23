@@ -244,5 +244,5 @@ make HOSTCC="dcc -std=gnu11 -ffreestanding" \
 ```
 
 `-ffreestanding` 告诉 DCC：不要假设存在 libc/CRT/启动文件。
-内核实际构建请用 `scripts/dcc-kernel-cc.sh` 包装器（它还要处理 `-Werror`、`--version`
+内核实际构建请用 `scripts/kernel/dcc-kernel-cc.sh` 包装器（它还要处理 `-Werror`、`--version`
 契约与 `-m16` 路由），裸命令只作最小示例。

@@ -24,7 +24,7 @@
 `LIKE/FROM` 扫描 2.29×、数字 BETWEEN 2.27×、printf 2.18×、Mandelbrot 2.13×、
 CREATE INDEX 1.68×。均匀性排除了「某个算法/内建函数拖后腿」，指向代码生成的系统性开销。
 
-`sqlite3VdbeExec` 动态指令归因（callgrind `--dump-instr`，`scripts/ir_category.sh`）：
+`sqlite3VdbeExec` 动态指令归因（callgrind `--dump-instr`，`scripts/perf/ir_category.sh`）：
 
 | 类别 | gcc Ir | dcc Ir | 增量 | 倍数 |
 |---|---:|---:|---:|---:|
@@ -202,7 +202,7 @@ gcc -no-pie -o /tmp/perf-compare/current.bin /tmp/perf-compare/current.o \
 valgrind --tool=callgrind --dump-instr=yes \
   --callgrind-out-file=/tmp/perf-compare/cgi-dcc.out \
   /tmp/perf-compare/current.bin --testset main --memdb :memory:
-cd /root/dcc && bash scripts/ir_category.sh \
+cd /root/dcc && bash scripts/perf/ir_category.sh \
   --pair /tmp/perf-compare/cgi-gcc.out=/tmp/perf-compare/gcc.bin \
          /tmp/perf-compare/cgi-dcc.out=/tmp/perf-compare/current.bin \
   --func sqlite3VdbeExec

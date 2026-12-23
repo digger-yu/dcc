@@ -4,7 +4,7 @@
 > 16 位 setup（`arch/x86/boot/**`）自 2026-11-25 由 `src/codegen/x86_16/` 直编，
 > all-dcc `bzImage` 经真实 setup 路径启动到 `/init`。
 >
-> 测试计数是易失数据，不写死在这里：以 `bash scripts/test_all.sh` 当日输出为准
+> 测试计数是易失数据，不写死在这里：以 `bash scripts/ci/test_all.sh` 当日输出为准
 > （最近一次全量 `cargo test --release`：lib 4071 通过 / 0 ignored，
 > integration 1882 通过 / 6 ignored）。
 >
@@ -25,10 +25,10 @@
 | DWARF + BTF（完整类型信息） | `-g` 生成 `.debug_*` + `.BTF`（含编译单元中所有类型的完整 BTF 信息，支持 pahole -J 直接解析）；BTF 输出保留 const/volatile/restrict 限定符（BTF_KIND_CONST/VOLATILE/RESTRICT），struct/union 字段限定符正确传播，满足 BPF CO-RE 需求 |
 | objtool / ORC 帧信息 | `-g`/`-fno-omit-frame-pointer` 生成 CIE+FDE `.eh_frame`；`-mfunction-return=thunk-extern` 下函数尾声、空 global asm 函数和 mini-asm `ret` 均跳转 `__x86_return_thunk`，避免 MITIGATION_RETHUNK 裸 `ret` |
 | `-S` 汇编输出 | lock/SSE 前缀；自定义节按 `.section` 分组 |
-| QEMU bzImage boot 门禁 | `scripts/qemu_boot_matrix.sh` 在 bzImage 存在时默认硬门禁，缺 QEMU 或缺 boot log 关键字符串均失败；`kernel_full_check.sh` strict 模式导出 `REQUIRE_QEMU_BOOT=1`；`strict_qemu_boot_*` 集成测试固化契约；2026-08-27 实际验证：`qemu-system-x86_64` 加载 dcc 编译的 Linux 7.1 bzImage，串口启动日志正常（需启用 `CONFIG_SERIAL_8250_CONSOLE`）。`arch/x86/boot/**` 的 16 位 C 自 2026-11-25 起由 `src/codegen/x86_16/` 后端直编（24/24 setup 对象、`setup.bin` 26 016 B、`bzImage` 35 954 688 B 经真实 16 位 setup 路径启动到 `/init`，见验证报告第 8.16 节）；PVH `vmlinux` 是并行的第二条验收路线（`kernel_build_guide.md` 第 9 节） |
+| QEMU bzImage boot 门禁 | `scripts/kernel/qemu_boot_matrix.sh` 在 bzImage 存在时默认硬门禁，缺 QEMU 或缺 boot log 关键字符串均失败；`full_check.sh` strict 模式导出 `REQUIRE_QEMU_BOOT=1`；`strict_qemu_boot_*` 集成测试固化契约；2026-08-27 实际验证：`qemu-system-x86_64` 加载 dcc 编译的 Linux 7.1 bzImage，串口启动日志正常（需启用 `CONFIG_SERIAL_8250_CONSOLE`）。`arch/x86/boot/**` 的 16 位 C 自 2026-11-25 起由 `src/codegen/x86_16/` 后端直编（24/24 setup 对象、`setup.bin` 26 016 B、`bzImage` 35 954 688 B 经真实 16 位 setup 路径启动到 `/init`，见验证报告第 8.16 节）；PVH `vmlinux` 是并行的第二条验收路线（`kernel_build_guide.md` 第 9 节） |
 | Linux vmlinux 完整 ELF 内核映像 | dcc 编译 Linux 7.1 全树生成 16MB vmlinux (ET_EXEC x86-64)；零 objtool 错误；`__ex_table` 异常表、`.fixup` 修复代码、嵌套 `.pushsection`/`.popsection` 完整支持；vdso64.so.dbg 正确生成 |
 | Linux kernel object corpus | 固化真实 Linux `.o` 样本：`tests/fixtures/corpus/io_delay.o`、`fair.o`、`clz_ctz.o`；`kernel_object_corpus_*` 测试校验 ELF64/ET_REL/ORC 节和代表性函数符号 |
-| CI/fixtures 路径防回归 | `.github/workflows/kernel-bench.yml` 与 `scripts/bench_phase_e.sh` 使用当前 `tests/fixtures/smoke/*` 路径；`scripts/check_fixtures.sh` 扫描 workflows/scripts 中的 tests/fixtures 引用并要求文件存在 |
+| CI/fixtures 路径防回归 | `.github/workflows/kernel-bench.yml` 与 `scripts/perf/bench_phase_e.sh` 使用当前 `tests/fixtures/smoke/*` 路径；`scripts/fixtures/check.sh` 扫描 workflows/scripts 中的 tests/fixtures 引用并要求文件存在 |
 
 ## 优化器
 
@@ -52,7 +52,7 @@
 | KCSAN / TSan (`-fsanitize=thread`) | 用户态 thread sanitizer 走 libtsan 兼容 `__tsan_init` / `__tsan_func_entry` / `__tsan_readN/writeN` / range 回调，host cc 链接自动追加 `-fsanitize=thread`，内置 PIE 链接器记录 `DT_NEEDED libtsan.so`；`-fsanitize=kernel-kcsan` 保留内核 `__kcsan_*` 回调且不链接宿主 runtime |
 | KCOV (`-fsanitize-coverage`) | 每函数 `__dcc_cov_guards_N[16]` 计数器 + 入口 `__sanitizer_cov_trace_pc` + 边覆盖 `__sanitizer_cov_trace_pc_guard` + 跨函数 inline 合并：预扫描 `always_inline`/`flatten` 函数，单一调用者时复用调用者 guard 数组；`trace-cmp` 只插**比较**（`==`/`!=`/`<`/`>`/`<=`/`>=`，同 GCC `sancov_pass` 的 `tcc_comparison` 与 clang 的 `icmp/fcmp`），**不含 `&&`/`||`** —— 把逻辑与/或当比较会包成 `({ int a = …; a && b; })`，`const_eval` 再也判不出 `if (__builtin_constant_p(pf) && …)` 的 0，死臂里 `static_branch_unlikely()` 的 `asm goto … "i"(内联临时量)` 被真编出来（`net/ipv4/*.o` 一片 E0311）。测试 `kcov_trace_cmp_skips_logical_operators` / `trace_cmp_keeps_constp_dead_arm_foldable` |
 | Fuzzer (`-fsanitize=fuzzer`) | KCOV 全部 + `__sanitizer_cov_trace_cmp1/2/4/8` + `__sanitizer_cov_trace_switch` + libFuzzer 协议（`LLVMFuzzerTestOneInput` 入口包装、8-bit counters、PC table、malloc/free 拦截器） |
-| MSAN (`-fsanitize=memory`) | **完整可用**（runtime 自带）。插桩：TU init `__msan_init` + 每函数 `__msan_func_entry` + `Deref/Index/ArrowMember` load 前 `__msan_check_load_N(addr)` + 赋值 LHS 前 `__msan_check_store_N(addr)`（运行时语义是 unpoison）+ 无初始化器的局部变量在声明后插 `__msan_poison(&v, sizeof v)` + **读取被 poison 的变量名时补 load 检查**（dcc 原生 load 检查只挂在三种内存形状上，`return x;` 这类普通读取原本漏检）。运行时：仓库自带 `src/runtime/dcc_msan_runtime.c`（8 B 块粒度 shadow 位图 + 开放寻址哈希，1M 槽），`-fsanitize=memory` 链接时自动追加 `lib/dcc_msan_runtime.o`（查找顺序 `$DCC_MSAN_RUNTIME` → dcc 同级 `lib/` → 上级 `lib/` → 源码树 `lib/`），由 `make msan-runtime` 或 `scripts/build_msan_runtime.sh` 产出。限制：ABI 为 dcc 自有（不是 clang 的 `libclang_rt.msan`），无 origin tracking、无位级/字段级精度；VLA 与 `malloc` 堆内存不打 poison，因此只报「声明处被 poison 且未被赋值覆盖」的读 |
+| MSAN (`-fsanitize=memory`) | **完整可用**（runtime 自带）。插桩：TU init `__msan_init` + 每函数 `__msan_func_entry` + `Deref/Index/ArrowMember` load 前 `__msan_check_load_N(addr)` + 赋值 LHS 前 `__msan_check_store_N(addr)`（运行时语义是 unpoison）+ 无初始化器的局部变量在声明后插 `__msan_poison(&v, sizeof v)` + **读取被 poison 的变量名时补 load 检查**（dcc 原生 load 检查只挂在三种内存形状上，`return x;` 这类普通读取原本漏检）。运行时：仓库自带 `src/runtime/dcc_msan_runtime.c`（8 B 块粒度 shadow 位图 + 开放寻址哈希，1M 槽），`-fsanitize=memory` 链接时自动追加 `lib/dcc_msan_runtime.o`（查找顺序 `$DCC_MSAN_RUNTIME` → dcc 同级 `lib/` → 上级 `lib/` → 源码树 `lib/`），由 `make msan-runtime` 或 `scripts/build/msan_runtime.sh` 产出。限制：ABI 为 dcc 自有（不是 clang 的 `libclang_rt.msan`），无 origin tracking、无位级/字段级精度；VLA 与 `malloc` 堆内存不打 poison，因此只报「声明处被 poison 且未被赋值覆盖」的读 |
 | DFSan (`-fsanitize=dataflow`) | 每函数 `__dfsan_func_entry` + `Deref/Index/ArrowMember` load 前插入 `__dfsan_load_label_N(addr)` 获取 taint 标签 + 赋值 LHS 前插入 `__dfsan_store_label_N(addr, label)` 传播标签到目标内存 |
 | CFI (`-fsanitize=cfi*`) | 支持 `cfi-icall` / `cfi-vcall` / `cfi-nvcall` / `cfi-derived-cast` / `cfi-unrelated-cast` / `cfi-mfcall` 六个子通道；间接调用（callee 非直接 Ident）前插入 `__cfi_check(callee_ptr, type_hash)` 验证目标函数签名匹配预期类型；type_hash 使用 FNV-1a 64-bit 算法计算 |
 | no_sanitize | `address` / `kernel-address` / `hwaddress` / `undefined` / `thread` / `kernel-kcsan` / `memory` / `dataflow` / `cfi` / `cfi-icall` / `cfi-vcall` / `cfi-nvcall` / `cfi-derived-cast` / `cfi-unrelated-cast` / `cfi-mfcall` / `all` 按通道关闭；KCOV / Fuzzer 不受 `no_sanitize` 影响 |
@@ -146,7 +146,7 @@ CLI 矩阵：`-fprofile-generate[=dir]` / `-fprofile-use=file` / `-fauto-profile
 | host wrapper dependency errors | `dcc-host-wrapper.sh` fails the host build when fixdep dependency generation fails instead of writing a stub `.d` file |
 | `-fprofile-values` | 启用 PGO value sampling 插桩，在函数入口生成 `__dcc_pgo_value_sample(site)` 调用；driver 自动落盘 `<stem>.pgort.c`，运行时维护 per-site value histogram 并写入 profraw v2 的 value profile section |
 | 增量预处理 (PCH) | `-fpch-include=` / `-fpch-create=` / `-fpch-include-only=`；`PchBundle` 序列化 + 宏状态哈希校验；加载/写入失败、hash 不一致和预处理错误均 warning 后回退 |
-| 内核风格头预处理 E2E | 测试现场生成 `compiler_types.h` / `rwonce.h` / `autoconf.h` 形态的自包含夹具（include guard、嵌套 include、`READ_ONCE`/`WRITE_ONCE`、`CONFIG_*`），零第三方文件：`kernel_style_header_compiler_types_preprocess_e2e` / `kernel_style_header_rwonce_preprocess_e2e` / `kernel_style_header_autoconf_preprocess_e2e` / `kernel_style_header_graph_dependency_closure`；真实内核头的覆盖由 `scripts/kernel_full_check.sh` 全树构建负责 |
+| 内核风格头预处理 E2E | 测试现场生成 `compiler_types.h` / `rwonce.h` / `autoconf.h` 形态的自包含夹具（include guard、嵌套 include、`READ_ONCE`/`WRITE_ONCE`、`CONFIG_*`），零第三方文件：`kernel_style_header_compiler_types_preprocess_e2e` / `kernel_style_header_rwonce_preprocess_e2e` / `kernel_style_header_autoconf_preprocess_e2e` / `kernel_style_header_graph_dependency_closure`；真实内核头的覆盖由 `scripts/kernel/full_check.sh` 全树构建负责 |
 
 ## GCC Builtin
 
@@ -290,7 +290,7 @@ CLI 矩阵：`-fprofile-generate[=dir]` / `-fprofile-use=file` / `-fauto-profile
 | 复数 | `_Complex` 算术完整支持 + 字面量 + `__real__` / `__imag__` 关键字；IR validator 对 binop/unop/cast 使用显式白名单，并固化 complex/vector 同尺寸边界与 complex→signed integer 枚举转换 |
 | `_Imaginary` 类型 | C99 `_Imaginary` 类型支持：`_Imaginary` / `_Imaginary float` / `_Imaginary double` / `_Imaginary long double`；字面量构造 (`3.0if`)；算术运算 (+/-/*/%)；与 `_Complex` 混合运算；x86_64 codegen 完整实现；IR validator 白名单覆盖。`_Imaginary long double` 走 x87 st(0) 通道（与 `long double` 同通道），SSA→AST 重建与 parser.rs 二元类型推导一致：imag±imag→imag、imag*imag/imag→real、real±imag→complex、real*imag/real/imag→imag；`emit_operand_to_st0` 与 `float_in_st0` 单一真源识别 `Type::Imaginary(inner)` 并委托 `inner.base`，避免把 st(0) 已算好的结果用 `fild qword [rsp]` 覆盖 |
 | float 取模 | 软件 fmod = l - trunc(l/r) * r，零 libc 依赖；float validator 支持 `%` 并拒绝未枚举运算/转换 |
-| 帧偏移守门人与值通道统一 | x86_64 帧分配由 `SretRule` 枚举 + `reconcile_frame_demand` 扫描单一真源：位域 RMW 不再手写帧偏移、trampoline band 按深链向量深度动态预留（`vec_need = max_vec_chain_depth × slot 字节`，替代原固定 512）、Decl 初始化 save/restore 与 sret watermark 配对；双通道（GP/x87 st(0)）经 `emit_operand_to_st0` 单一交界入口，`float_in_st0` 单一谓词识别标量浮点与 `Type::Imaginary(inner)`；REX 卫生门禁 (`scripts/check_rex_hygiene.sh`) 对 678 个「夹具×档位」组合零违规 |
+| 帧偏移守门人与值通道统一 | x86_64 帧分配由 `SretRule` 枚举 + `reconcile_frame_demand` 扫描单一真源：位域 RMW 不再手写帧偏移、trampoline band 按深链向量深度动态预留（`vec_need = max_vec_chain_depth × slot 字节`，替代原固定 512）、Decl 初始化 save/restore 与 sret watermark 配对；双通道（GP/x87 st(0)）经 `emit_operand_to_st0` 单一交界入口，`float_in_st0` 单一谓词识别标量浮点与 `Type::Imaginary(inner)`；REX 卫生门禁 (`scripts/checks/rex_hygiene.sh`) 对 678 个「夹具×档位」组合零违规 |
 | 向量临时槽带零预留与 complex LD 物化槽口径 | `vec_band_reserve(0) == 0`：没有任何向量类型的函数不再白开 512B，`vec_temp` 在 `vec_reserve=0` 且真被调用时 assert 报错而非静默越界；`sret_bytes_expr` 按 `complex_ld_slot`（每槽 32B）登记 `_Complex long double` 在比较、按值实参、叶子 rvalue 处的物化需求，`Expr::Binop` 左右子树求和（发射侧是 bump 分配，`||`/`&&` 左支不回收），避免 `complex-7.c` 等用例在冷缓存/无向量下报 E1128。 |
 | 复合字面量去重键 | `compound_lit_cache` 以 **AST 节点地址 + 对象尺寸** 为键（`(e as *const Expr as usize, sz)`），不序列化 `Expr` 的 Debug：内核类型图是递归指针图，`format!("{:?}", e)` 按字段指数膨胀（etnaviv_perfmon.c 6 个信号时单键申请 2.75GB，rc=137）。同一 TU 内 AST 不可变、地址稳定，节点身份正好等价于「同一复合字面量重复到访」。测试: `compound_literal_key_does_not_expand_recursive_struct_graph`（4 叉 × 12 层递归结构体） |
 | int128 `&&` / `||` | `or rdx, dst` 合并高 64 位后再 test |

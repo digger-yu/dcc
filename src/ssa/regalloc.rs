@@ -102,7 +102,7 @@ const POOL: [(&str, u8); 4] = [("rbx", 3), ("r12", 12), ("r14", 14), ("r15", 15)
 ///
 /// 剩下的 `rcx/rsi/rdi/r8/r9` 在本后端的写入点就是 SysV 参数装载与 varargs 计数，两者都
 /// 在 `emit_sysv_call` 内部，所以这个窗口的覆盖面是完整的。这个假设不靠口头保证：
-/// 错了会直接体现在 `check_opt_equivalence.sh`、夹具执行对拍与 gcc 交叉对拍上（本轮已跑）。
+/// 错了会直接体现在 `opt_equivalence.sh`、夹具执行对拍与 gcc 交叉对拍上（本轮已跑）。
 /// 剩下的号里，**`rcx` 也不能当家**：x86 的变长移位/循环移位把计数**强制放在 `%cl`**
 /// （`shl/shr/sal/sar/ror/rol` 的 `r/m, %cl` 形式，以及 `__builtin_rotateright8` 这类
 /// 内置）。它不是一个可以「用前存、用后取」的普通暂存位：任何一条变长移位都会写 `%cl`。

@@ -1,7 +1,7 @@
 # GCC dg Test Suite — dcc 手动跳过列表
 #
 # 每行一个文件名或相对路径（相对 gcc.dg 目录），支持 prefix* glob 与精确匹配；
-# 以 # 开头为注释。由 scripts/gcc_dg_test.sh 读取。
+# 以 # 开头为注释。由 scripts/upstream/gcc_dg_test.sh 读取。
 # dg-require-effective-target 不满足与 dg-skip-if 命中的用例由脚本自动跳过。
 
 # GCC 扩展类型 / builtin — 设计不支持

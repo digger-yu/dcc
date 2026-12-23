@@ -30,12 +30,12 @@ jobs:
 
       - name: Run gcc.dg compile tests
         # 同 torture.yml: `... | tee log || true` 把退出码吞干净。注意
-        # scripts/gcc_dg_test.sh 是**真的**会 exit 1（套件有失败 / dcc 不可执行 /
+        # scripts/upstream/gcc_dg_test.sh 是**真的**会 exit 1（套件有失败 / dcc 不可执行 /
         # suite 未安装），旧写法让这些信号从未在 CI 上露过面。这里保留「手动 job
         # 不因套件失败而红」的语义, 但把 rc 打进日志与 step 输出, 并且「没跑起来」
         # 一律判红。
         run: |
-          s=scripts/gcc_dg_test.sh
+          s=scripts/upstream/gcc_dg_test.sh
           [ -f "$s" ] || { echo "::error::$s 不存在"; exit 1; }
           bash -n "$s" || { echo "::error::$s 语法错误"; exit 1; }
           rc=0
@@ -49,7 +49,7 @@ jobs:
 
       - name: Run gcc.dg run tests
         run: |
-          s=scripts/gcc_dg_test.sh
+          s=scripts/upstream/gcc_dg_test.sh
           [ -f "$s" ] || { echo "::error::$s 不存在"; exit 1; }
           bash -n "$s" || { echo "::error::$s 语法错误"; exit 1; }
           rc=0
@@ -63,7 +63,7 @@ jobs:
 
       - name: Generate summary
         if: always()
-        run: bash scripts/gcc_dg_summary.sh dg_compile.log dg_run.log >> "$GITHUB_STEP_SUMMARY"
+        run: bash scripts/upstream/gcc_dg_summary.sh dg_compile.log dg_run.log >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload raw logs
         if: always()

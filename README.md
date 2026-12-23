@@ -67,8 +67,8 @@ target/release/dcc hello.c -o hello && ./hello
 
 make test                                # Tier-0 gates (see Testing)
 make bootstrap                           # dcc0 -> dcc1 -> dcc2, byte + semantic comparison
-bash scripts/setup_torture.sh            # sparse-fetch gcc.c-torture (~2 k + ~1.7 k tests)
-bash scripts/torture_test.sh all
+bash scripts/upstream/setup_torture.sh            # sparse-fetch gcc.c-torture (~2 k + ~1.7 k tests)
+bash scripts/upstream/torture_test.sh all
 ```
 
 Building needs a Rust 2021 toolchain **and** a host C compiler: the `zstd` crate compiles C
@@ -124,9 +124,9 @@ $ dcc --target aarch64-linux-gnu -O2 -c -o add.o add.c
 $ dcc --target riscv64-linux-gnu -O2 -c -o add.o add.c
 $ dcc --target x86_64-pc-windows-msvc -c -o add.obj add.c   # COFF
 $ dcc --target x86_64-linux-gnu -m16 -c -o setup.o setup.c   # ELF32/EM_386, .code16gcc
-$ make CC="$PWD/scripts/dcc-kernel-cc.sh" \
-       HOSTCC="$PWD/scripts/dcc-host-wrapper.sh" -j"$(nproc)" vmlinux   # all-dcc kernel tree
-$ bash scripts/runtime_closure.sh --audit    # no .cmd may start with gcc
+$ make CC="$PWD/scripts/kernel/dcc-kernel-cc.sh" \
+       HOSTCC="$PWD/scripts/kernel/dcc-host-wrapper.sh" -j"$(nproc)" vmlinux   # all-dcc kernel tree
+$ bash scripts/kernel/runtime_closure.sh --audit    # no .cmd may start with gcc
 ```
 
 ## Architecture
@@ -165,7 +165,7 @@ two binaries (`dcc`, `fixdep` — the Kbuild dependency tool).
 
 Two structural rules: the AST is the IR (each pass rewrites and re-reads the same source of
 truth, `Module::type_info()` gives structured type queries), and capability claims are derived
-from build artifacts — `scripts/probe_backend_features.sh` fails CI when the declared
+from build artifacts — `scripts/checks/backend_features.sh` fails CI when the declared
 `FeatureSet` and reality disagree.
 
 ## Supported C subset
@@ -202,7 +202,7 @@ behind each entry) and [`docs/backend_feature_matrix.md`](./docs/backend_feature
   RISC-V 64, ARM and MIPS 32 (each verified by assembling the text with the host `*-as`). `mips64` does not declare it: no `mips64-*-as` exists on the host to accept the text,
   so the capability stays probe-only. Where it is absent, use `-c`, which encodes the
   instructions directly.
-  `--asm-fallback=gas` covers unencodable *inline* asm, and `scripts/check_asm_text_parity.sh`
+  `--asm-fallback=gas` covers unencodable *inline* asm, and `scripts/checks/asm_text_parity.sh`
   keeps the two emitters aligned.
 - **TBAA is limited.** Strict aliasing currently enables scalar struct-member store forwarding
   across provably disjoint fields; there is no general type-based alias analysis.
@@ -262,23 +262,23 @@ fictitious mnemonics on the gcc side too), and `asmgoto-5` passes under GCC's
 local-register-variable semantics (an unobservable `register asm("rN")` binding is an
 ordinary local).
 Tests that `#include` siblings from `gcc.dg/` are skipped only
-when that directory is unavailable: `scripts/setup_torture.sh`
+when that directory is unavailable: `scripts/upstream/setup_torture.sh`
 auto-links `tests/gcc-dg` into the suite when present, so they
 run and pass (which is why the execute skip count is 0).
 
 No test in the suite fails, is skipped, or is `N/A`: every case runs, either on x86_64
-or on the dcc cross backend its `{ target ... }` names. `scripts/torture_gate.sh`
+or on the dcc cross backend its `{ target ... }` names. `scripts/upstream/torture_gate.sh`
 compares against `tests/skip/torture_known_fail_*.txt` and only
 allows that set to shrink.
 
 | Gate | Command / CI job |
 |---|---|
-| GCC `gcc.dg` subset | `scripts/gcc_dg_test.sh` · `gcc-dg.yml` |
+| GCC `gcc.dg` subset | `scripts/upstream/gcc_dg_test.sh` · `gcc-dg.yml` |
 | Diagnostic snapshots | `cargo test --test errors` (`DCC_UPDATE_SNAPSHOTS=1` to refresh) |
-| Back-end capability probe | `scripts/probe_backend_features.sh` · `consistency.yml` (matrix job) |
-| `-c` vs `-S` byte parity | `scripts/check_asm_text_parity.sh` · `consistency.yml` (parity job) |
+| Back-end capability probe | `scripts/checks/backend_features.sh` · `consistency.yml` (matrix job) |
+| `-c` vs `-S` byte parity | `scripts/checks/asm_text_parity.sh` · `consistency.yml` (parity job) |
 | Disassembly + reproducibility | `tests/disasm_snapshot.rs`, `tests/reproducibility.rs` |
-| Kernel build + QEMU boot | `scripts/kernel_pvh_verify.sh`, `scripts/kernel_full_check.sh`, `scripts/qemu_boot_matrix.sh` · `kernel-bench.yml` |
+| Kernel build + QEMU boot | `scripts/kernel/pvh_verify.sh`, `scripts/kernel/full_check.sh`, `scripts/kernel/qemu_boot_matrix.sh` · `kernel-bench.yml` |
 | Self-hosting | `make bootstrap` |
 
 Feature → fixture → test index is generated into [`docs/test_coverage.md`](./docs/test_coverage.md);
@@ -313,7 +313,7 @@ Two measurement rules are baked in, both learned from getting wrong numbers firs
   otherwise the report states that and falls back to wall/user CPU time plus static assembly size.
 
 The test program is cloned once into `tests/bench/turing_machine/` (gitignored) by
-`scripts/bench_vs_gcc.sh`; `scripts/bench_report.sh` is the bash report generator.
+`scripts/perf/bench_vs_gcc.sh`; `scripts/perf/bench_report.sh` is the bash report generator.
 
 ## Roadmap
 

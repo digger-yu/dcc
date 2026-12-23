@@ -561,7 +561,7 @@ pub fn optimize_with_full_target(
         // 不动点里做：它丢掉的臂可能让别的写入只剩一个值，反过来又喂给下一轮。
         //
         // 补 `opt_skipped` 守卫（以前只有 `probe_fn` 调用，
-        // `scripts/opt_pass_audit.sh:39-43` 从 `opt_skipped("…")` 抽名字时抽不到它）。
+        // `scripts/opt/pass_audit.sh:39-43` 从 `opt_skipped("…")` 抽名字时抽不到它）。
         let narrowed = if opt_skipped("narrow_switch_by_excluded_guard") {
             false
         } else {
@@ -765,7 +765,7 @@ pub fn optimize_with_full_target(
     //
     // 口径后果：`-O0` 的产物因此不再等于「AST 直译」的旧形状
     // （`tests/fixtures/g10_*.sha256` 因此重录）。允许 O0 变，但要求同档重复编译
-    // 逐字节一致 —— 由 `scripts/check_reproducible_output.sh` 的四档门禁钉住。
+    // 逐字节一致 —— 由 `scripts/checks/reproducible_output.sh` 的四档门禁钉住。
     if !opt_skipped("prune_dead_stores") {
         crate::facts::run_pass("prune_dead_stores", module, &mut facts, prune_dead_stores);
     }
@@ -902,7 +902,7 @@ fn opt_skipped(name: &str) -> bool {
 //
 // 两条纪律：
 //   1. 每个门的调用点必须保留**字面** `opt_skipped("name")` ——
-//      `scripts/opt_pass_audit.sh:39-43` 靠正则从本文件抽 pass 名，改写成变量就抽不到。
+//      `scripts/opt/pass_audit.sh:39-43` 靠正则从本文件抽 pass 名，改写成变量就抽不到。
 //   2. 门只能用精确且可驱动的判据（模块级 `any(...)` 或上游 pass 的 changed）；
 //      判为「可跳过」时用 [`gate_check_noop`] 在副本上证明跑一遍也不改树。
 

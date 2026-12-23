@@ -2,7 +2,7 @@
 //
 // `dcc a.c -o prog` 的历史实现是「先编临时 .o，再调 host cc 链接」。
 // 那样链接一步仍会起 gcc，于是内核构建里 HOSTCC 走到链接时无法满足「全链不许出现
-// gcc」，`scripts/dcc-host-wrapper.sh` 只好在 bash 里自己拼 crt1/crti/crtn + `-lc`
+// gcc」，`scripts/kernel/dcc-host-wrapper.sh` 只好在 bash 里自己拼 crt1/crti/crtn + `-lc`
 // + `-dynamic-linker` —— 同一套链接语义被迫存在两份（bash 一份、cc 一份）。
 //
 // 本模块把那一套搬进 dcc 自己：发现宿主 crt 启动文件、libc 搜索路径与动态解释器，

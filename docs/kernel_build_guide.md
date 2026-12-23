@@ -12,14 +12,14 @@
 
 | 阶段 | 允许 | 禁止 |
 |---|---|---|
-| 验收未通过（调试期） | 换 dcc 后 `kernel_purge_stale_objects.sh` 作废旧 `.o`；`--deps` / `--src` / `--insn` 定向作废；`cleanup_disk.sh --only 1`、`--cache-prune-minutes` 腾磁盘 | `make clean` / `mrproper`、手删整棵 `*.o`、删 `include/generated`、换一个 `O=` 目录从头来 |
+| 验收未通过（调试期） | 换 dcc 后 `purge_stale_objects.sh` 作废旧 `.o`；`--deps` / `--src` / `--insn` 定向作废；`cleanup_disk.sh --only 1`、`--cache-prune-minutes` 腾磁盘 | `make clean` / `mrproper`、手删整棵 `*.o`、删 `include/generated`、换一个 `O=` 目录从头来 |
 | 验收通过（收尾） | 一次 clean 之后的全新全量构建 + 引导复验 | 拿混版树（旧二进制 `.o` 与新二进制 `.o` 共存）的结果当结论 |
 
 为什么调试期不许 clean：
 
 * **时间**：allmodconfig 一轮 `-j6` 是数小时量级。clean 连宿主工具、`include/generated`、
   `.config` 一起拆，多付几十分钟，却不改变任何判据。
-* **正确性不靠 clean，靠产物级判据**：`kernel_purge_stale_objects.sh` 按「`.o` mtime 早于
+* **正确性不靠 clean，靠产物级判据**：`purge_stale_objects.sh` 按「`.o` mtime 早于
   dcc 二进制」+「`.comment=GCC`」两条二进制级判据删对象，正好覆盖「换编译器必须重编」的
   全部需求（第 5.1 节、第 5.2 节）。它等价于「只对受影响的 TU 做 clean」。
 * **磁盘不是 clean 的理由**：构建中腾空间用 第 8 节 的 `--cache-prune-minutes` / `--only 1`，
@@ -44,15 +44,15 @@ gcc 在这里只有一个身份：**对照基线**（`--partial` 的逐字节对
 
 ## 2. 四阶段验收装置
 
-一切从 `scripts/kernel_pvh_verify.sh` 走，四个阶段可单独跑：
+一切从 `scripts/kernel/pvh_verify.sh` 走，四个阶段可单独跑：
 
 ```bash
 export KERNEL_TREE=/root/linux-pvh-src BUILD=/root/pvh-lmc3 DCC_BIN=/root/dcc/target/release/dcc
 
-bash scripts/kernel_pvh_verify.sh --config   # 落配置（O= 外建，源码树不动）
-bash scripts/kernel_pvh_verify.sh --build    # 全树 make vmlinux，PATH 上摆 gcc 陷阱
-bash scripts/kernel_pvh_verify.sh --partial  # realmode 六个 .S 与 gcc -m16 逐字节对拍
-bash scripts/kernel_pvh_verify.sh --boot     # QEMU -kernel vmlinux，验到 Run /init
+bash scripts/kernel/pvh_verify.sh --config   # 落配置（O= 外建，源码树不动）
+bash scripts/kernel/pvh_verify.sh --build    # 全树 make vmlinux，PATH 上摆 gcc 陷阱
+bash scripts/kernel/pvh_verify.sh --partial  # realmode 六个 .S 与 gcc -m16 逐字节对拍
+bash scripts/kernel/pvh_verify.sh --boot     # QEMU -kernel vmlinux，验到 Run /init
 ```
 
 环境变量：`JOBS`（默认 2）、`KCONFIG`（默认 `localmodconfig`，压力项可传 `allmodconfig`、
@@ -82,8 +82,8 @@ delegates:  0        # 包装器日志里的 GCC-DELEGATE 行数
 
 ```bash
 # 配置：与构建用同一个 CC，否则 kbuild 会按 $(CC) --version 重写 .config（见 第 5.5 节）
-make -C "$KERNEL_TREE" O="$BUILD" CC=/root/dcc/scripts/dcc-kernel-cc.sh \
-     HOSTCC=/root/dcc/scripts/dcc-host-wrapper.sh HOSTLD=ld defconfig
+make -C "$KERNEL_TREE" O="$BUILD" CC=/root/dcc/scripts/kernel/dcc-kernel-cc.sh \
+     HOSTCC=/root/dcc/scripts/kernel/dcc-host-wrapper.sh HOSTLD=ld defconfig
 make -C "$KERNEL_TREE" O="$BUILD" CC=… HOSTCC=… localmodconfig < <(yes "")
 "$KERNEL_TREE/scripts/config" --file "$BUILD/.config" \
     -e PVH -d SUSPEND -d HIBERNATION -d ACPI_SLEEP -d IA32_EMULATION -d COMPAT
@@ -91,27 +91,27 @@ make -C "$KERNEL_TREE" O="$BUILD" CC=… HOSTCC=… olddefconfig
 
 # 构建
 make -C "$KERNEL_TREE" O="$BUILD" -j2 \
-     CC=/root/dcc/scripts/dcc-kernel-cc.sh \
-     HOSTCC=/root/dcc/scripts/dcc-host-wrapper.sh HOSTLD=ld vmlinux
+     CC=/root/dcc/scripts/kernel/dcc-kernel-cc.sh \
+     HOSTCC=/root/dcc/scripts/kernel/dcc-host-wrapper.sh HOSTLD=ld vmlinux
 ```
 
 `CC`/`HOSTCC` 的值会被按 shell 词法拆分，所以带参数的包装器可以直接写。宿主工具（`scripts/`、
 `tools/`）也走 dcc：`dcc-host-wrapper.sh` 是 `dcc -c` + 直接驱动 `ld`；`fixdep` 另有 Rust 版
-退路（`scripts/build_fixdep_dcc.sh`）。
+退路（`scripts/kernel/build_fixdep_dcc.sh`）。
 
 ## 4. 单个翻译单元重放
 
 全树日志只能告诉你哪个对象红了。要只看一个 TU，用构建树里现成的 `.cmd` 指纹重放：
 
 ```bash
-bash scripts/repro_kbuild_tu.sh /root/pvh-lmc3 arch/x86/kernel/apic/apic.o /tmp/apic.o
+bash scripts/kernel/repro_kbuild_tu.sh /root/pvh-lmc3 arch/x86/kernel/apic/apic.o /tmp/apic.o
 ```
 
 它读 `$BUILD/<dir>/.<obj>.cmd` 里的 `savedcmd`，截掉 objtool 段，改写 `-o` 后在 `$BUILD` 目录下执行。
 要把源文件换成自己写的复现件（借同一整套内核 include 路径与宏）：
 
 ```bash
-bash scripts/dcc_kernel_tu.sh /root/pvh-lmc3/t.c /tmp/t.o /root/pvh-lmc3
+bash scripts/kernel/dcc_kernel_tu.sh /root/pvh-lmc3/t.c /tmp/t.o /root/pvh-lmc3
 ```
 
 拿预处理产物缩小现场：把 `savedcmd` 里的 `-c -o …` 换成 `-E -o /tmp/x.i`，得到完整宏展开的单一文件。
@@ -124,10 +124,10 @@ bash scripts/dcc_kernel_tu.sh /root/pvh-lmc3/t.c /tmp/t.o /root/pvh-lmc3
 
 ```bash
 cd /root/dcc && cargo build --release -j2                     # 1) 只重编二进制
-bash scripts/kernel_purge_stale_objects.sh "$KERNEL_TREE" /root/dcc/target/release/dcc   # 2) 作废旧产物
+bash scripts/kernel/purge_stale_objects.sh "$KERNEL_TREE" /root/dcc/target/release/dcc   # 2) 作废旧产物
 make -C "$KERNEL_TREE" O="$BUILD" -j2 \
-     CC=/root/dcc/scripts/dcc-kernel-cc.sh \
-     HOSTCC=/root/dcc/scripts/dcc-host-wrapper.sh HOSTLD=ld vmlinux   # 3) 同一棵树续跑
+     CC=/root/dcc/scripts/kernel/dcc-kernel-cc.sh \
+     HOSTCC=/root/dcc/scripts/kernel/dcc-host-wrapper.sh HOSTLD=ld vmlinux   # 3) 同一棵树续跑
 ```
 
 kbuild 的 `if_changed` 只比命令行字符串，句子里写的是包装器路径 —— 编译器换版它不认，
@@ -162,7 +162,7 @@ kbuild 的 `if_changed` 只比命令行字符串，句子里写的是包装器�
 ```bash
 mkdir -p /root/dcc-tree-snap            # 路径自定，重点是这一轮树只认它
 install -m 0755 target/release/dcc /root/dcc-tree-snap/dcc
-bash scripts/kernel_purge_stale_objects.sh "$KERNEL_TREE" /root/dcc-tree-snap/dcc
+bash scripts/kernel/purge_stale_objects.sh "$KERNEL_TREE" /root/dcc-tree-snap/dcc
 # 之后实验随便重编 target/release/dcc；要把改动入树时重装快照再 purge
 ```
 
@@ -189,17 +189,17 @@ pgrep -af 'bin/cargo' | head        # arg0 是全路径，^cargo 匹配不到
 在同一个 `O=` 目录上用别的 CC 跑任何 `make`（哪怕只是 `prepare0` 重编宿主工具），
 syncconfig 都会按新 CC 重写 `CONFIG_CC_VERSION_TEXT` 及其派生旗标，下一轮全树从
 `include/generated` 起全部过期。要 gcc 版做对照就另开独立树（本项目用
-`GCC_BUILD=/root/pvh-gcc-rt`，`scripts/runtime_closure.sh --gcc-build` 会断言它与 `BUILD`
+`GCC_BUILD=/root/pvh-gcc-rt`，`scripts/kernel/runtime_closure.sh --gcc-build` 会断言它与 `BUILD`
 和源码树不是同一棵）。
 判本轮是不是增量只看日志开头：出现 `SYNC include/config/auto.conf.cmd` 就是从 prepare 重来。
 
 混进来的 gcc 对象不会让构建失败——kbuild 只比命令行字符串，`.cmd` 里写着 gcc 的对象就一直是
 gcc 产物。判断时**不要 grep `gcc` 子串**：`-I/usr/lib/gcc/…` 会让几乎每一行命中（实测 565 个
-误报）。跑 `bash scripts/runtime_closure.sh --audit`：它取每个 `.cmd` 的 `savedcmd_` 行，只看
+误报）。跑 `bash scripts/kernel/runtime_closure.sh --audit`：它取每个 `.cmd` 的 `savedcmd_` 行，只看
 `:=` 后的首个 token，`gcc` / `gcc-N` / `cc1` / `cc1plus` 即判污染。
 `arch/x86/kernel/{cet,ibt_selftest}.o` 就是这样在定向编译时留在树里的。
 
-全树版门禁是 `bash scripts/runtime_closure.sh --audit-cc1`：除 ``.cmd`` 首 token 外还扫产物的
+全树版门禁是 `bash scripts/kernel/runtime_closure.sh --audit-cc1`：除 ``.cmd`` 首 token 外还扫产物的
 `.comment`（`GCC: (` 与 `.GCC.command.line`，候选须 `readelf -S` 复核）。**不在 `vmlinux`
 依赖图上的构建输入照样要干净**：实测一轮 `make vmlinux` 会漏掉 7 个 host 工具
 （`gen_crc*table` / `mktables` / `mkregtable` / `xe_gen_wa_oob` / `conmakehash` /
@@ -207,7 +207,7 @@ gcc 产物。判断时**不要 grep `gcc` 子串**：`-I/usr/lib/gcc/…` 会让
 直接点文件目标（`lib/crc/gen_crc64table`、`drivers/clk/….dtbo`）会得到
 `Nothing to be done`，必须按**目录目标**（`make lib/crc/ …`）构建；而构建目录会因
 `tools/objtool/objtool` 比对象新而把目录内所有 `.o` 全部重编（见
-`kernel_build_with_wrappers.sh` 的增量体检警告），内置对象一旦变新就要重新拼 archive、
+`build_with_wrappers.sh` 的增量体检警告），内置对象一旦变新就要重新拼 archive、
 `vmlinux.a` 与重链。过程与数字见报告 第 8.21 节。
 
 ### 5.6 include 缓存与「同名头文件」解析
@@ -384,7 +384,7 @@ dcc 版本编出的对象时，逐条定向重编会陷入「修完这 10 条，
 判据（本轮 round 17 实测）：
 
 * 同一条符号在 `nm -u <obj>` 里是 `U`，但本模块没有任何 `T/t/W/w` 定义；
-* 用当前 `bin/dcc-kernel` 单独重放该 TU（`scripts/repro_kbuild_tu.sh`）后符号消失；
+* 用当前 `bin/dcc-kernel` 单独重放该 TU（`scripts/kernel/repro_kbuild_tu.sh`）后符号消失；
 * 对象 mtime 早于当前 dcc 二进制。
 
 满足这三条就不是「新缺陷」，而是旧产物。只要修复触及预处理语义、符号表/链接性、
@@ -392,7 +392,7 @@ dcc 版本编出的对象时，逐条定向重编会陷入「修完这 10 条，
 （`--deps`/`--src`/`--insn`）就不再能表达影响面，应直接跑默认 purge：
 
 ```bash
-bash scripts/kernel_purge_stale_objects.sh /root/build-7.1-all /root/dcc/bin/dcc-kernel
+bash scripts/kernel/purge_stale_objects.sh /root/build-7.1-all /root/dcc/bin/dcc-kernel
 ```
 
 它按「`.o` mtime 早于 dcc 二进制」+「`.comment=GCC`」删内核 TU 产物，保留
@@ -403,14 +403,14 @@ bash scripts/kernel_purge_stale_objects.sh /root/build-7.1-all /root/dcc/bin/dcc
 ## 6. 产物检查
 
 ```bash
-bash scripts/kernel_scan_jump_table.sh "$BUILD/vmlinux"     # 期望 ok=N bad_nop=0
-bash scripts/kernel_frame_hist.sh "$BUILD"                  # 序言帧分布（对照 gcc 树）
-bash scripts/kernel_cc_asm_repro.sh                         # @cc 不可见输出绑定检查
-bash scripts/runtime_closure.sh --audit                     # 每个 .cmd 的首 token 必须是 dcc 包装器
-bash scripts/runtime_closure.sh --audit-cc1                 # 同上 + 产物 .comment 全树；含 host 工具/dtbo
-bash scripts/runtime_closure.sh --stress                    # -smp 4 + virtio-net，两侧 26 行 RT|/MOD| 逐字节比
-bash scripts/kernel_boot_gate.sh                            # gate 档：到 /init 即 PASS，panic 在 /init 之前算失败
-INITRD_GZ=… bash scripts/kernel_boot_gate.sh --target       # target 档：debug_pagealloc=on + gzip，必须出现 init 收尾标记
+bash scripts/kernel/scan_jump_table.sh "$BUILD/vmlinux"     # 期望 ok=N bad_nop=0
+bash scripts/kernel/frame_hist.sh "$BUILD"                  # 序言帧分布（对照 gcc 树）
+bash scripts/kernel/cc_asm_repro.sh                         # @cc 不可见输出绑定检查
+bash scripts/kernel/runtime_closure.sh --audit                     # 每个 .cmd 的首 token 必须是 dcc 包装器
+bash scripts/kernel/runtime_closure.sh --audit-cc1                 # 同上 + 产物 .comment 全树；含 host 工具/dtbo
+bash scripts/kernel/runtime_closure.sh --stress                    # -smp 4 + virtio-net，两侧 26 行 RT|/MOD| 逐字节比
+bash scripts/kernel/boot_gate.sh                            # gate 档：到 /init 即 PASS，panic 在 /init 之前算失败
+INITRD_GZ=… bash scripts/kernel/boot_gate.sh --target       # target 档：debug_pagealloc=on + gzip，必须出现 init 收尾标记
 readelf -SW "$BUILD/vmlinux" | grep -E 'altinstr|jump_table'
 ```
 
@@ -478,10 +478,10 @@ export ulimit -s 262144         # objtool 递归校验需要，见 第 6 节
 ## 8. 磁盘
 
 ```bash
-bash scripts/cleanup_disk.sh --dry          # 先看占用，不删
-bash scripts/cleanup_disk.sh                # 安全档（1–6，不动 target/）
-bash scripts/cleanup_disk.sh --only 1       # 只清 ~/.dcc 缓存（可达数十 GB）
-bash scripts/cleanup_disk.sh --cache-prune-minutes 90   # 构建中途腾磁盘：只清 90 分钟没写过的条目
+bash scripts/ci/cleanup_disk.sh --dry          # 先看占用，不删
+bash scripts/ci/cleanup_disk.sh                # 安全档（1–6，不动 target/）
+bash scripts/ci/cleanup_disk.sh --only 1       # 只清 ~/.dcc 缓存（可达数十 GB）
+bash scripts/ci/cleanup_disk.sh --cache-prune-minutes 90   # 构建中途腾磁盘：只清 90 分钟没写过的条目
 ```
 
 构建进行中**不要**跑默认档：第 6 项会整棵清空 `.work_tmp/`，那里放着调试现场；
@@ -541,4 +541,4 @@ bash scripts/cleanup_disk.sh --cache-prune-minutes 90   # 构建中途腾磁盘�
 
 * [dcc-kernel-build-verify-report.md](dcc-kernel-build-verify-report.md) — 实测结果、缺陷账目、复现链
 * [support_features.md](support_features.md) — 能力与缺口矩阵
-* `scripts/kernel_pvh_verify.sh` 头部注释 — 为什么走 PVH、四阶段各自做什么
+* `scripts/kernel/pvh_verify.sh` 头部注释 — 为什么走 PVH、四阶段各自做什么

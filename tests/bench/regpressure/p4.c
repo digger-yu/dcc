@@ -1,6 +1,6 @@
 /* 寄存器压力微基准：4 个活跃累加器（k 个变量在循环里互相累加）。
  *
- * 用法与口径见 scripts/reg_quality_metrics.sh：
+ * 用法与口径见 scripts/opt/reg_quality_metrics.sh：
  *   dcc/gcc -O2 -S 后统计 run() 循环体的指令数与栈帧访问数。
  *
  * 为什么是「k 个累加器互相累加」：它让 k 个值在**整个循环体里同时活跃**，

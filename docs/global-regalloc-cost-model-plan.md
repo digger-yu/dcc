@@ -236,7 +236,7 @@ $$
   1. **正确性**：`speedtest1 --verify` 哈希仍为
      `65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`（若上游改动改变了
      基线则同日同源重录并说明）；`make opt-eq` 0 OPT-DIFF；`make test` 全绿；
-     `check_fixtures.sh`、REX 卫生无新增；
+     `check.sh`、REX 卫生无新增；
   2. **静态/帧**：VdbeExec 静态指令 ≤ 同日默认基线、`frame_mem` 明确下降
      （建议首轮目标 ≥10%，对应现在 2230 条里的可省访存），`.text` 不增；
   3. **动态**：callgrind `--testset main` 动态 Ir 低于同日默认基线（以 ≥1% 为
@@ -295,9 +295,9 @@ grep -E 'sqlite3VdbeExec.*(dispatch-skip-budget|dispatch-struct)|func=sqlite3Vdb
     /tmp/p2-strict.log
 
 # 静态/帧指标
-bash /root/dcc/scripts/reg_quality_metrics.sh --cc dcc --obj /tmp/p2-base.o \
+bash /root/dcc/scripts/opt/reg_quality_metrics.sh --cc dcc --obj /tmp/p2-base.o \
     --fn sqlite3VdbeExec --label base
-bash /root/dcc/scripts/reg_quality_metrics.sh --cc dcc --obj /tmp/p2-strict.o \
+bash /root/dcc/scripts/opt/reg_quality_metrics.sh --cc dcc --obj /tmp/p2-strict.o \
     --fn sqlite3VdbeExec --label strict
 ```
 
@@ -713,7 +713,7 @@ strict dcc -O2 sqlite3VdbeExec insn=10985 frame_mem=2230 loop_insn=10711
     验证哈希 `65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`；
   - `make opt-eq`（`JOBS=8`，622 夹具）：**0 OPT-DIFF**、`COMPILE-FAIL` 103（存量：
     NOMAIN 72 / CROSS-TU 25 / SRC-REJECT 6）、exit 0；
-  - `scripts/check_fixtures.sh`：全过；`cargo test --release --lib ssa::` 237 passed；
+  - `scripts/fixtures/check.sh`：全过；`cargo test --release --lib ssa::` 237 passed；
   - 反汇编快照：仅 `cmpsf-1` 变化（帧 `0xe0→0xb0`、循环不再展开成重复栈访存），
     已按 `DCC_UPDATE_DISASM_SNAPSHOTS` 重录并复核。
   - 集成测试 1934 passed / 1 failed（`compound_assignment_evaluates_rhs_before_lhs_value_like_gcc`
@@ -843,7 +843,7 @@ analysis-only 通道并完成步骤 2/3（严格路径已不再是验收前置�
      （`--verify main,cte,orm,fp --memdb :memory:`）；
    - `make opt-eq`：622 夹具 **0 OPT-DIFF、0 COMPILE-FAIL**（原 103 条按
      harness 语义分离为 97 COMPILE-ONLY + 6 SOURCE-REJECT，见 §5.24）、exit 0；
-   - `scripts/check_fixtures.sh`：全过（scanned=181）；
+   - `scripts/fixtures/check.sh`：全过（scanned=181）；
    - `cargo test --release --lib ssa::`：**239 passed**；
    - `cargo test --release --test integration home_cost`：2 passed；
    - 反汇编快照 `disasm_snapshot`：passed。
@@ -897,7 +897,7 @@ analysis-only 通道并完成步骤 2/3（严格路径已不再是验收前置�
 5. **门禁**：
    - `make opt-eq`：622 夹具 **0 OPT-DIFF、0 COMPILE-FAIL**（97 COMPILE-ONLY /
      6 SOURCE-REJECT，见 §5.24）、exit 0；
-   - `scripts/check_fixtures.sh`：全过；`cargo test --release --lib ssa::`：
+   - `scripts/fixtures/check.sh`：全过；`cargo test --release --lib ssa::`：
      239 passed；`cargo test --release --test integration home_cost`：2 passed；
    - `disasm_snapshot`：passed；验证哈希与 §5.22 一致；
    - 全量 `cargo test --release --test integration`：修完 §5.24 的 C++ 复合赋值
@@ -924,7 +924,7 @@ analysis-only 通道并完成步骤 2/3（严格路径已不再是验收前置�
    - 全量 `cargo test --release --test integration`：**1936 passed / 0 failed /
      6 ignored**。
 2. **修复 `make opt-eq` 的 COMPILE-FAIL 假债（原 103 条）**
-   - `scripts/check_opt_equivalence.sh` 原先直接用源编译+链接可执行文件，
+   - `scripts/checks/opt_equivalence.sh` 原先直接用源编译+链接可执行文件，
      把「无 main / 依赖另一 TU 的链接失败」与「语料要求特殊 flags 的预期拒绝」
      全部记成 `COMPILE-FAIL`，造成 72 NOMAIN + 25 CROSS-TU + 6 SRC-REJECT。
    - 现改为：先看链接失败是否只含 `undefined reference`/缺 `_start`，若是则
@@ -937,7 +937,7 @@ analysis-only 通道并完成步骤 2/3（严格路径已不再是验收前置�
      6 条预期拒绝夹具均由 gcc 同 flags 拒绝，不是编译器债。
    - 全量 `make opt-eq` 最终输出：
      `OPT-DIFF: 0 COMPILE-FAIL: 0 COMPILE-ONLY: 97 SOURCE-REJECT: 6`，
-     622 夹具、exit 0；`check_fixtures.sh`、`disasm_snapshot`、`ssa::` 门禁均过。
+     622 夹具、exit 0；`check.sh`、`disasm_snapshot`、`ssa::` 门禁均过。
 
 
 ### 5.25 2026-12-17 恢复 6 条 ignored 集成测试，全部转绿
@@ -958,7 +958,7 @@ analysis-only 通道并完成步骤 2/3（严格路径已不再是验收前置�
 - `cargo test --release --lib ssa::`：239 passed / 0 ignored；
 - `cargo test --release --test disasm_snapshot`：1 passed；
 - `make opt-eq`：`OPT-DIFF: 0 COMPILE-FAIL: 0 COMPILE-ONLY: 97 SOURCE-REJECT: 6`，exit 0；
-- `scripts/check_fixtures.sh`：全过；
+- `scripts/fixtures/check.sh`：全过；
 - 验证哈希保持 `65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`。
 
 
@@ -984,4 +984,4 @@ analysis-only 通道并完成步骤 2/3（严格路径已不再是验收前置�
     `65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`；
   - `make opt-eq`：**0 OPT-DIFF / 0 COMPILE-FAIL**；`cargo test --release --test
     integration`：1942 passed / 0 failed / 0 ignored；`ssa::` 239 passed；
-    `disasm_snapshot` 1 passed；`check_fixtures.sh` 全过。
+    `disasm_snapshot` 1 passed；`check.sh` 全过。

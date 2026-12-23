@@ -1500,7 +1500,7 @@ impl<'a> IrLowerer<'a> {
     /// 与 `&obj.f` 的成员寻址**同一条算式** (`class_of_object_type` +
     /// [`IrLowerer::field_offset_in_class`], 后者只查布局层的展平字段表, 基类
     /// 字段已在里面): 「链接期初值里写的偏移」与「代码里读的偏移」因此不可能
-    /// 各算一份而漂移 —— 那正是 `scripts/cpp_abi_layout_gcc_diff.sh` 逐条对拍
+    /// 各算一份而漂移 —— 那正是 `scripts/cpp/abi_layout_gcc_diff.sh` 逐条对拍
     /// 要抓的静默错偏移。
     pub fn offset_of_class_member(&self, ty: &CxxType, field: &str) -> Result<u64, LowerIrError> {
         // [cmacro]/4: `offsetof` 的第二实参是 member-designator, 可以是

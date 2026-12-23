@@ -166,7 +166,7 @@ parameter 'patterns'`：`const char *const patterns[]` 退化后的指针本身�
 
 ### 第 9 节 收尾审计的用户态读数（2026-11-26/27）
 
-**torture 60 的 `-O2/-O0` 比**（R=3，取中位；`scripts/torture_ratio.sh`）：final
+**torture 60 的 `-O2/-O0` 比**（R=3，取中位；`scripts/upstream/torture_ratio.sh`）：final
 1006 ms → 1084 ms = **×1.08**，HEAD（`7f9794b8`）3968 ms → 4045 ms = ×1.02。两腿都远低于
 第 9 节 的 2.3× 门。注意总时间不能跨二进制比较：HEAD 参考二进制 90 MB（带 debuginfo），
 60 个进程的启动开销把总时间抬高约 3 倍；能比的是比值。
@@ -257,10 +257,10 @@ qemu/KVM 环境问题。rseq 在 2 vCPU 上 scale-bound：三次尝试（`-o 120
 
 ### 2026-12-16 编译期门禁与 P0–P4 性能整改
 
-- **P0 门禁**：`scripts/check_sqlite_compile_perf.sh` 从单一 `-O2` 扩为 `-O0..-O3`
+- **P0 门禁**：`scripts/upstream/check_sqlite_compile_perf.sh` 从单一 `-O2` 扩为 `-O0..-O3`
   四档，按文档基线 `5fdc69e9` 的每档 dcc/gcc 比值做同机同档 gcc 标定，并输出
   `DCC_PHASE_TIMES=1` 的 preprocess/parse/optimize/codegen 分阶段读数；新增
-  `scripts/check_sqlite_runtime_perf.sh`（`make check-sqlite-runtime`）校验
+  `scripts/upstream/check_sqlite_runtime_perf.sh`（`make check-sqlite-runtime`）校验
   speedtest1 `-O2` 的交错中位数比值与 Verification Hash。
   最终四档编译期中位数：O0 2445 / O1 5959 / O2 9923 / O3 10439 ms，全部 PASS；
   speedtest1 `-O2`：gcc 4158 ms vs dcc 7474 ms（比值 1.797，基线 2.15），哈希一致 PASS。

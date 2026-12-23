@@ -24,8 +24,8 @@ all: build test-all kernel-full-build
 # 与 build 一起产出，避免「编译能过、链接报 undefined reference」。
 MSAN_RT := $(DCC_REPO)/lib/dcc_msan_runtime.o
 
-$(MSAN_RT): src/runtime/dcc_msan_runtime.c scripts/build_msan_runtime.sh
-	bash scripts/build_msan_runtime.sh "$(MSAN_RT)"
+$(MSAN_RT): src/runtime/dcc_msan_runtime.c scripts/build/msan_runtime.sh
+	bash scripts/build/msan_runtime.sh "$(MSAN_RT)"
 
 msan-runtime: $(MSAN_RT)
 
@@ -40,34 +40,34 @@ build: $(MSAN_RT)
 #      汇总器不判绿（否则就是新的假绿源）。它自带 -j6 / --test-threads=2 限流，
 #      所以这里**不传 JOBS**（本文件默认的 JOBS=$(nproc) 会把机器顶满）；
 #      要改并发用 `JOBS=... TEST_THREADS=... make test` 显式覆盖。
-#   3) check_fixtures.sh     —— fixture 门禁本体
-#   4) check_fixtures_selftest.sh —— 元门禁（证明 3 真的会红）
+#   3) check.sh     —— fixture 门禁本体
+#   4) selftest.sh —— 元门禁（证明 3 真的会红）
 # 失败即红 —— 不设 `|| true`，不做任何降级。
 test:
 	cargo build --tests -j6
-	DCC_REPO="$(DCC_REPO)" bash scripts/cargo_test_summary.sh
-	DCC_REPO="$(DCC_REPO)" bash scripts/check_fixtures.sh
-	DCC_REPO="$(DCC_REPO)" bash scripts/check_fixtures_selftest.sh
+	DCC_REPO="$(DCC_REPO)" bash scripts/ci/cargo_test_summary.sh
+	DCC_REPO="$(DCC_REPO)" bash scripts/fixtures/check.sh
+	DCC_REPO="$(DCC_REPO)" bash scripts/fixtures/selftest.sh
 
-# test-all = Tier 0 全量 + tests/fixtures/smoke 端到端冒烟（scripts/test_all.sh 只做薄编排，
+# test-all = Tier 0 全量 + tests/fixtures/smoke 端到端冒烟（scripts/ci/test_all.sh 只做薄编排，
 # 不复制任何断言逻辑；以前它没有任何调用点，此处接入）。门禁不在这里重复跑。
 # 末尾再接入优化档位执行等价门禁：Tier 0 不跑 -O 档位，而优化器的正确性定义恰好
 # 是「不改行为」—— 本轮修完的一批静默误编译（死循环/SEGV/截断）全部由它暴露。
 opt-eq: build
-	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" JOBS="$(JOBS)" bash scripts/check_opt_equivalence.sh
+	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" JOBS="$(JOBS)" bash scripts/checks/opt_equivalence.sh
 
 # x86_64 产物的 REX 卫生不变式（以 objdump 为权威）：多余位 = 0，`%ah..%bh` = 0。
 # 为什么不只靠 `rex_matrix` 那套穷举矩阵：矩阵只能覆盖能被独立调用的发射点，而表达式
 # 发射器（位域/原子/蹦床…）藏在 IR 上下文里。这条门禁扫**产物**，所以任何发射点写坏
 # 都会被点名（正是靠它把 42 条存量一次性点名到 0）。
 rex-hygiene: build
-	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" bash scripts/check_rex_hygiene.sh
+	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" bash scripts/checks/rex_hygiene.sh
 
 # 交叉后端的字节基线（arm/mips）。`verify` 模式：基线缺失或产物漂移都置红，
 # 不允许在 CI 里悄悄重写基线。这个门禁曾经没有任何调用点且实为空跑（夹具路径全部
 # 不存在、目标开关写错），现在既修了脚本也接进了这里。
 golden-cross: build
-	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" bash scripts/arm_mips_golden_baseline.sh verify
+	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" bash scripts/checks/arm_mips_golden.sh verify
 
 # P16 软件流水的产物级核对。流水有一类失败是 gcc 差分**查不出来**的：准入闸门被重构
 # 弄得永不触发时，产物只是「少优化」，依旧与 gcc 逐字节一致。所以这里用两个独立读数
@@ -75,7 +75,7 @@ golden-cross: build
 # `DCC_SSA_OFF=pipe` 同一函数的反汇编。反向对照已验：给 dcc 包一层永久
 # `DCC_SSA_OFF=pipe` 后本门禁报 6 项并 exit 1。
 pipe-structure: build
-	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" bash scripts/check_pipe_structure.sh
+	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" bash scripts/checks/pipe_structure.sh
 
 # 自家反汇编（`-S` 读数）的逐字命中率。`# UNKNOWN` 不影响产物，所以没有任何用例会
 # 因它变多而红；而 rex_matrix 那 15 个矩阵的判据止于「读回来的名字必须是意图那个」，
@@ -101,11 +101,11 @@ pipe-structure: build
 # 错位之后读出来的是**有名字**的假指令（实测残渣 `fmuls 99(%rcx)`、`movsxd (%r12)`），
 # `# UNKNOWN` 一条都不报；`f???`、`shift` 这类有名无实的占位符同样是计数盲区。
 disasm-cov: build
-	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" LEVELS="0 2" CEILING=0 bash scripts/check_disasm_coverage.sh
+	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" LEVELS="0 2" CEILING=0 bash scripts/checks/disasm_coverage.sh
 
 test-all: test
-	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" bash scripts/test_all.sh
-	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" JOBS="$(JOBS)" bash scripts/check_opt_equivalence.sh
+	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" bash scripts/ci/test_all.sh
+	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" JOBS="$(JOBS)" bash scripts/checks/opt_equivalence.sh
 	$(MAKE) rex-hygiene
 	$(MAKE) pipe-structure
 	$(MAKE) disasm-cov
@@ -113,31 +113,31 @@ test-all: test
 	$(MAKE) torture-all
 
 torture-setup:
-	bash scripts/setup_torture.sh
+	bash scripts/upstream/setup_torture.sh
 
 # 安装本地 git 钩子（当前只有 pre-commit：gcc.c-torture -O0 fail 必须为 0）。
-# 判据看 scripts/git-hooks/pre-commit 的头注释，这里不重述；它不代替 `make test`。
+# 判据看 scripts/hooks/pre-commit 的头注释，这里不重述；它不代替 `make test`。
 # 四档全量的 torture 归 `make torture-all`（test-all 末尾会调用），钩子只跑 -O0：
 # 把 29 分钟的档位扫描塞进每次提交，结果是所有人都去加 --no-verify。
 hooks:
-	bash scripts/install_git_hooks.sh
+	bash scripts/hooks/install.sh
 
 torture: build torture-setup
-	bash scripts/torture_test.sh all
+	bash scripts/upstream/torture_test.sh all
 
 # 四档（-O0/-O1/-O2/-O3）全语料。提交钩子只跑 -O0，这一档是它的超集，
 # 由 `make test-all` 收尾调用。
 torture-all: build torture-setup
-	LEVELS="0 1 2 3" JOBS="$(JOBS)" bash scripts/torture_test.sh all
+	LEVELS="0 1 2 3" JOBS="$(JOBS)" bash scripts/upstream/torture_test.sh all
 
 kernel-full-build: build
-	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" KERNEL_DIR="$(KERNEL_DIR)" JOBS="$(JOBS)" LOG="$(LOG)" bash scripts/kernel_full_build.sh
+	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" KERNEL_DIR="$(KERNEL_DIR)" JOBS="$(JOBS)" LOG="$(LOG)" bash scripts/kernel/full_build.sh
 
 kernel-full-check: build
-	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" KERNEL_DIR="$(KERNEL_DIR)" bash scripts/kernel_full_check.sh
+	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" KERNEL_DIR="$(KERNEL_DIR)" bash scripts/kernel/full_check.sh
 
 clean-cache:
-	bash scripts/cleanup_disk.sh --all
+	bash scripts/ci/cleanup_disk.sh --all
 
 # gcc vs dcc 基准：运行时 / 编译期 / 体积。测试程序默认放在
 # tests/bench/turing_machine（首次运行自动浅克隆，已 gitignore），结果落 bench-results/。
@@ -145,7 +145,7 @@ clean-cache:
 # 宿主有降频时务必绑核：make bench PIN_CPU=2
 bench: build
 	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" PIN_CPU="$(PIN_CPU)" \
-	  bash scripts/bench_vs_gcc.sh
+	  bash scripts/perf/bench_vs_gcc.sh
 
 # SQLite amalgamation 基准（编译期 + 运行时）。源码默认放 tests/bench/sqlite
 # （首次运行自动下载 amalgamation，已 gitignore）；已有源码用
@@ -153,7 +153,7 @@ bench: build
 bench-sqlite: build
 	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" PIN_CPU="$(PIN_CPU)" \
 	  SQLITE_DIR="$(SQLITE_DIR)" COMPILE_ROUNDS="$(COMPILE_ROUNDS)" \
-	  RUN_ROUNDS="$(RUN_ROUNDS)" bash scripts/bench_sqlite.sh
+	  RUN_ROUNDS="$(RUN_ROUNDS)" bash scripts/upstream/bench_sqlite.sh
 
 bench-all: bench bench-sqlite
 
@@ -161,16 +161,16 @@ bench-all: bench bench-sqlite
 # 源文件可用 SQLITE_C=<sqlite3.c> 覆盖；中位数 3 轮，只认 PASS/FAIL。
 check-sqlite-compile: build
 	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" SQLITE_C="$(SQLITE_C)" \
-	  bash scripts/check_sqlite_compile_perf.sh
+	  bash scripts/upstream/check_sqlite_compile_perf.sh
 
 # SQLite speedtest1 -O2 运行时回归门禁（交错中位数 + Verification Hash）。
 check-sqlite-runtime: build
 	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" SQLITE_SRC="$(SQLITE_SRC)" \
-	  bash scripts/check_sqlite_runtime_perf.sh
+	  bash scripts/upstream/check_sqlite_runtime_perf.sh
 
 # 渲染件写到 docs/dcc-gcc-bench-report.md（入仓）；原始样本在 bench-results/（gitignore）。
 bench-report:
-	DCC_REPO="$(DCC_REPO)" REPORT_OUT="$(REPORT_OUT)" bash scripts/bench_report.sh
+	DCC_REPO="$(DCC_REPO)" REPORT_OUT="$(REPORT_OUT)" bash scripts/perf/bench_report.sh
 
 # ── gcc.dg 套件拆分 (解决单跑太久、中间无输出) ──
 # 把 gcc.dg 套件按文件号均匀切成 8 片, 每片是一个可独立运行/调试的
@@ -181,28 +181,28 @@ bench-report:
 # 注: 用显式目标而非模式规则, 避免 GNU Make 把 gcc-dg-<N> 误匹配到内置隐含规则。
 gcc-dg-1: build
 	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" JOBS="$(JOBS)" \
-	  bash scripts/gcc_dg_test.sh all --shard 1/8 2>&1 | tee dg-1.log
+	  bash scripts/upstream/gcc_dg_test.sh all --shard 1/8 2>&1 | tee dg-1.log
 gcc-dg-2: build
 	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" JOBS="$(JOBS)" \
-	  bash scripts/gcc_dg_test.sh all --shard 2/8 2>&1 | tee dg-2.log
+	  bash scripts/upstream/gcc_dg_test.sh all --shard 2/8 2>&1 | tee dg-2.log
 gcc-dg-3: build
 	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" JOBS="$(JOBS)" \
-	  bash scripts/gcc_dg_test.sh all --shard 3/8 2>&1 | tee dg-3.log
+	  bash scripts/upstream/gcc_dg_test.sh all --shard 3/8 2>&1 | tee dg-3.log
 gcc-dg-4: build
 	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" JOBS="$(JOBS)" \
-	  bash scripts/gcc_dg_test.sh all --shard 4/8 2>&1 | tee dg-4.log
+	  bash scripts/upstream/gcc_dg_test.sh all --shard 4/8 2>&1 | tee dg-4.log
 gcc-dg-5: build
 	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" JOBS="$(JOBS)" \
-	  bash scripts/gcc_dg_test.sh all --shard 5/8 2>&1 | tee dg-5.log
+	  bash scripts/upstream/gcc_dg_test.sh all --shard 5/8 2>&1 | tee dg-5.log
 gcc-dg-6: build
 	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" JOBS="$(JOBS)" \
-	  bash scripts/gcc_dg_test.sh all --shard 6/8 2>&1 | tee dg-6.log
+	  bash scripts/upstream/gcc_dg_test.sh all --shard 6/8 2>&1 | tee dg-6.log
 gcc-dg-7: build
 	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" JOBS="$(JOBS)" \
-	  bash scripts/gcc_dg_test.sh all --shard 7/8 2>&1 | tee dg-7.log
+	  bash scripts/upstream/gcc_dg_test.sh all --shard 7/8 2>&1 | tee dg-7.log
 gcc-dg-8: build
 	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" JOBS="$(JOBS)" \
-	  bash scripts/gcc_dg_test.sh all --shard 8/8 2>&1 | tee dg-8.log
+	  bash scripts/upstream/gcc_dg_test.sh all --shard 8/8 2>&1 | tee dg-8.log
 
 gcc-dg: build
 	@for n in 1 2 3 4 5 6 7 8; do \
@@ -210,4 +210,4 @@ gcc-dg: build
 	done
 
 bootstrap: build
-	DCC="$(DCC)" bash scripts/bootstrap.sh
+	DCC="$(DCC)" bash scripts/build/bootstrap.sh

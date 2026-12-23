@@ -4,7 +4,7 @@
 #[cfg(unix)]
 fn arch_x86_wrapper_preserves_supported_kernel_flags() {
     let script =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/arch_x86_compile.sh");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/kernel/arch_x86_compile.sh");
     let temp = std::env::temp_dir().join(format!("dcc-arch-wrapper-{}", std::process::id()));
     fs::create_dir_all(temp.join("arch/x86/kernel")).expect("create wrapper fixture");
     fs::write(temp.join("arch/x86/kernel/foo.c"), "int foo(void) { return 0; }\n")
@@ -87,7 +87,7 @@ fn gcc_cc1plus_bootstrap_gate() {
         None => return,
     };
     let script =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/cc1plus_bootstrap.sh");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/gcc/cc1plus_bootstrap.sh");
     let build_dir = std::env::temp_dir().join(format!("dcc-cc1plus-gate-{}", std::process::id()));
     let output = Command::new("bash")
         .arg(&script)
@@ -119,15 +119,15 @@ fn gcc_cc1plus_bootstrap_gate() {
 #[cfg(unix)]
 fn strict_full_build_exports_required_kernel_gates() {
     let script =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/kernel_full_check.sh");
-    let text = fs::read_to_string(script).expect("read kernel_full_check.sh");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/kernel/full_check.sh");
+    let text = fs::read_to_string(script).expect("read full_check.sh");
 
     assert!(text.contains("STRICT_FULL_BUILD"), "{text}");
     // 全树验收改由统一构建配方与帧/栈门禁编排，旧的 BUILD_*/REQUIRE_* 直传
     // 已被统一构建脚本取代；这里钉的是新契约。
-    assert!(text.contains("kernel_build_with_wrappers.sh"), "必须走统一构建配方：{text}");
-    assert!(text.contains("kernel_frame_baseline.sh"), "{text}");
-    assert!(text.contains("kernel_stack_chain.sh"), "{text}");
+    assert!(text.contains("build_with_wrappers.sh"), "必须走统一构建配方：{text}");
+    assert!(text.contains("frame_baseline.sh"), "{text}");
+    assert!(text.contains("stack_chain.sh"), "{text}");
     assert!(text.contains("STRICT=\"$STRICT_FULL_BUILD\""), "{text}");
     assert!(text.contains("KERNEL_DIR"), "{text}");
     assert!(text.contains("BUILD"), "{text}");
@@ -143,18 +143,18 @@ fn strict_kernel_scripts_reject_missing_artifacts() {
     let _ = fs::remove_dir_all(&temp);
 
     let smoke = Command::new("/bin/bash")
-        .arg(root.join("scripts/kernel_build_smoke.sh"))
+        .arg(root.join("scripts/kernel/build_smoke.sh"))
         .env("KERNEL_DIR", &temp)
         .env("REQUIRE_KERNEL_DIR", "1")
         .output()
-        .expect("run kernel_build_smoke.sh");
+        .expect("run build_smoke.sh");
     let smoke_stdout = String::from_utf8_lossy(&smoke.stdout);
     assert!(!smoke.status.success(), "stdout: {smoke_stdout}");
     assert!(smoke_stdout.contains("FAIL: kernel tree missing"));
     assert!(!smoke_stdout.contains("SKIP:"));
 
     let modpost = Command::new("/bin/bash")
-        .arg(root.join("scripts/modpost_link.sh"))
+        .arg(root.join("scripts/kernel/modpost_link.sh"))
         .env("KERNEL_DIR", &temp)
         .env("STRICT_MODPOST", "1")
         .output()
@@ -165,7 +165,7 @@ fn strict_kernel_scripts_reject_missing_artifacts() {
     assert!(!modpost_stdout.contains("SKIP:"));
 
     let vmlinux = Command::new("/bin/bash")
-        .arg(root.join("scripts/vmlinux_regress.sh"))
+        .arg(root.join("scripts/kernel/vmlinux_regress.sh"))
         .env("VMLINUX", temp.join("vmlinux"))
         .env("REQUIRE_VMLINUX", "1")
         .output()

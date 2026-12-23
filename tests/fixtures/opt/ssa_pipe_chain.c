@@ -9,7 +9,7 @@
  *     写地址形状当前只被准入护住，而不是被发射序自检护住）。
  *   * `chain_load4`：4 级依赖**载入**链、trip=32 ⇒ depth=2，旧的 `depth>1` 保守判据
  *     会拒它；现在由真轮转格（`rot_cells` 非空）接受。它同时是
- *     `scripts/check_pipe_structure.sh` 末行「接受计数」从 2 变 3 的来源 —— 那条计数
+ *     `scripts/checks/pipe_structure.sh` 末行「接受计数」从 2 变 3 的来源 —— 那条计数
  * 是本仓「到底收到了几个循环」的唯一产物级读数，只查上面两个函数会漏掉
  *     整个轮转层（形态上它们与 depth=1 的塌缩流水没有区别）。
  *
@@ -36,7 +36,7 @@ int chain5_24(void){int a=0,b=0,c=0,d=0,e=0;for(int i=0;i<24;i++){a+=1;b+=a;c+=b
 /* 依赖链的每一级都是一次数组载入 ⇒ 载入延迟把 stage 拉开到 depth=2：同基名的两份值
  * 必须同时保留，旧判据因此整条拒收。现在每份值住自己的轮转格（`b_s1` 等），所以这个
  * 循环能被流水。它与 `rot_flat`（算术链、depth=1）的差别就是「塌缩模型」与「真轮转」
- * 的差别，`scripts/check_pipe_structure.sh` 的 objdump 交叉确认对两者都成立。*/
+ * 的差别，`scripts/checks/pipe_structure.sh` 的 objdump 交叉确认对两者都成立。*/
 int chain_load4(void){int s=0;for(int i=0;i<32;i++){int a=idx[i&7]+1;int b=idx[a&7]+1;int c=idx[b&7]+1;int d=idx[c&7]+1;s+=d;}return s;}
 int main(void){
   int x[8]; for(int i=0;i<8;i++) x[i]=i*3;

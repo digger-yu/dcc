@@ -23,7 +23,7 @@
 
 ## 2. What "all-dcc" means here
 
-Build driven through `scripts/dcc-kernel-cc.sh` / `scripts/dcc-host-wrapper.sh`. Falsifiable in
+Build driven through `scripts/kernel/dcc-kernel-cc.sh` / `scripts/kernel/dcc-host-wrapper.sh`. Falsifiable in
 three ways, all zero for this build:
 
 * trap `PATH` (`gcc`, `cc`, `g++`, `c++`, `clang`, `ld.bfd` → exit 99): **0 hits**;
@@ -102,7 +102,7 @@ kernel path).
 34 disassembly snapshots and five `g10_*.sha256` baselines re-frozen: with numbers/padding
 normalised all 34 instruction streams are unchanged — only frame sizes moved (section 5.12).
 
-`scripts/torture_test.sh all`: **3 717 passed / 0 failed / 0 skipped / 0 na** with an empty
+`scripts/upstream/torture_test.sh all`: **3 717 passed / 0 failed / 0 skipped / 0 na** with an empty
 `tests/skip/torture_skip.txt`. Cases whose `{ dg-do ... { target ... } }` names a cross target
 that dcc has a backend for run on that backend instead of being dropped: `mipscop-1..4`
 (`{ target mips*-*-* }`) via `--target mips-linux-gnu`, `pr96998`
@@ -137,7 +137,7 @@ pre-existing memory cliff, not a layout regression).
 
 ### 5.11 `"+m"` output bound to the `"=@ccz"` slot at `-O2`
 
-Reproducer `scripts/kernel_cc_asm_repro.sh` (`arch/x86/include/asm/rmwcc.h` shape):
+Reproducer `scripts/kernel/cc_asm_repro.sh` (`arch/x86/include/asm/rmwcc.h` shape):
 
 | | `-O0` | `-O2` before | `-O2` after |
 |---|---|---|---|
@@ -298,16 +298,16 @@ Full build/boot recipe: `docs/kernel_build_guide.md`. The gates, in order:
 
 ```bash
 KERNEL_TREE=/root/linux-pvh-src BUILD=/root/pvh-lmc3 DCC_BIN=target/release/dcc \
-  bash scripts/kernel_pvh_verify.sh --config --build --partial --boot
-bash scripts/kernel_scan_jump_table.sh /root/pvh-lmc3/vmlinux   # ok=5053 bad_nop=0
-bash scripts/kernel_cc_asm_repro.sh                             # section 5.11, rc=0
-bash scripts/kernel_frame_hist.sh /root/pvh-lmc3                # 0x20/0x60 dominate
+  bash scripts/kernel/pvh_verify.sh --config --build --partial --boot
+bash scripts/kernel/scan_jump_table.sh /root/pvh-lmc3/vmlinux   # ok=5053 bad_nop=0
+bash scripts/kernel/cc_asm_repro.sh                             # section 5.11, rc=0
+bash scripts/kernel/frame_hist.sh /root/pvh-lmc3                # 0x20/0x60 dominate
 cargo test --release --no-fail-fast -- --test-threads=2         # one known C++ EH failure
-JOBS=4 bash scripts/torture_test.sh all                         # fail=0
+JOBS=4 bash scripts/upstream/torture_test.sh all                         # fail=0
 ```
 
-Per-defect reproducers are the suite's own cases; `scripts/opt_pass_audit.sh` and
-`scripts/frame_band_probe.sh` document theirs in their headers.
+Per-defect reproducers are the suite's own cases; `scripts/opt/pass_audit.sh` and
+`scripts/probes/frame_band_probe.sh` document theirs in their headers.
 
 ## 7. What is not verified / known gaps
 
@@ -460,7 +460,7 @@ its own tracer (trap storm). 16 TUs in this shape across 40 150 `.cmd`. `cli.rs`
 
 ### 8.14 Full-tree rebuild and kselftest pass rate (2026-11-23)
 
-Purged 39 342 stale `.o` (`kernel_purge_stale_objects.sh`, 0 gcc fallbacks), kept 790 newer than
+Purged 39 342 stale `.o` (`purge_stale_objects.sh`, 0 gcc fallbacks), kept 790 newer than
 the binary. Build: `rc=0`, 25 519 `CC` / 118 `AS` / 2 818 `LD` / 361 `AR`, 10 865 `.ko`,
 `vmlinux` 287 571 896 B, traps empty, `--audit` 67 205 `.cmd` all dcc, 06:12→16:56 `-j8`.
 
@@ -561,7 +561,7 @@ Then #122 died at 144 s with the **same static key read opposite ways**: `lruvec
 in `fs/exec.o` 19/19, `mm/readahead.o` 17/17, `kernel/exit.o` 11/11, `security/commoncap.o` 1/1,
 `ipc/mqueue.o` 1/1 (plus the 17 in `mm/swap.o` already rebuilt) — the stale `vmlinux.o` keeps 66
 and is skipped. Image **#124** 291 913 504 B: 0 mismatches, `proc_maps_race` 3/3.
-Guard: `scripts/audit_jump_label_sites.py` (exit 0/1/2; whole tree 40 105 `.o`, 10 159 with
+Guard: `scripts/kernel/audit_jump_label_sites.py` (exit 0/1/2; whole tree 40 105 `.o`, 10 159 with
 `__jump_table`, 131 666 entries, 0 bad). Also: `register asm` functions bail out of SSA
 (`local_register_asm_bails_out_before_ssa_regalloc`), since `__val_gu asm("dx")` is hard ABI.
 Leftover: objtool UACCESS warnings on `__do_sys_waitid` after recompiling `kernel/exit.o`; the
@@ -575,7 +575,7 @@ of 900 objects), built-in membership by full relative path → **183 built-in ca
 Real bugs: `atl1c_get_regs` (44 sites), `regmap_i2c_smbus_i2c_read_reg16`,
 `trace_output.c:print_array`, `x509_note_signature`. 224 objects recompiled; **#125**
 291 916 496 B, jump-label audit clean, boots to `/init` at 185 s on one CPU. Guard:
-`scripts/audit_void_ptr_step.py` (0/40 105 objects bad).
+`scripts/kernel/audit_void_ptr_step.py` (0/40 105 objects bad).
 
 ### 8.20 Inline-asm `sym(%reg)`: `SymMem` variant, 32S channel, image #126 (2026-11-26)
 
@@ -622,7 +622,7 @@ This section *is* the audit; every clause is read back from the tree, not from t
 | clone+drop ≤ 5 % | torture60 0.49 % (1.18 % of user); `fs/open.i` **11.40 %** (HEAD 10.86 %) | **NOT MET** (8.23.4) |
 | SQLite `-O2` peak RSS ≤ 5.0 GB | amalgamation gone from the machine; proxy only: kernel-TU peak 472–502 MiB, `perf --check` within 0.54 % | **NOT VERIFIABLE** (8.23.5) |
 | hot-TU frame sum ≤ 1.3× gcc | ratchet PASS (351 808 B ×0.999, p95 304 B); matched-symbol `dcc/gcc` **4.28×** (2.09× `fs/open.o`); plan decision #7 keeps 1.3× as a reported target | **PARTIAL** (8.23.4) |
-| PID 1 chain ≤ 10 500 B | `kernel_stack_chain.sh --check` PASS: 10 320 B over 55 frames (baseline 10 448 ×1.01) | PASS |
+| PID 1 chain ≤ 10 500 B | `stack_chain.sh --check` PASS: 10 320 B over 55 frames (baseline 10 448 ×1.01) | PASS |
 | gate tier reaches `/init` | re-run on #127 (`tmpx/gate-127-final.log`): `PASS … 87s`, 1 passed / 0 failed; `boot-gate.log` now carries #127 with zero `stack guard page`/panic lines | PASS |
 | target tier (W40) reaches `/init` | re-run and hardened: 90 s under `debug_pagealloc=on` + gzip initramfs; init prints `/proc`, `/sys`, `uname`, reboots (8.23.2) | PASS |
 | kselftest stack-class crashes cleared | 8 collections on #127 (8.23.3): **55 ok / 1 not ok** across seven that finished; rseq 5 ok before its cap (8.23.6); zero stack-guard/Oops lines | PASS |

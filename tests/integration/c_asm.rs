@@ -1447,7 +1447,7 @@ fn register_home_and_cleanup_survive_every_declaration_path() {
 ///
 /// 修前 -O0 实测 `bv=0`、file-scope 的 `gv=4294967467`（gcc 与 -O2 都是 171）：绑定
 /// 路径是两次裸 64 位 `mov`，只有「宽源赋给窄绑定变量」才暴露。这份夹具放在
-/// `tests/fixtures/c/` 里，因此 `check_opt_equivalence.sh` 也会逐档盯住它。
+/// `tests/fixtures/c/` 里，因此 `opt_equivalence.sh` 也会逐档盯住它。
 #[test]
 fn asm_register_binding_honors_declared_width() {
     let source = include_str!("../fixtures/c/register_binding_width.c");
@@ -6723,55 +6723,6 @@ void set_imm16(struct tss *t) {
 // （kselftest breakpoints 42.6s 现场，CR2 = `steal_time+0x10` 的链接地址）。
 //
 // 期望字节全部以 GAS 实测为准（`gcc -c` 同一份源码后 `objdump -dr`）。
-
-/// `.text` 原始字节（按节提取）。
-fn symmem_text_bytes(obj: &std::path::Path) -> Vec<u8> {
-    let bin = obj.with_extension("text.bin");
-    let out = Command::new("objcopy")
-        .args(["-O", "binary", "-j", ".text"])
-        .arg(obj)
-        .arg(&bin)
-        .output()
-        .expect("objcopy");
-    assert!(out.status.success(), "objcopy: {:?}", out);
-    let bytes = fs::read(&bin).expect("read .text");
-    let _ = fs::remove_file(&bin);
-    bytes
-}
-
-/// `.rela.text` 里 32S 重定位的 `(offset, "sym+addend")` 列表。
-fn symmem_abs32_relocs(obj: &std::path::Path) -> Vec<(u64, String)> {
-    let out = Command::new("readelf")
-        .args(["-rW"])
-        .arg(obj)
-        .output()
-        .expect("readelf -rW");
-    assert!(out.status.success(), "readelf: {:?}", out);
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    let mut rels = Vec::new();
-    for line in text.lines() {
-        if !line.contains("R_X86_64_32S") {
-            continue;
-        }
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        // 形如：`000000000004  00030000000b R_X86_64_32S  0000000000000000 steal_time + 10`
-        if cols.len() < 5 {
-            continue;
-        }
-        let Ok(off) = u64::from_str_radix(cols[0], 16) else {
-            continue;
-        };
-        let sym = cols[4].to_string();
-        let addend = cols.get(5).copied().unwrap_or("");
-        let addend = if addend == "+" {
-            cols.get(6).copied().unwrap_or("0")
-        } else {
-            "0"
-        };
-        rels.push((off, format!("{sym}+{addend}")));
-    }
-    rels
-}
 
 /// 四条指令 + ret 的 `.text` 必须与 GAS 逐字节一致。
 ///

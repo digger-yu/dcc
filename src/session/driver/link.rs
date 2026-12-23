@@ -455,7 +455,7 @@ fn host_sanitizer_flags(cfg: &Config) -> Vec<String> {
             None => eprintln!(
                 "dcc: warning: -fsanitize=memory 需要自带 runtime \
                  （lib/dcc_msan_runtime.o），未找到会报 undefined reference；\
-                 先跑 scripts/build_msan_runtime.sh 或设 DCC_MSAN_RUNTIME"
+                 先跑 scripts/build/msan_runtime.sh 或设 DCC_MSAN_RUNTIME"
             ),
         }
     }

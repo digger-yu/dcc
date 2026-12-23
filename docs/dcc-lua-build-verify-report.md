@@ -11,7 +11,7 @@ normalisation the output is line-identical to the `gcc -O2` baseline in all
 before `486cd49f`**: `-O1/-O2/-O3` aborted before running any test file
 (`rc=134`). The defect is fixed and its root cause is recorded in section 7.
 
-The Lua functional/performance gate `scripts/bench_lua.sh` is `OK`,
+The Lua functional/performance gate `scripts/upstream/bench_lua.sh` is `OK`,
 and `fib(32)` at dcc `-O2` is 122 ms vs 84 ms for gcc `-O2`, i.e. 1.45× (table below).
 The base `-fPIC -shared` modules and whole-archive checks pass; the
 `-flto -shared` sub-arm currently fails in host `ld` (section 3.3).
@@ -19,7 +19,7 @@ The base `-fPIC -shared` modules and whole-archive checks pass; the
 ## Performance at a glance: dcc vs gcc at all four levels
 
 Lua `fib(32)`, clean rebuild per level on an otherwise idle host,
-`bash`'s `EPOCHREALTIME`, best of 5 (`scripts/bench_lua.sh`, `ITERATIONS=5`).
+`bash`'s `EPOCHREALTIME`, best of 5 (`scripts/upstream/bench_lua.sh`, `ITERATIONS=5`).
 Both compilers were built from scratch at each of the four levels, so each
 row is dcc `-On` against gcc `-On` on the same workload. `1.00×` would be
 parity; method and re-measurement are in section 5.
@@ -44,8 +44,8 @@ reproduce script and the open gaps. SQLite results are recorded separately in
 `docs/dcc-sqlite-build-verify-report.md`.
 
 **Re-run on 2026-12-16 with `29b4bb59`, not carried over:**
-`scripts/bench_lua.sh` (`OK`, four levels, output identical to `gcc -O2`), all
-three suite paths through `scripts/check_lua_suite_diff.sh` (`RESULT: PASS`,
+`scripts/upstream/bench_lua.sh` (`OK`, four levels, output identical to `gcc -O2`), all
+three suite paths through `scripts/upstream/check_lua_suite_diff.sh` (`RESULT: PASS`,
 12/12 normalised comparisons line-identical to `gcc -O2`, 550 / 416 / 328 lines,
 `final OK !!!` everywhere). The shared-object gate base/whole-archive checks
 pass, while its `-flto -shared` sub-arm currently fails in host `ld` (section
@@ -141,7 +141,7 @@ two targets are **not** interchangeable.
 line and dcc, like gcc, does not care about the position (the Makefile's own
 `CC= gcc -std=gnu99`, line 9). This document uses `MYCFLAGS` because overriding
 `CC` would otherwise silently drop that default `-std=gnu99`.
-`scripts/check_lua_suite_diff.sh` uses a third form — it assigns `CFLAGS=` on the
+`scripts/upstream/check_lua_suite_diff.sh` uses a third form — it assigns `CFLAGS=` on the
 make command line, which replaces the Makefile's `CFLAGS` wholesale, so `-std=gnu99`
 is carried there and is *not* also appended to `CC` (section 2 shows the resulting single
 `-O` line).
@@ -160,7 +160,7 @@ is carried there and is *not* also appended to `CC` (section 2 shows the resulti
 * **Path B-full** — the same stock `make linux` binary, but running plain
   `all.lua` (no `_U=true`), i.e. the non-portable tests are *not* skipped
   (~416 lines, 27–28 test files). It costs one extra run per level and covers
-  the area path B gives up; `scripts/check_lua_suite_diff.sh` runs all three.
+  the area path B gives up; `scripts/upstream/check_lua_suite_diff.sh` runs all three.
 
 ### 3.3 `libs/*.so` (dcc-built) and `LD_LIBRARY_PATH=/tmp/rllib`
 
@@ -203,7 +203,7 @@ What the dcc-built modules contain (`-O2 -fPIC`, sysv + GNU hash tables, no `TEX
 | `lib21.so` | 1 (`luaopen_lib21`) | 0 | `libc.so.6` |
 | `lib2-v2.so` | 1 (`luaopen_lib2`) | 12 | `libc.so.6` |
 
-The table is a gate now, not prose: `scripts/check_shared_object.sh` rebuilds the
+The table is a gate now, not prose: `scripts/checks/shared_object.sh` rebuilds the
 five modules with dcc and asserts per artifact `ET_DYN` / no `PT_INTERP`, exactly one
 `T luaopen_*` with the expected name, the expected count of `U lua_*`, `DT_GNU_HASH`,
 `DT_SONAME`, no `TEXTREL`, `DT_NEEDED` libc, and a successful `dlopen(RTLD_LAZY)` +
@@ -212,7 +212,7 @@ five modules with dcc and asserts per artifact `ET_DYN` / no `PT_INTERP`, exactl
 real Lua-host loading (including `lib2`/`lib21`), and whole-archive checks pass.
 The `-flto -shared` sub-arm (5 modules) currently fails at host `ld` with
 `R_X86_64_PC32 ... .eh_frame ... can not be used when making a shared object`;
-`scripts/check_shared_object.sh` reports `checks=20 fails=5 skips=1 (musl)` — the
+`scripts/checks/shared_object.sh` reports `checks=20 fails=5 skips=1 (musl)` — the
 previous green run was at `532a3759` (`2026-12-11`).
 
 The undefined `lua_*` are resolved at load time from the executable's exported
@@ -266,7 +266,7 @@ an error.
 ## 4. Verification results
 
 Re-run 2026-12-16 (compiler `29b4bb59`, `sha256 = a57b1e00…`)
-with `scripts/check_lua_suite_diff.sh`
+with `scripts/upstream/check_lua_suite_diff.sh`
 (`LEVELS="0 1 2 3" VARIANTS="ltests plain user"`); every level is a clean rebuild, the
 reference is the same script's `gcc -O2` tree. "identical" below means **after noise
 normalisation, line for line** (section 4.1), and every run also ends in `final OK !!!` with
@@ -306,7 +306,7 @@ dcc modules*, and the same modules also load in the gcc-built host.
 
 Both compilers print the same number of lines on every path (550 / 416 / 328), and after
 normalisation the effective output is 456 / 326 / 268 lines. The normaliser
-(`scripts/lua_suite_norm.sh`, 21 noise categories, each with a value-range check) rewrites
+(`scripts/upstream/lua_suite_norm.sh`, 21 noise categories, each with a value-range check) rewrites
 random seeds, pids, temp paths, timings, GC counters and progress dots; anything not in one
 of those categories stays in the diff. Two instruments keep it honest, both run by the
 script: the **same gcc tree run twice** must normalise to the same text (that is how the
@@ -355,7 +355,7 @@ differ only in the temp-file name and the random seed.
 
 ### 4.3 Regression signal
 
-`scripts/check_opt_equivalence.sh` over the C fixture corpus (614 files) reports
+`scripts/checks/opt_equivalence.sh` over the C fixture corpus (614 files) reports
 **5 OPT-DIFF** entries, in three files:
 
 ```
@@ -377,7 +377,7 @@ The other repository gates at the earlier `532a3759` verification snapshot:
 `cargo test --release` passes (4145 unit + 1897 integration tests, 0 failed),
 `--test disasm_snapshot` and `--test integration opt` (26 cases) pass, and the
 torture gate reports `pass=14863 fail=0 skip=5` across `-O0`…`-O3`. Those five skips were not compiler failures but harness bookkeeping:
-`scripts/torture_test.sh` read every `dg-skip-if` line as a level skip and ignored the
+`scripts/upstream/torture_test.sh` read every `dg-skip-if` line as a level skip and ignored the
 target clause, so `{ pdp11-*-* } { "-O0" }` counted as "skip at -O0" on x86_64, and two
 cases whose premise dcc already meets (`asmgoto-5.c` asm-goto output reloads at `-O0`,
 `20030216-1.c` constant propagation at `-O1`) were skipped on gcc's conservative
@@ -406,7 +406,7 @@ from 135 to 122 ms (−9.6%) and `-O3` from 135 to 128 ms (−5.2%), with `-O0`
 173 ms and `-O1` 133 ms. All four dcc builds produced identical `luafull.lua`
 output (`bench_lua: OK`, 0 build-fail, 0 output-diff).
 
-SQLite numbers are measured by `scripts/bench_sqlite.sh` (upstream
+SQLite numbers are measured by `scripts/upstream/bench_sqlite.sh` (upstream
 `speedtest1`) and recorded in `docs/dcc-sqlite-build-verify-report.md`.
 
 ## 6. Reproduce
@@ -461,15 +461,15 @@ for o in 0 1 2 3; do
   ( cd "$s" && PATH="$d:$PATH" "$d/lua" -e "_U=true" all.lua )
 done
 
-LEVELS="0 1 2 3" VARIANTS="ltests plain user" bash ~/dcc/scripts/check_lua_suite_diff.sh
-bash ~/dcc/scripts/lua_suite_norm.sh --selftest     # 51 checks, half of them "must be red"
+LEVELS="0 1 2 3" VARIANTS="ltests plain user" bash ~/dcc/scripts/upstream/check_lua_suite_diff.sh
+bash ~/dcc/scripts/upstream/lua_suite_norm.sh --selftest     # 51 checks, half of them "must be red"
 
 # 3. dcc-built shared objects: ELF structure + real loading (section 3.3)
 #     expect RESULT: PASS (30 checks); a missing musl toolchain is a SKIP, not a pass.
-bash ~/dcc/scripts/check_shared_object.sh
+bash ~/dcc/scripts/checks/shared_object.sh
 
 # 4. Performance (section 5)
-ITERATIONS=5 bash ~/dcc/scripts/bench_lua.sh
+ITERATIONS=5 bash ~/dcc/scripts/upstream/bench_lua.sh
 ```
 
 ## 7. What is not verified
@@ -478,7 +478,7 @@ The list below is a boundary of **coverage** or of *evidence scope*, not a known
 Section 4 gives the evidence for everything that *has* run. The final bullets
 record defects these runs did find — all fixed and pinned by regression cases.
 
-- `-shared` is verified on x86-64 Linux with GNU `ld` only. `scripts/check_shared_object.sh`
+- `-shared` is verified on x86-64 Linux with GNU `ld` only. `scripts/checks/shared_object.sh`
   is the gate (section 3.3): five modules, `-flto -shared`, `-shared --whole-archive`, real
   `dlopen`/`dlsym` (including `lib2.so`/`lib21.so`, which the Lua suite never loads).
   `-flto` is pinned as “accepted, same ELF shape, loadable”, not as “an LTO pass merges
@@ -552,11 +552,11 @@ extra `OPT-DIFF` entries.
 
 The remaining `-shared`, `--whole-archive` and ELF export defects these runs
 pinned earlier are fixed and covered by
-`tests/integration/c_link_debug.rs` and `scripts/check_shared_object.sh`.
+`tests/integration/c_link_debug.rs` and `scripts/checks/shared_object.sh`.
 Defects found by the SQLite runs are listed in
 `docs/dcc-sqlite-build-verify-report.md`.
 
 - Deep-corpus evidence: paths A/B/B-full cover the Lua official suite at all
   four levels (12 comparisons, line-identical after noise normalisation), and
-  `scripts/check_shared_object.sh` covers the five dcc-built modules with ELF,
+  `scripts/checks/shared_object.sh` covers the five dcc-built modules with ELF,
   `dlopen`/`dlsym`, `-flto -shared` and `-shared --whole-archive` checks.

@@ -14,7 +14,7 @@
 #   * `bench_finish()`：统一汇总计时样本失败、打印裁决行并 exit
 #
 # 用法（source 之后调用；调用方须先给 OUT/ITERATIONS 赋值）：
-#   source "$HERE/lib/bench_common.sh"
+#   source "$HERE/../lib/bench_common.sh"
 #   bench_require_compilers "$DCC" "$REFCC"   # DCC/参考编译器可执行性
 #   bench_init                                # 建 OUT/ART、选时钟、failures=0
 #   say "..."

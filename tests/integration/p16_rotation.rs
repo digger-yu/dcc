@@ -29,7 +29,7 @@
 // 之前必须已被写过**。
 //
 // 主题子文件内不得写行首 `fn`（tests/README.md 规则 2；
-// scripts/gen_coverage_index.sh 的 STRUCT-HELPER 要求行首 `fn` 数与测试属性数相等；
+// scripts/fixtures/coverage_index.sh 的 STRUCT-HELPER 要求行首 `fn` 数与测试属性数相等；
 // 注：那条自检是**子串**计数，所以本注释里也不得写出那个属性字面串，否则会多出
 // 一条幽灵用例。所以下面的解析器都就近嵌套在测试体里，重复一处换不污染命名面。
 
@@ -299,7 +299,7 @@ fn p16_rotation_cell_names_respect_existing_user_locals() {
 
 /// 准入闸门的接受数必须因本轮而**变大**，而且增量正好是那个轮转形状：
 /// `tests/fixtures/opt/ssa_pipe_chain.c` 的 `header=` 记录数 2 → 3（
-/// `scripts/check_pipe_structure.sh` 末行的「接受」读数随之 4 → 6，它按 `^fn ` 行计，
+/// `scripts/checks/pipe_structure.sh` 末行的「接受」读数随之 4 → 6，它按 `^fn ` 行计，
 /// 每个接受循环出两行）。关掉轮转必须退回 2。
 #[test]
 fn p16_gate_fixture_acceptance_count_grows_by_the_rotated_loop() {
@@ -333,7 +333,7 @@ fn p16_gate_fixture_acceptance_count_grows_by_the_rotated_loop() {
                 .contains("[P16] chain_load4#for.body 未流水：需要超过一级轮转寄存器（本层不做）"),
         "chain_load4 必须是「旧拒 → 新收」的那一条，否则接受数的变化与轮转无关"
     );
-    // 四条既有拒因不得因本轮改动而漂移（check_pipe_structure.sh 硬编码同一条清单）。
+    // 四条既有拒因不得因本轮改动而漂移（pipe_structure.sh 硬编码同一条清单）。
     for (func, why) in [
         ("ch_store", "归纳变量初值不是区域外的唯一常量定义"),
         ("red", "无跳迭代重叠"),

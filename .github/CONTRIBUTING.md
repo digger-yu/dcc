@@ -10,8 +10,8 @@ and no silent failure anywhere in the toolchain.
 cargo build --release
 cargo build --tests
 cargo test --release          # lib + every top-level test target
-bash scripts/check_fixtures.sh             # every fixture is referenced and exists
-bash scripts/check_fixtures_selftest.sh    # proves the check above can actually go red
+bash scripts/fixtures/check.sh             # every fixture is referenced and exists
+bash scripts/fixtures/selftest.sh    # proves the check above can actually go red
 ```
 
 `make test` runs that Tier-0 set; `make test-all` adds the wider suite (option-equivalence,
@@ -23,7 +23,7 @@ triage order are in [docs/ci_guide.md](../docs/ci_guide.md).
 A capability may only be claimed if something can see it in the build output.
 
 - Back-end features are declared in `FeatureSet` (`src/codegen/shared/features.rs`) and checked
-  by `scripts/probe_backend_features.sh` against `docs/backend_feature_matrix.md`. If the probe
+  by `scripts/checks/backend_features.sh` against `docs/backend_feature_matrix.md`. If the probe
   and the declaration disagree, CI fails. Do not upgrade a `◐` (accept-level) cell to `✅`
   without an artifact-level judge.
 - Nothing may fail silently. An option that cannot be honored warns or errors; a pass that no
@@ -42,7 +42,7 @@ A capability may only be claimed if something can see it in the build output.
 - Diagnostics are snapshot-tested: `tests/fixtures/errors/<name>.{c,stderr.snap}`, refreshed
   with `DCC_UPDATE_SNAPSHOTS=1 cargo test --test errors --release`. Changing the output layout
   means bumping `DIAGNOSTIC_FORMAT_VERSION` in `tests/errors.rs`.
-- After touching `tests/`, regenerate the index: `bash scripts/gen_coverage_index.sh`.
+- After touching `tests/`, regenerate the index: `bash scripts/fixtures/coverage_index.sh`.
   `docs/test_coverage.md` is machine-generated; hand edits there get overwritten.
 - Structure contracts (why each of the above is shaped that way): `tests/README.md`.
 
@@ -84,7 +84,7 @@ located.
 A Rust 2021 toolchain **and** a host C compiler (`zstd-sys` compiles C). Optional, and only
 needed to run the corresponding gates locally: `<triple>-as` for the assembly-parity job,
 `qemu-system-x86_64` for the boot matrix, a Linux source tree for
-`scripts/kernel_full_check.sh`, and a GCC checkout for the libiberty / cc1plus gates.
+`scripts/kernel/full_check.sh`, and a GCC checkout for the libiberty / cc1plus gates.
 
 ## 8. Getting in touch
 

@@ -23,7 +23,7 @@ jobs:
         # 套件拉取只走一个入口: 本地与 CI 用同一个脚本, 否则 CI 的稀疏
         # 检出子集会与本地不一致 —— 缺 gcc.dg/gcc.target 兄弟文件时包装
         # 测试被整例跳过, 甚至把 include not found 算成编译失败。
-        run: bash scripts/setup_torture.sh
+        run: bash scripts/upstream/setup_torture.sh
 
       - name: Run compile tests
         # 旧写法 `bash scripts/x.sh 2>&1 | tee log || true` 有两层掩盖:
@@ -34,7 +34,7 @@ jobs:
         # 套件本身的失败不判红(新编译器上它会长期红, 长期红的门禁等于没有门禁),
         # 但「压根没跑起来」必须红。
         run: |
-          s=scripts/torture_compile_test.sh
+          s=scripts/upstream/torture_compile_test.sh
           [ -f "$s" ] || { echo "::error::$s 不存在"; exit 1; }
           bash -n "$s" || { echo "::error::$s 语法错误"; exit 1; }
           rc=0
@@ -48,7 +48,7 @@ jobs:
 
       - name: Run execute tests
         run: |
-          s=scripts/torture_execute_test.sh
+          s=scripts/upstream/torture_execute_test.sh
           [ -f "$s" ] || { echo "::error::$s 不存在"; exit 1; }
           bash -n "$s" || { echo "::error::$s 语法错误"; exit 1; }
           rc=0
@@ -61,7 +61,7 @@ jobs:
           fi
 
       # `DCC_FACTS_OFF=1` 必须真跑一条腿，否则这个开关等于不存在。
-      # 判据与 `scripts/check_opt_equivalence.sh` 同一口径：同一份源码 -O0/-O1/-O2/-O3
+      # 判据与 `scripts/checks/opt_equivalence.sh` 同一口径：同一份源码 -O0/-O1/-O2/-O3
       # 的 stdout（抹掉地址）与退出码必须一致，以 -O0 为基准。
       # 同时跑 `DCC_FACTS_STRICT=1`：让 PreservesFacts 安全网参与真实产物编译。
       - name: Facts combinations torture60 four-level equivalence
@@ -109,4 +109,4 @@ jobs:
 
       - name: Generate summary
         if: always()
-        run: bash scripts/torture_summary.sh compile_test.log execute_test.log >> "$GITHUB_STEP_SUMMARY"
+        run: bash scripts/upstream/torture_summary.sh compile_test.log execute_test.log >> "$GITHUB_STEP_SUMMARY"

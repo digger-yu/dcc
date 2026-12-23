@@ -400,7 +400,7 @@ Module(AST) ──► 函数划分/节分配 ──► AST 直译(指令选择) 
 
 ### 8.2 QEMU 16 位 harness
 
-`tests/x86_16/` + `scripts/x86_16_verify.sh`：
+`tests/x86_16/` + `scripts/checks/x86_16_verify.sh`：
 
 - 一个 `.code16` 引导扇区 `.S`（已有 `as` 支持）：
   - 初始化段/栈；
@@ -422,7 +422,7 @@ Module(AST) ──► 函数划分/节分配 ──► AST 直译(指令选择) 
 
 ### 8.4 `setup.elf` / `setup.bin` 门禁
 
-`scripts/x86_16_verify.sh --kernel`：
+`scripts/checks/x86_16_verify.sh --kernel`：
 
 1. 用 dcc 编译 24 个 C + 汇编 4 个 `.S`；
 2. `ld -m elf_i386 -z noexecstack -T arch/x86/boot/setup.ld`；
@@ -437,9 +437,9 @@ Module(AST) ──► 函数划分/节分配 ──► AST 直译(指令选择) 
 ### 8.5 必须增加的门禁命令
 
 - `cargo test`（新增 x86-16 单测 + 现有全量）
-- `bash scripts/x86_16_verify.sh --obj`
-- `bash scripts/x86_16_verify.sh --qemu`
-- `bash scripts/x86_16_verify.sh --kernel`
+- `bash scripts/checks/x86_16_verify.sh --obj`
+- `bash scripts/checks/x86_16_verify.sh --qemu`
+- `bash scripts/checks/x86_16_verify.sh --kernel`
 - `bash scripts/x86_16_gcc_oracle.sh --compare-layout`
 - 尺寸预算检查：`setup.elf` 各节大小 vs gcc 基线（阈值建议：总 `.text` ≤ gcc + 10%，且绝对不超 `0x8000`）
 

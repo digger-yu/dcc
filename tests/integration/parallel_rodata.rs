@@ -20,7 +20,7 @@
 //
 // 写在主题子文件里的约定：本文件不得出现 `use`/`mod`（导入权归壳），也不能用
 // `//!` 内层文档注释（`include!` 是文本级粘贴，粘贴点不在模块开头，E0753）；
-// 文件级助手一律 `pub(crate) fn` 而非 `fn` —— `scripts/gen_coverage_index.sh` 的
+// 文件级助手一律 `pub(crate) fn` 而非 `fn` —— `scripts/fixtures/coverage_index.sh` 的
 // STRUCT-HELPER 校验要求主题文件里 `^fn` 行数与测试属性行数相等，裸 `fn` 助手
 // 会把这条守恒破坏掉（本文件因此对两条计数都是中性的）。
 

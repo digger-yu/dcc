@@ -1532,7 +1532,7 @@ impl Codegen {
                     // mov [r13+slot_off], dst (r13=13)
                     //
                     // 挂 gas 与本文件其他地方同口径：`-S` 文本与字节必须同源，否则
-                    // 文本平价检查（scripts/check_asm_text_parity.sh）对这一类
+                    // 文本平价检查（scripts/checks/asm_text_parity.sh）对这一类
                     // 高频发射点只能靠默认反推。
                     use crate::codegen::x86_64::emit::gas::{
                         mem_disp as gas_mem_disp, REG64 as GAS_REG64,

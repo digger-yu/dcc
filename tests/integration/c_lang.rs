@@ -3318,7 +3318,7 @@ fn m3_3_statement_expressions() {
 #[cfg(unix)]
 fn m3_5_vla_zero_array() {
     let src = include_str!("../fixtures/c/vla.c");
-    // 只跑 -O0/-O1：-O2/-O3 仍有一个已定位、未修的存量债（`check_opt_equivalence.sh`
+    // 只跑 -O0/-O1：-O2/-O3 仍有一个已定位、未修的存量债（`opt_equivalence.sh`
     // 报为 OPT-DIFF，跳档与 -O0 不一致）。定位结果与新证据：触发者是 SSA 层 GVN，而两种
     // 「看上去合理」的修法（把数组类型临时值衰减成指针 / 不让数组结果参与值编号）
     // 都被实测否定，所以这里不能先把它当成已绿。
@@ -7358,108 +7358,6 @@ int main(void){ pthread_t x, y; void *r1, *r2;
     assert_eq!(run_gcc_cross_check("d821-tls-aggregate-threads", threads), 0);
 }
 
-fn d821_section_bytes(obj: &std::path::Path) -> Vec<u8> {
-    let out = obj.with_extension("tdata.bin");
-    let ok = Command::new("objcopy")
-        .args(["-O", "binary", "--only-section=.tdata"])
-        .arg(obj)
-        .arg(&out)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
-        let _ = fs::remove_file(&out);
-        panic!("d821: objcopy 读不出 {} 的 .tdata", obj.display());
-    }
-    let bytes = fs::read(&out).unwrap_or_default();
-    let _ = fs::remove_file(&out);
-    bytes
-}
-
-fn d821_tdata_syms(obj: &std::path::Path) -> Vec<(String, u64, u64)> {
-    let idx = {
-        let out = Command::new("readelf")
-            .args(["-SW", &obj.to_string_lossy()])
-            .output()
-            .expect("readelf -SW");
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .find(|l| {
-                let (Some(_), Some(b)) = (l.find('['), l.find(']')) else {
-                    return false;
-                };
-                l[b + 1..].trim_start().starts_with(".tdata")
-            })
-            .map(|l| {
-                let (a, b) = (l.find('[').unwrap(), l.find(']').unwrap());
-                l[a + 1..b].trim().to_string()
-            })
-            .unwrap_or_default()
-    };
-    let out = Command::new("readelf")
-        .args(["-sW", &obj.to_string_lossy()])
-        .output()
-        .expect("readelf -sW");
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let mut syms = Vec::new();
-    for l in text.lines().skip(2) {
-        let f: Vec<&str> = l.split_whitespace().collect();
-        if f.len() < 8 || f[3] != "TLS" || f[6] != idx {
-            continue;
-        }
-        let size: u64 = f[2].parse().unwrap_or(0);
-        if size == 0 {
-            continue;
-        }
-        let val = u64::from_str_radix(f[1], 16).unwrap_or(0);
-        syms.push((f[7].to_string(), val, size));
-    }
-    syms
-}
-
-fn d822_rela(obj: &std::path::Path, sec: &str) -> Vec<(u64, String, String)> {
-    let out = Command::new("readelf")
-        .args(["-rW"])
-        .arg(obj)
-        .output()
-        .expect("readelf -rW");
-    let txt = String::from_utf8_lossy(&out.stdout).to_string();
-    let mut cur = String::new();
-    let mut rows = Vec::new();
-    for line in txt.lines() {
-        if let Some(rest) = line.strip_prefix("Relocation section '") {
-            cur = rest.split('\'').next().unwrap_or("").to_string();
-            continue;
-        }
-        if cur != sec {
-            continue;
-        }
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 5 || !f[0].chars().all(|c| c.is_ascii_hexdigit()) || f[0].len() < 16 {
-            continue;
-        }
-        rows.push((u64::from_str_radix(f[0], 16).unwrap_or(0), f[2].to_string(), f[4..].join("")));
-    }
-    rows
-}
-
-fn d822_section_len(obj: &std::path::Path, name: &str) -> Option<u64> {
-    let out = Command::new("readelf")
-        .args(["-SW"])
-        .arg(obj)
-        .output()
-        .expect("readelf -SW");
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if let Some(i) = f.iter().position(|x| *x == name) {
-            if f.len() > i + 4 {
-                return u64::from_str_radix(f[i + 4], 16).ok();
-            }
-        }
-    }
-    None
-}
-
 #[test]
 fn d822_tls_pointer_initializers_land_in_rela_tdata() {
     let fixture = include_str!("../fixtures/c/d822_tls_ptr_init.c");
@@ -7604,64 +7502,6 @@ fn d822_records_its_two_open_neighbors() {
     let _ = fs::remove_file(&obj);
 }
 
-fn d822_sym_kinds(obj: &std::path::Path) -> Vec<(String, String, String)> {
-    let out = Command::new("readelf")
-        .args(["-sW"])
-        .arg(obj)
-        .output()
-        .expect("readelf -sW");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .skip(2)
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            if f.len() < 8 || (f[3] != "OBJECT" && f[3] != "TLS") {
-                return None;
-            }
-            Some((f[7].to_string(), f[3].to_string(), f[6].to_string()))
-        })
-        .collect()
-}
-
-fn d823_gcc_first_error(stderr: &str) -> Option<(u32, u32, String)> {
-    for line in stderr.lines() {
-        if let Some(pos) = line.find(": error: ") {
-            let head = &line[..pos];
-            let parts: Vec<&str> = head.rsplit(':').collect();
-            if parts.len() >= 3 {
-                // rsplit 出来的顺序是 [列, 行, 路径]：搞反过一次，整列读空 ⇒ 尺当场自证坏了才好
-                let (Ok(col), Ok(lin)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) else {
-                    continue;
-                };
-                return Some((lin, col, ascii_quotes(line[pos + 9..].trim())));
-            }
-        }
-    }
-    None
-}
-
-fn d823_dcc_first_error(stderr: &str) -> Option<(u32, u32, String)> {
-    let lines: Vec<&str> = stderr.lines().collect();
-    for i in 0..lines.len() {
-        if let Some(msg) = lines[i].strip_prefix("error[E1006]: ") {
-            let mut lin = 0u32;
-            let mut col = 0u32;
-            if i + 1 < lines.len() {
-                let nxt = lines[i + 1].trim();
-                if let Some(arrow) = nxt.strip_prefix("--> ") {
-                    let parts: Vec<&str> = arrow.rsplit(':').collect();
-                    if parts.len() >= 3 {
-                        lin = parts[1].parse().unwrap_or(0);
-                        col = parts[0].parse().unwrap_or(0);
-                    }
-                }
-            }
-            return Some((lin, col, ascii_quotes(msg.trim())));
-        }
-    }
-    None
-}
-
 #[test]
 fn d823_tls_address_in_a_static_initializer_is_refused_exactly_like_gcc() {
     let forms: [(&str, &str); 12] = [
@@ -7791,25 +7631,6 @@ fn d827_keeps_the_error_grade_forms_refused() {
     }
 }
 
-fn d827_sym_size(obj: &std::path::Path, name: &str) -> Option<u64> {
-    let out = Command::new("readelf")
-        .args(["-sW"])
-        .arg(obj)
-        .output()
-        .expect("readelf -sW");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            if f.len() > 7 && f[7] == name {
-                f[2].parse::<u64>().ok()
-            } else {
-                None
-            }
-        })
-        .next_back()
-}
-
 #[test]
 fn d813_default_std_accepts_the_c23_spellings_like_the_host_gcc() {
     let forms: [(&str, &str); 5] = [
@@ -7911,27 +7732,6 @@ fn d721_signed_unsigned_and_permissive_still_compile() {
         );
         fs::remove_file(&obj).ok();
     }
-}
-
-fn d721_dcc_first_error(stderr: &str, code: &str) -> Option<(u32, u32, String)> {
-    let lines: Vec<&str> = stderr.lines().collect();
-    let head = format!("error[{code}]: ");
-    for i in 0..lines.len() {
-        if let Some(msg) = lines[i].strip_prefix(head.as_str()) {
-            let (mut lin, mut col) = (0u32, 0u32);
-            if i + 1 < lines.len() {
-                if let Some(arrow) = lines[i + 1].trim().strip_prefix("--> ") {
-                    let parts: Vec<&str> = arrow.rsplit(':').collect();
-                    if parts.len() >= 3 {
-                        lin = parts[1].parse().unwrap_or(0);
-                        col = parts[0].parse().unwrap_or(0);
-                    }
-                }
-            }
-            return Some((lin, col, ascii_quotes(msg.trim())));
-        }
-    }
-    None
 }
 
 #[test]
@@ -8276,70 +8076,6 @@ fn d838_permissive_keeps_both_sentences_as_warnings() {
     }
 }
 
-fn d838_gcc_diags(stderr: &str) -> Vec<(String, String, u32, u32)> {
-    let mut out = vec![];
-    for line in stderr.lines() {
-        let l = line.trim_end();
-        for kind in ["error", "warning", "note", "fatal"] {
-            let pat = format!(": {kind}: ");
-            if let Some(pos) = l.rfind(&pat) {
-                let mut it = l[..pos].rsplit(':');
-                let col: u32 = match it.next().and_then(|c| c.parse().ok()) {
-                    Some(c) => c,
-                    None => continue,
-                };
-                let lin: u32 = match it.next().and_then(|c| c.parse().ok()) {
-                    Some(c) => c,
-                    None => continue,
-                };
-                if it.next().is_none() {
-                    continue;
-                }
-                out.push((kind.to_string(), ascii_quotes(l[pos + pat.len()..].trim()), lin, col));
-                break;
-            }
-        }
-    }
-    out
-}
-
-fn d838_dcc_diags(stderr: &str) -> Vec<(String, String, u32, u32)> {
-    let lines: Vec<&str> = stderr.lines().collect();
-    let mut out = vec![];
-    for (i, line) in lines.iter().enumerate() {
-        let t = line.trim();
-        let mut hit: Option<(String, String)> = None;
-        for sev in ["error", "warning", "note"] {
-            let open = format!("{sev}[");
-            if let Some(rest) = t.strip_prefix(&open) {
-                if let Some(pos) = rest.find("]: ") {
-                    hit = Some((sev.to_string(), rest[pos + 3..].trim().to_string()));
-                    break;
-                }
-            }
-            if let Some(rest) = t.strip_prefix(&format!("{sev}: ")) {
-                hit = Some((sev.to_string(), rest.trim().to_string()));
-                break;
-            }
-        }
-        if let Some((kind, msg)) = hit {
-            let (lin, col) = match lines.get(i + 1).map(|l| l.trim()) {
-                Some(arrow) if arrow.starts_with("--> ") => {
-                    let parts: Vec<&str> = arrow[4..].rsplit(':').collect();
-                    if parts.len() >= 3 {
-                        (parts[1].parse().unwrap_or(0), parts[0].parse().unwrap_or(0))
-                    } else {
-                        (0, 0)
-                    }
-                },
-                _ => (0, 0),
-            };
-            out.push((kind, ascii_quotes(&msg), lin, col));
-        }
-    }
-    out
-}
-
 #[test]
 fn d845_pointer_declarator_param_lists_match_the_host_gcc() {
     let dir = std::env::temp_dir();
@@ -8622,12 +8358,6 @@ fn d805_implicit_function_declaration_matches_the_host_gcc() {
             fs::remove_file(&dobj).ok();
         }
     }
-}
-
-fn d851_drop_notes(v: Vec<(String, String, u32, u32)>) -> Vec<(String, String, u32, u32)> {
-    v.into_iter()
-        .filter(|(kind, _, _, _)| kind != "note")
-        .collect()
 }
 
 #[test]

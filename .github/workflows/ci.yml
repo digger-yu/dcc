@@ -120,9 +120,9 @@ jobs:
       # 即整个 job 变红, 挡合并。
       - name: Fixture gate + gate selftest
         run: |
-          bash scripts/check_fixtures.sh
-          bash scripts/check_fixtures_selftest.sh
-          bash scripts/check_src_layout.sh
+          bash scripts/fixtures/check.sh
+          bash scripts/fixtures/selftest.sh
+          bash scripts/checks/repo_layout.sh
 
   # 可重现构建门禁: 同一二进制、同一输入连跑多次, 产物字节必须全等。
   # 与人工 golden diff 互补: golden 抓不到"顺序置换"(HashMap 迭代序泄漏会产生
@@ -162,7 +162,7 @@ jobs:
         # 这一档守的是 host-link 把临时 .o 名（曾含 PID）泄进可执行文件的回归；
         # 同一 job 里它还会打印“STT_FILE 通道命中数”，命中 0 就变红，防止
         # 这条锁在没人注意时静默退化为“什么都没比但永远绿”。
-        run: ./scripts/check_reproducible_output.sh determinism --runs 3 --with-link
+        run: ./scripts/checks/reproducible_output.sh determinism --runs 3 --with-link
 
   e2e:
     name: "End-to-end compile and run"

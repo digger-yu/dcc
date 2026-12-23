@@ -1,8 +1,8 @@
 # GCC C Torture Suite — compile 已知失败基线
 #
-# 消费者: scripts/torture_gate.sh。不在本文件里的 FAIL 一律判门禁红。
+# 消费者: scripts/upstream/torture_gate.sh。不在本文件里的 FAIL 一律判门禁红。
 # 空集是**当前的真实状态**：
-#   bash scripts/torture_gate.sh 实测 total=2016 pass=2016 fail=0 na=0（cross=6）。
+#   bash scripts/upstream/torture_gate.sh 实测 total=2016 pass=2016 fail=0 na=0（cross=6）。
 #
 # 原有 27 条已逐条复测后删除：
 #   - 23 条 NOW_PASS（20001018-1、20030503-1、920301-1、asmgoto-5、nested-1、

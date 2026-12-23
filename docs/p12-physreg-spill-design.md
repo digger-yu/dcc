@@ -96,9 +96,9 @@ x86_64 帧分配由 `SretRule` 枚举 + `reconcile_frame_demand` 扫描单一真
 
 | 判据 | 命令 / 方法 |
 |---|---|
-| REX 卫生 | `bash scripts/check_rex_hygiene.sh`（678 个「夹具×档位」组合零违规） |
-| 行为等价 | `bash scripts/check_opt_equivalence.sh`（四档） |
-| 产物可复现 | `bash scripts/check_reproducible_output.sh`（三档哈希） |
+| REX 卫生 | `bash scripts/checks/rex_hygiene.sh`（678 个「夹具×档位」组合零违规） |
+| 行为等价 | `bash scripts/checks/opt_equivalence.sh`（四档） |
+| 产物可复现 | `bash scripts/checks/reproducible_output.sh`（三档哈希） |
 
 语料：`tests/fixtures/c` 与 `tests/fixtures/opt`。
 
@@ -240,7 +240,7 @@ function`）引进来：那次改动把「局部变量能不能绑寄存器」�
 | `HEAD`（含本节的反向赋值修复） | 段错误 | 段错误 |
 
 ⇒ **回归引入点是 `f20264b8`**，触发条件是「两个局部同时拿到同一个号」。
-这也解释了为什么 `scripts/check_sqlite_verify.sh` 的 `wal3` 一项从
+这也解释了为什么 `scripts/upstream/check_sqlite_verify.sh` 的 `wal3` 一项从
 `RESULT: PASS`（commit `5fdc69e9` 时）变成了红。
 
 ### 状态：已修（2026-12-13，交付前复核的形态）
@@ -323,13 +323,13 @@ AST 侧的存活区间靠**位置序号**排先后，而这个序号取的是「
 | 门禁 | 读数 |
 |---|---|
 | `cargo test --release` | 全绿（含新的用例与 disasm 快照） |
-| `scripts/check_fixtures.sh` | all fixture checks passed (scanned=173) |
-| `scripts/check_opt_equivalence.sh` | 0 OPT-DIFF（COMPILE-FAIL 是存量债，不置红） |
-| `scripts/check_asm_text_parity.sh` | 无 PARITY-FAIL |
-| `scripts/check_rex_hygiene.sh` | REX-HYGIENE OK |
-| `scripts/check_reproducible_output.sh` | 14 610 组合全部可复现 |
-| `scripts/check_sqlite_verify.sh`（`-O0`/`-O2`） | **RESULT: PASS**（speedtest1 哈希与 gcc 相同；select/家族/session/rtree/json/star 逐字节相同） |
-| `scripts/check_sqlite_suite.sh`（`-O0`/`-O2`） | RESULT: FAIL (2 issue(s)) —— 两档各 6 个存量失败名；`-O2` 现在能跑到汇总行（此前有 12 个文件没有汇总行） |
+| `scripts/fixtures/check.sh` | all fixture checks passed (scanned=173) |
+| `scripts/checks/opt_equivalence.sh` | 0 OPT-DIFF（COMPILE-FAIL 是存量债，不置红） |
+| `scripts/checks/asm_text_parity.sh` | 无 PARITY-FAIL |
+| `scripts/checks/rex_hygiene.sh` | REX-HYGIENE OK |
+| `scripts/checks/reproducible_output.sh` | 14 610 组合全部可复现 |
+| `scripts/upstream/check_sqlite_verify.sh`（`-O0`/`-O2`） | **RESULT: PASS**（speedtest1 哈希与 gcc 相同；select/家族/session/rtree/json/star 逐字节相同） |
+| `scripts/upstream/check_sqlite_suite.sh`（`-O0`/`-O2`） | RESULT: FAIL (2 issue(s)) —— 两档各 6 个存量失败名；`-O2` 现在能跑到汇总行（此前有 12 个文件没有汇总行） |
 
 #### 回归钉子
 

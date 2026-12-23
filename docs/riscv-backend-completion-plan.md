@@ -51,7 +51,7 @@
 
 ```
 FeatureSet（src/codegen/shared/features.rs）
-   == 探针实测（scripts/probe_backend_features.sh，读 ELF 节名/符号/UND/文本）
+   == 探针实测（scripts/checks/backend_features.sh，读 ELF 节名/符号/UND/文本）
    == 文档（docs/backend_feature_matrix.md 的 GENERATED 块）
 ```
 
@@ -86,7 +86,7 @@ CI 由 `consistency.yml:151-199` 强制：`--check docs/backend_feature_matrix.m
 
 - **写冲突**：本方案落点在 `riscv64/**` 与 shared 的 RISC-V 分支；主 CI 与 sqlite 相关测试走 x86_64 写者（`build_elf_rel_x86_64`），不经 `build_elf_rel_generic`。**禁止改 `build_elf_rel_generic` 既有签名**（它同时服务 aarch64/mips64 的零漂移护栏），新增 data/tls 段一律走参数化新入口。
 - **语义耦合**：riscv 后端消费 SSA rebuild 产出的 IR；其它窗口正在改 `src/ssa/{passes,rebuild}.rs`。新增 `ExprKind` 时，禁止在 riscv 侧落进 `_ =>` 兜底（`expression_impl.rs:427-439` 的 E0312 就是这种形状）。落地 PR 必须带"IR 形状契约"检查（§10 L2）。
-- **运行期互斥**：`scripts/check_sqlite_suite.sh:97-105` 抢机器级锁 `/tmp/dcc-suite-gate.lock`，逐文件模式每档 +25 分钟、单文件 300s 超时、单 TU 峰值 RSS 2.7G（本机 7.6G）。§10 的 RISC-V 验证脚本必须复用同一把锁，且套件运行期间不得重编 `target/release/dcc`（`:187-189` 用 sha256 作"同一编译器"证据）。
+- **运行期互斥**：`scripts/upstream/check_sqlite_suite.sh:97-105` 抢机器级锁 `/tmp/dcc-suite-gate.lock`，逐文件模式每档 +25 分钟、单文件 300s 超时、单 TU 峰值 RSS 2.7G（本机 7.6G）。§10 的 RISC-V 验证脚本必须复用同一把锁，且套件运行期间不得重编 `target/release/dcc`（`:187-189` 用 sha256 作"同一编译器"证据）。
 - **门禁连坐**：riscv32 一旦 `has_backend()=true`，`consistency.yml:190-199`（"每个已注册后端产物可解析"）与 `registry_backend_list_is_consistent` 立刻要求 riscv32 达标。§9 的注册必须与探针、`ARCHES` 同批落地。
 
 ---
@@ -514,7 +514,7 @@ mop.r.0   zimop    excluded  -              -                  ...
 1. **单遍发射**：RVC 选择仍在发射点内联决策，不引入"先发 4 字节再压缩"的二次扫描。
 2. **查表 O(1)**：`isa.toml` 编译期生成为 `match`/静态 `phf` 风格表，运行期不做字符串解析（内联汇编解析除外，那是冷路径）。
 3. **编译时间不退化**：`tests/fixtures/corpus` 的 `-c` 墙钟时间在 ±10% 内（对比基线记录）。
-4. **字节零漂移**：未涉及目标（x86_64/aarch64/mips64）的 `-c` 产物 sha256 必须与改造前一致；由 `scripts/check_reproducible_output.sh` 覆盖。
+4. **字节零漂移**：未涉及目标（x86_64/aarch64/mips64）的 `-c` 产物 sha256 必须与改造前一致；由 `scripts/checks/reproducible_output.sh` 覆盖。
 
 ---
 
@@ -523,7 +523,7 @@ mop.r.0   zimop    excluded  -              -                  ...
 ### 5.1 现状
 
 - `-S` 是**假的**：`codegen/output.rs:29-77` 的 `build_asm_output` 只发 `.globl f` + `f:` + 内联 asm 原文 + `# IR lowering, N bytes` + `ret`，与 `-c` 的真实字节无关。
-- `scripts/check_asm_text_parity.sh:53-57` 明确记录这一现状，并把默认 `ARCHES` 收窄为 x86_64 —— 也就是说 RISC-V 的"文本 == 字节"从来没被验证过。
+- `scripts/checks/asm_text_parity.sh:53-57` 明确记录这一现状，并把默认 `ARCHES` 收窄为 x86_64 —— 也就是说 RISC-V 的"文本 == 字节"从来没被验证过。
 - inline asm 只认 12 条助记符（`mini_asm.rs:672-772`、`asm_source.rs:395-408`），`mov %1,%0` 这类模板直接 `E0311`。
 
 ### 5.2 目标形态：`-S` 由 `InsnRec` 反渲染
@@ -586,12 +586,12 @@ main:
 
 | 层 | 判据 | 命令 |
 | --- | --- | --- |
-| L1a 文本往返 | `-S` → `riscv64-linux-gnu-as` → `.o` 与 `-c` 的 `.o` 在 `.text` 段**逐字节相等** | `scripts/check_asm_text_parity.sh --arch riscv64` |
+| L1a 文本往返 | `-S` → `riscv64-linux-gnu-as` → `.o` 与 `-c` 的 `.o` 在 `.text` 段**逐字节相等** | `scripts/checks/asm_text_parity.sh --arch riscv64` |
 | L1b 反汇编对照 | `objdump -d` 两边一致（含伪指令展开） | 同上 |
 | L1c directive | `.option arch` 增加扩展后 `readelf -A` 的 arch 串随之变化 | 同上 |
 | L1d 失败即红 | 缺 `riscv64-linux-gnu-as` / 文本不可汇编 → 非零退出，不空跑 | 脚本内显式检查 |
 
-**扩容要求**：`check_asm_text_parity.sh` 的 `ARCHES` 加入 `riscv64`（现状只跑 x86_64），并在 CI 里与 `consistency.yml` 的"交叉 binutils 必须装齐"保持一致。落地前该门禁允许标记 `xfail`，但必须在 §11 的里程碑里列出"解除 xfail 的判据"。
+**扩容要求**：`asm_text_parity.sh` 的 `ARCHES` 加入 `riscv64`（现状只跑 x86_64），并在 CI 里与 `consistency.yml` 的"交叉 binutils 必须装齐"保持一致。落地前该门禁允许标记 `xfail`，但必须在 §11 的里程碑里列出"解除 xfail 的判据"。
 
 ---
 
@@ -808,7 +808,7 @@ main:
 | `cli.rs:589-597` | `has_backend()` 对 `RiscV32` 返回 `false` |
 | `registry.rs:181` | `Arch::RiscV32 => None` |
 | `expression_impl.rs` 等 | 走 `E0399`（"riscv32 未支持"） |
-| `probe_backend_features.sh` | `map_triple` 已含 `riscv32-unknown-elf`（探针侧已就绪） |
+| `backend_features.sh` | `map_triple` 已含 `riscv32-unknown-elf`（探针侧已就绪） |
 | `torture_test.sh:113-117` | 已有 riscv32 triple 映射 |
 | `shared/elf.rs:2453` | `build_elf32_rel_generic` 已在 arm/mips32 使用，可复用 |
 | `debug::debug_abs_reloc_type` | 已给 `R_RISCV_32` |
@@ -854,7 +854,7 @@ riscv32 一旦 `has_backend()=true`：
 1. `consistency.yml:190-199` 会要求 riscv32 的 `-c` 产物可被宿主 binutils 解析；
 2. `registry_backend_list_is_consistent` 要求 `backend_for(RiscV32)` 存在；
 3. 探针脚本的 `map_triple` 与 `docs/backend_feature_matrix.md` 的 riscv32 列必须同步；
-4. `scripts/check_reproducible_output.sh` 的 `ARCHES`、`torture_test.sh` 的 triple 映射酌情加入。
+4. `scripts/checks/reproducible_output.sh` 的 `ARCHES`、`torture_test.sh` 的 triple 映射酌情加入。
 
 因此 §9 的 PR 必须是"注册 + 探针 + 矩阵 + ARCHES"四件套，不允许只开注册。
 
@@ -873,7 +873,7 @@ riscv32 一旦 `has_backend()=true`：
 | 层 | 名称 | 做什么 | 判红条件 | 现状 |
 | --- | --- | --- | --- | --- |
 | **L0** | 编码冻结 | `isa.toml` 每行编码 → 与 `riscv64-linux-gnu-as` 的 `.word` 逐字节比对 | 任一不一致 | 无 |
-| **L1** | 文本往返 | `-S` → `as` → `.o` 与 `-c` 的 `.text` 逐字节相等；`objdump -d` 一致 | 不一致或脚本空跑 | 仅 x86_64（`check_asm_text_parity.sh:53-57`） |
+| **L1** | 文本往返 | `-S` → `as` → `.o` 与 `-c` 的 `.text` 逐字节相等；`objdump -d` 一致 | 不一致或脚本空跑 | 仅 x86_64（`asm_text_parity.sh:53-57`） |
 | **L2** | IR / 覆盖契约 | `--dump-isa-coverage --assert-total`（无第四态）；`--dump-ir-coverage`（每个 `ExprKind` 在每个后端显式归属） | 出现 `unknown`/空值/落 catch-all | 无 |
 | **L3** | 产物结构 | `readelf -S/-r/-s/-A/-h` 断言节、重定位节归属、符号类型、`e_flags`、attributes | 任一不符 | 探针部分覆盖（节名/UND/文本） |
 | **L4** | **运行**（关键） | QEMU user 模式：`qemu-riscv64 -L <sysroot> ./a.out`；裸机：`qemu-system-riscv64 -machine virt -bios none` | 退出码/输出不符 | **完全缺失** |
@@ -896,10 +896,10 @@ riscv32 一旦 `has_backend()=true`：
 
 | 现有门禁 | 本方案的增量 |
 | --- | --- |
-| `scripts/probe_backend_features.sh` | 新能力必须加 fixture 与判据（`Tls→.tdata,.tbss`；`CfiUnwind→.eh_frame`；`Dwarf→.debug_*`；`CoreCall→UND`；`LongDouble→运行输出`，从 `text_nonempty` 升级） |
-| `scripts/check_asm_text_parity.sh` | `ARCHES` 加 `riscv64`（解除 `:53-57` 的收窄） |
-| `scripts/check_reproducible_output.sh` | 加入 rv64 的 `-c` 产物 sha256 基线；riscv32 注册后同步 |
-| `scripts/torture_test.sh` | 接 riscv64/riscv32 的交叉链接 + QEMU 运行 |
+| `scripts/checks/backend_features.sh` | 新能力必须加 fixture 与判据（`Tls→.tdata,.tbss`；`CfiUnwind→.eh_frame`；`Dwarf→.debug_*`；`CoreCall→UND`；`LongDouble→运行输出`，从 `text_nonempty` 升级） |
+| `scripts/checks/asm_text_parity.sh` | `ARCHES` 加 `riscv64`（解除 `:53-57` 的收窄） |
+| `scripts/checks/reproducible_output.sh` | 加入 rv64 的 `-c` 产物 sha256 基线；riscv32 注册后同步 |
+| `scripts/upstream/torture_test.sh` | 接 riscv64/riscv32 的交叉链接 + QEMU 运行 |
 | `docs/backend_feature_matrix.md` | 新增/升级的能力行；GENERATED 块由脚本重生，**禁止手改** |
 | `consistency.yml` | 交叉 binutils 装齐（`riscv64-linux-gnu-*`、`qemu-user`）；缺依赖即失败，不空跑 |
 
@@ -944,7 +944,7 @@ riscv32 一旦 `has_backend()=true`：
 
 1. **PR-A 共享地基**：`shared/elf.rs`（新增参数化入口）、`shared/abi.rs`（`ParamLayout`）、`features.rs`（新增 `Feature`），附全量 sqlite `BUILD_ONLY=1` 编译面验证。
 2. **PR-B riscv64 独占**：`src/codegen/riscv64/**`，按 M0→M1→M2 递进。
-3. **PR-C 指令/文本**：`shared/riscv/isa.toml`、`mini_asm.rs`、`asm_source.rs`、`output.rs`、`check_asm_text_parity.sh`。
+3. **PR-C 指令/文本**：`shared/riscv/isa.toml`、`mini_asm.rs`、`asm_source.rs`、`output.rs`、`asm_text_parity.sh`。
 4. **PR-D 链接/运行时**：`link/relocate.rs`、`debug.rs`、TLS、unwind。
 5. **PR-E riscv32**：`cli.rs`/`registry.rs`/探针/矩阵/ARCHES 同批。
 
@@ -1026,9 +1026,9 @@ qemu-system-riscv64 -machine virt -bios none -kernel a.elf -nographic
 ./target/release/dcc --target riscv64-unknown-linux-gnu --dump-ir-coverage
 
 # 门禁
-bash scripts/probe_backend_features.sh --dcc ./target/release/dcc --check docs/backend_feature_matrix.md
-bash scripts/check_asm_text_parity.sh --arch riscv64
-bash scripts/torture_test.sh --arch riscv64
+bash scripts/checks/backend_features.sh --dcc ./target/release/dcc --check docs/backend_feature_matrix.md
+bash scripts/checks/asm_text_parity.sh --arch riscv64
+bash scripts/upstream/torture_test.sh --arch riscv64
 ```
 
 ### 12.3 附录 C：错误码命名空间

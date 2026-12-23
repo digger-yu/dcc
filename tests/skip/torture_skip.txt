@@ -3,7 +3,7 @@
 # 每行一个文件名（精确匹配）或前缀 + *（glob 匹配）。
 # 以 # 开头的行为注释。
 #
-# 由 scripts/torture_test.sh 读取。
+# 由 scripts/upstream/torture_test.sh 读取。
 #
 # 随着 dcc 功能完善，逐步删除对应条目以扩大测试覆盖。
 #

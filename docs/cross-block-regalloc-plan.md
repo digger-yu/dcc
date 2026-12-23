@@ -355,13 +355,13 @@ frame 字节不增；结构化展开的尺寸膨胀 ≤1%（因 `rebuild_bb` 重
 
 | 维度 | 命令 | 阈值 |
 |---|---|---|
-| 等价性（硬） | `scripts/check_opt_equivalence.sh`（O0/O1/O2/Os 逐字节） | 0 差异（R3/R4 也要求） |
-| torture | GCC torture 60 个单元（`scripts/torture_ratio.sh`，基线 `scripts/baselines/torture60.txt`；语料在 `tests/gcc-torture/`） | 全绿，比率不低于基线 |
-| REX 卫生 | `scripts/check_rex_hygiene.sh` | 0 违规（177 类缺陷的回归门） |
+| 等价性（硬） | `scripts/checks/opt_equivalence.sh`（O0/O1/O2/Os 逐字节） | 0 差异（R3/R4 也要求） |
+| torture | GCC torture 60 个单元（`scripts/upstream/torture_ratio.sh`，基线 `scripts/baselines/torture60.txt`；语料在 `tests/gcc-torture/`） | 全绿，比率不低于基线 |
+| REX 卫生 | `scripts/checks/rex_hygiene.sh` | 0 违规（177 类缺陷的回归门） |
 | 分配自检 | `validate_spill_slots` + `DCC_FACTS_STRICT` | 0 越界；新增段断言只在 `debug_assert` |
 | 自举 | `dcc1` vs `dcc2` | 字节差 0 |
-| 时间 | `scripts/kernel_perf_baseline.sh --check` | 目标 ≤×0.98，硬线 ×1.00 |
-| 规模 | `scripts/kernel_frame_baseline.sh`、`kernel_frame_hist.sh` | p95 与总和只降不升 |
+| 时间 | `scripts/kernel/perf_baseline.sh --check` | 目标 ≤×0.98，硬线 ×1.00 |
+| 规模 | `scripts/kernel/frame_baseline.sh`、`frame_hist.sh` | p95 与总和只降不升 |
 | 统计 | `DCC_REGALLOC_STATS=1`（新增） | `poolfull_no_call`、spill 带槽数、段数可对比 |
 | 段不交叠 | 段级 `debug_assert`（仅在 `DCC_FACTS_STRICT` 下开启） | 同号任意点不双活 |
 | 段家落地 | `DCC_REGALLOC_STATS=1` 统计"`home=None` 的段声明数" | 必须 0（否则 R3 前置 i 失效） |
@@ -383,7 +383,7 @@ frame 字节不增；结构化展开的尺寸膨胀 ≤1%（因 `rebuild_bb` 重
 | **复制插在 Label 前** | 跳转绕过初始化 | R3 前置 d |
 | **spill 槽 base→单槽** | 两个 spill 段互相覆盖 | R4 前置：槽按段分配 |
 | **段号占满 scratch** | 每多 pinned 家少一个 scratch 候选 | R3 前置 g；超限优先降段而非增号 |
-| 位操作 REX.B 漏映射 | `movb`/`setcc` 未映射 `%r8b/%r9b` | 池仍不含 r10/r11；`check_rex_hygiene.sh` |
+| 位操作 REX.B 漏映射 | `movb`/`setcc` 未映射 `%r8b/%r9b` | 池仍不含 r10/r11；`rex_hygiene.sh` |
 | 隐式寄存器指令 | `rep movsq`(rsi/rdi/rcx)、`rotate`(cl)、`r10` 静态链、`r11` trampoline | 池集合与这些寄存器不相交（§1.2） |
 | 参数区家固定 | 参数在 ABI 指定的寄存器/栈位 | 参数区禁分裂（`abi/` 不动） |
 | DWARF 多出变量 | 段名是新增局部声明 | 标 synthetic，不入 DWARF |
@@ -477,13 +477,13 @@ frame 字节不增；结构化展开的尺寸膨胀 ≤1%（因 `rebuild_bb` 重
 
 | 门 | 结果 |
 |---|---|
-| 四档等价（`scripts/check_opt_equivalence.sh`，610 夹具） | 汇总与基线**逐字节一致**（5 条 OPT-DIFF / 103 条 COMPILE-FAIL 均为存量，两个二进制同一份） |
+| 四档等价（`scripts/checks/opt_equivalence.sh`，610 夹具） | 汇总与基线**逐字节一致**（5 条 OPT-DIFF / 103 条 COMPILE-FAIL 均为存量，两个二进制同一份） |
 | 扩展语料四档等价（`asm`/`ssa`/`smoke`/`corpus` 共 130 夹具） | 与基线**逐字节一致** |
 | `cargo test --no-fail-fast` | 全绿（6084 个用例：4075 lib + 2009 集成） |
 | `cargo clippy --all-targets -- -D warnings` | 零告警 |
-| `scripts/check_rex_hygiene.sh` | 2 条违规，与基线**同一条**（`d795_tls_local_exec.c` 的多余 REX，存量） |
+| `scripts/checks/rex_hygiene.sh` | 2 条违规，与基线**同一条**（`d795_tls_local_exec.c` 的多余 REX，存量） |
 | 反汇编快照 | 8 个用例因「家从 callee-saved 换到 r8/r9」而重录；逐条 review 过：只有寄存器改名、序言 save/restore 消失与随之的槽位平移，无语义变化 |
-| 编译时间（6 内核 TU，配对 A/B） | 1.004（噪声内）；批量扫描**前**是 1.017。注：`scripts/kernel_perf_baseline.sh --check` 本轮**不可用** —— 同机有并发重负载，连不经本次改动的 `-O0` 都报 ×1.23…×2.5，只能以配对 A/B 为准 |
+| 编译时间（6 内核 TU，配对 A/B） | 1.004（噪声内）；批量扫描**前**是 1.017。注：`scripts/kernel/perf_baseline.sh --check` 本轮**不可用** —— 同机有并发重负载，连不经本次改动的 `-O0` 都报 ×1.23…×2.5，只能以配对 A/B 为准 |
 
 ### 11.5 结论
 
@@ -494,13 +494,13 @@ M1 的真实收益是「少 651 条 save/restore、代码小 0.06%」，代价�
 | 门 | 结果 |
 |---|---|
 | 规模／帧门 A/B（**本改动的判据**） | 6 个内核 `-O2` 对象（core/page_alloc/open/fair/memory/dev）、改动前后各编一遍、同一批 flags、抽帧口径复用 `lib/frame_extract.sh`：adjusted 总和 276 288 → 277 136 B（**+848 B，+0.31%**，2243 个函数，函数数不变），`p95` 304 → 304（+0），`max` 1048 → 1048。门限（总和 ≤+1%、p95 ≤+16 B）**PASS** |
-| 规模／帧门 `kernel_frame_baseline.sh --check` | PASS（adjusted 总和 351 728 B vs 基线 352 128 B ×0.999，p95 304 vs 304）。**但树内对象是 12-02 14:16 的产物，早于本次改动**，所以这一条只说明基线自身没漂，不能当本改动的判据 —— 判据是上一行的 A/B |
-| 自举 `scripts/bootstrap.sh` | 8 passed / 0 failed（`dcc0` 构建、14 组自检、byte + semantic 确定性、4 文件多编译一致性） |
-| torture（`scripts/torture_test.sh all`） | compile 2012/2012、execute 1701/1701，**fail 0**；na 4（s390x/ia64/powerpc 无后端） |
+| 规模／帧门 `frame_baseline.sh --check` | PASS（adjusted 总和 351 728 B vs 基线 352 128 B ×0.999，p95 304 vs 304）。**但树内对象是 12-02 14:16 的产物，早于本次改动**，所以这一条只说明基线自身没漂，不能当本改动的判据 —— 判据是上一行的 A/B |
+| 自举 `scripts/build/bootstrap.sh` | 8 passed / 0 failed（`dcc0` 构建、14 组自检、byte + semantic 确定性、4 文件多编译一致性） |
+| torture（`scripts/upstream/torture_test.sh all`） | compile 2012/2012、execute 1701/1701，**fail 0**；na 4（s390x/ia64/powerpc 无后端） |
 | 内核 TU 确定性产物读数（6 个 `-O2` 对象，不依赖墙钟） | 字节 5 392 616 → 5 392 240（**−376，−0.007%**）；指令 649 544 → 649 782（**+238，+0.04%**）；callee-saved 存取 9 108 → 8 757（**−351，−3.9%**） |
 | 分配自检 `DCC_FACTS_STRICT=1` | 610 夹具 × `-O2` 全扫一遍：`FACTS_STRICT` 与 panic 均 0 次 |
-| 时间门 `kernel_perf_baseline.sh --check`（旧串行协议） | **无有效结论**：三次尝试（含一次机器近乎空闲的时段）都不通过，且失败集中在**改动管不到的地方** —— `-O0` 就 ×1.04…×1.13（`core.i`/`fair.i` 全档反而在门内），说明绝对时间口径在这台机器上不可复现。可用替代证据是 §11.4 的配对 A/B 编译时间 1.004 |
-| 时间门 `kernel_perf_baseline.sh --check`（新并行协议 `PERF_JOBS=6`，2026-12-03 18:31，空载 load 0.07） | **17/18 PASS**，且 17 项全部比基线快（`×0.916…×0.992`）。唯一 FAIL 是 `fs/open.i -O1`：median ×1.029（3214 vs 3123 ms），但 **mean 只差 0.8%**（3194 vs 3168），该档 15 个样本 `sd` 327/375（10.5%/11.7%）、范围 2516–3735 ms —— 92 ms 的差落在分布宽度内；同 TU 的 `-O0` ×0.967、`-O2` ×0.980，其余 5 个 TU 全部更快，M1 的实测量级 ≤0.2%，方向矛盾 ⇒ **判为口径噪声，非退化** |
+| 时间门 `perf_baseline.sh --check`（旧串行协议） | **无有效结论**：三次尝试（含一次机器近乎空闲的时段）都不通过，且失败集中在**改动管不到的地方** —— `-O0` 就 ×1.04…×1.13（`core.i`/`fair.i` 全档反而在门内），说明绝对时间口径在这台机器上不可复现。可用替代证据是 §11.4 的配对 A/B 编译时间 1.004 |
+| 时间门 `perf_baseline.sh --check`（新并行协议 `PERF_JOBS=6`，2026-12-03 18:31，空载 load 0.07） | **17/18 PASS**，且 17 项全部比基线快（`×0.916…×0.992`）。唯一 FAIL 是 `fs/open.i -O1`：median ×1.029（3214 vs 3123 ms），但 **mean 只差 0.8%**（3194 vs 3168），该档 15 个样本 `sd` 327/375（10.5%/11.7%）、范围 2516–3735 ms —— 92 ms 的差落在分布宽度内；同 TU 的 `-O0` ×0.967、`-O2` ×0.980，其余 5 个 TU 全部更快，M1 的实测量级 ≤0.2%，方向矛盾 ⇒ **判为口径噪声，非退化** |
 
 **这道门的分辨率（2026-12-03 复跑的直接产物）**：凡 median <5 s 的档（`fs/open.i` 三档、
 `page_alloc.i -O0/-O1`）样本 `sd` 都在 10% 上下，15 个样本的 median 天然可漂 3%，而门槛是
@@ -586,7 +586,7 @@ M1 的真实收益是「少 651 条 save/restore、代码小 0.06%」，代价�
 |---|---|---|---|
 | 1 | 延伸池家无条件占 8 B 保存槽（610 夹具上 284/357 个含延伸池家的函数对象里没有任何 call，≈2.3 KB） | §11.7 | 先拿到「本函数会不会开 call 窗口」的发射事实：两阶段发射，或把 `cleanup`/`VaArg`/TLS 初始化/栈保护失败路径四类 call 纳入 IR |
 | 2 | `call_site_count` 对上述四类 call 低估 | §11.7 | 同 #1。不会错码（延伸池窗口无条件兜住），最坏多付存取 |
-| 3 | 时间门 2% 分辨率不足（`median <5 s` 的档 `sd` 10–12%） | `scripts/kernel_perf_baseline.sh` | 按档内 `sd` 自适应门槛，或提高小档的 `R` |
+| 3 | 时间门 2% 分辨率不足（`median <5 s` 的档 `sd` 10–12%） | `scripts/kernel/perf_baseline.sh` | 按档内 `sd` 自适应门槛，或提高小档的 `R` |
 
 **若要重新评估 R3**：正确读数不是 `poolfull_no_call`（在非结构化负载上恒为 0），而是
 「结构化函数的 `pool-full` 次数」及其中不跨 call 的个数——需先在 `plan_for` 里补一个只统计
@@ -866,7 +866,7 @@ gcc 只有 25 607 条栈槽读）。帧访问最密的函数里，`sqlite3VdbeEx
 
 门禁：`cargo test --release --lib` 4 178/0、`--test integration` 1 903/0（6 ignored，
 含先红的 TLS 用例）、`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、
-`check_fixtures.sh`（173）、`check_opt_equivalence.sh`（OPT-DIFF 0）、gcc-torture
+`check.sh`（173）、`opt_equivalence.sh`（OPT-DIFF 0）、gcc-torture
 fail 集合门禁（无新增失败）、SQLite `--verify` 哈希同上。开关面：
 `DCC_BLOCKOPT_RULES=0x3027`（默认位图去掉 `R_ZBITS`）即回到本条不生效的产物；TLS 用例
 在该位关闭时 rc=0，可据此二分归因。
@@ -892,7 +892,7 @@ Cmp 字节序列不变），gas 文本由 typed opcode 渲染，与字节同源�
 对 `AluRm` 的 Mem 目的本来就按 `note_store` 失效，无需改事实层。
 
 **读数**（同一源码、同一参数，`objdump -d` 指令行口径与
-`scripts/reg_quality_metrics.sh` 的 `frame_mem` 一致）：
+`scripts/opt/reg_quality_metrics.sh` 的 `frame_mem` 一致）：
 
 | 负载 | 指令 | `(%r13)` 帧访存 |
 |---|---:|---:|
@@ -910,8 +910,8 @@ Cmp 字节序列不变），gas 文本由 typed opcode 渲染，与字节同源�
 `dst`）；两者都会重新引入一次帧读，净收益需另测，本轮不立项。
 
 **门禁**：`cargo build --release`、`cargo test --release --lib` 4 199/0、
-`check_fixtures.sh`（173）、`check_opt_equivalence.sh`（OPT-DIFF 0）、
-`check_asm_text_parity.sh`（无 PARITY-FAIL）、`check_rex_hygiene.sh`（0 条）、
+`check.sh`（173）、`opt_equivalence.sh`（OPT-DIFF 0）、
+`asm_text_parity.sh`（无 PARITY-FAIL）、`rex_hygiene.sh`（0 条）、
 sanitizer 集成 8/0，全绿。新增集成用例
 `int32_frame_rmw_folds_and_matches_gcc` 把产物形态、关臂、值模型绑定与
 gcc 执行结果一并锁住。

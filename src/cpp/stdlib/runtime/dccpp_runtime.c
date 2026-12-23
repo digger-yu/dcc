@@ -186,7 +186,7 @@ void dccpp_string_clear(struct dccpp_string* s) {
  * 它声明成 dccpp_string_strlen, 因为 lower 后的 C 不一定拉进 <string.h>).
  * 这个定义此前**缺失**, 于是任何 `s += "lit"` 的 C++ 程序都在链接期报
  * `undefined reference to dccpp_string_strlen` (取证: 替身头层的两只 TU
- * 判据 scripts/shim_header_odr_check.sh 的 [3] 段). 形状与同族的
+ * 判据 scripts/cpp/shim_header_odr_check.sh 的 [3] 段). 形状与同族的
  * dccpp_string_eq_cstr 保持一致 (NULL 视为空串, 不崩). */
 size_t dccpp_string_strlen(const char* s) {
     return s ? strlen(s) : 0;

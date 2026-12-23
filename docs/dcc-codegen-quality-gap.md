@@ -387,7 +387,7 @@ mov (%rax)`，现在直接 `mov dst, [base + rcx*scale + disp]`。判据：描�
 .L11: jmp .Lend; .L12: .Lbody:` 这类块结构产物），中间那条字节一落地 `tail_jmp`
 就按纪律失效了。
 
-**动态效果（轮内配对 A/B，`scripts/ab_pair.sh`）**：
+**动态效果（轮内配对 A/B，`scripts/opt/ab_pair.sh`）**：
 
 | 负载 | 只切的开关 | 轮数 | median(r) | 95% CI | 更快轮数 |
 |---|---|---:|---:|---|---:|
@@ -402,7 +402,7 @@ mov (%rax)`，现在直接 `mov dst, [base + rcx*scale + disp]`。判据：描�
 没有观察到负向，故默认保留。
 
 这直接推翻了旧的「删 135 条恒定跳转慢 3.8%」结论：那条结论用的是「各臂
-best-of-9 取 min」的老口径，`scripts/ab_pair.sh` 头部已记录同二进制跨轮 min 能漂
+best-of-9 取 min」的老口径，`scripts/opt/ab_pair.sh` 头部已记录同二进制跨轮 min 能漂
 11%，该比较方式会掩盖方向。按轮内配对重测，方向是**一致的小幅加速**（约 −1.4%），
 `tests/integration/opt_ssa_gate.rs` 里那条反向防线相应改成
 `jmp_to_next_is_elided_at_emit_time` 并把两组读数写进注释。
@@ -413,11 +413,11 @@ best-of-9 取 min」的老口径，`scripts/ab_pair.sh` 头部已记录同二进
 装载，`DCC_SIB_LOAD_TRACE=1` 逐点打印。全部默认开。
 
 **门禁**：`cargo test --release` 全绿（含重录的 `disasm_snapshots_x86_64`
-用例与 `g10_*.sha256`）；`check_fixtures.sh` / `check_opt_equivalence.sh`
-（0 OPT-DIFF）/ `check_asm_text_parity.sh`（无 PARITY-FAIL）/ `check_rex_hygiene.sh`
+用例与 `g10_*.sha256`）；`check.sh` / `opt_equivalence.sh`
+（0 OPT-DIFF）/ `asm_text_parity.sh`（无 PARITY-FAIL）/ `rex_hygiene.sh`
 全部通过；`LEVELS=2 check_sqlite_verify.sh` **PASS**（select1–5、speedtest1
 `--verify`、rtree/json/star 内容哈希均与 gcc 一致）；
-`check_reproducible_output.sh` 通过。
+`reproducible_output.sh` 通过。
 
 ### 2.5 分析通道接受 switch + 基址搬运折叠（2026-12-14，第二轮）
 
@@ -497,7 +497,7 @@ DCC_COPY_FOLD=0`）：
 | 其中 `mov` | 6 771 | 6 596 | **5 849** |
 | 帧访存 `disp(%r13)` | 4 031 | **2 812** | **2 812**（−30.2%） |
 
-**动态读数**（`scripts/ab_pair.sh sqlite`，CPU=3，R=20，`task-clock`；两臂
+**动态读数**（`scripts/opt/ab_pair.sh sqlite`，CPU=3，R=20，`task-clock`；两臂
 在同一轮内交替，比值是轮内配对的 `cand/base`）：
 
 | 对比 | median(r) | 95% CI | 更快轮数 | 判定 |
@@ -519,9 +519,9 @@ DCC_COPY_FOLD=0`）：
 
 **门禁**：`cargo test --release` 全绿（重录 `bitfield_shl` / `bitfield_shr` /
 `direct_cond_branch` 三份快照，逐条 diff 只有「删一条搬运 + 基址从 `%rax`
-换成 `%rbx`」）；`check_fixtures.sh`、`check_opt_equivalence.sh`（0 OPT-DIFF）、
-`check_asm_text_parity.sh`（无 PARITY-FAIL）、`check_rex_hygiene.sh` 全部通过；
-`check_reproducible_output.sh` **14610 组合全部可复现**（每组合 3 次连跑字节一致）。
+换成 `%rbx`」）；`check.sh`、`opt_equivalence.sh`（0 OPT-DIFF）、
+`asm_text_parity.sh`（无 PARITY-FAIL）、`rex_hygiene.sh` 全部通过；
+`reproducible_output.sh` **14610 组合全部可复现**（每组合 3 次连跑字节一致）。
 
 ### 2.6 P0：冻结三方基线并重新归因（2026-12-14）
 
@@ -530,7 +530,7 @@ DCC_COPY_FOLD=0`）：
 tail-jmp、位移折叠、SIB、copy-fold、switch analysis 七项改动，但从没有过一批
 「同时刻、同负载、同链接」的三方读数。本节补上。
 
-方法：`scripts/bench_gap_baseline.sh`（本文件 §3 有调用示例）。
+方法：`scripts/perf/bench_gap_baseline.sh`（本文件 §3 有调用示例）。
 `gcc 13.3.0 -O2` / `dcc c9fb0f7a -O2` / 当前工作树 `-O2`，同一组
 `-DSQLITE_ENABLE_{RTREE,MATH_FUNCTIONS}`，`gcc -no-pie` 链接，pin CPU 3，
 轮内轮转，校验三方的 `Verification Hash` 完全一致
@@ -567,7 +567,7 @@ gcc 103.3 M vs dcc 108.9 M（+5.4%），`sqlite3BtreeIndexMoveto` 两边都是 2
 `sqlite3VdbeExec` 的**间接误预测 86,204,351 vs 86,204,349**（逐位相同），
 即 opcode 序列、跳转结果、预测器状态三者都一致 —— dispatch 路径没有差异可挖。
 
-按函数归因（`scripts/cg_func_diff.sh`，`--testset main`）：
+按函数归因（`scripts/perf/cg_func_diff.sh`，`--testset main`）：
 
 | 函数 | gcc Ir | dcc Ir | ΔIr | 占总差 |
 |---|---:|---:|---:|---:|
@@ -596,7 +596,7 @@ gcc 103.3 M vs dcc 108.9 M（+5.4%），`sqlite3BtreeIndexMoveto` 两边都是 2
 ### 2.7 P0：动态指令分类（`--dump-instr` 归因，2026-12-14）
 
 §2.6 只回答了「哪个函数多」。本节回答「多出来的指令长什么样」：
-`scripts/ir_category.sh` 把 Callgrind 的「地址→执行次数」与
+`scripts/perf/ir_category.sh` 把 Callgrind 的「地址→执行次数」与
 `objdump -d -Mintel` 的「地址→助记符/操作数」连接，按指令形态聚合。
 解析正确性由总量钉住：分类求和 = Callgrind `refs:` 逐位一致
 （gcc 16,712,589,323 / 当前 dcc 38,797,332,768）。
@@ -694,7 +694,7 @@ jmp    QWORD PTR [rbp+rcx*8]       ; 绝对地址跳转表
   块内事实表记账，在每次「真实表查不到、于是要发帧载入」时问影子表「本可转发吗」。
   静态候选 **21 619** 条，屏障分布：label 11 734 / pressure 6 093 / call 3 699 /
   capacity 93 / raw 0。
-* **离线扫描**（`scripts/dead_value_scan.sh slots`）：只读反汇编 + Callgrind 的
+* **离线扫描**（`scripts/probes/dead_value_scan.sh slots`）：只读反汇编 + Callgrind 的
   「地址→Ir」，按基本块（唯一前驱继承）找三类形态，并给出**动态权重**。
   静态候选 23 323 条，与影子表的 21 619 同一量级、口径不同 —— 两个独立实现
   互相校验，说明候选不是某一侧的实现偏好。
@@ -811,7 +811,7 @@ f = 1.5f (0x3FC00000);  f += 2    ⇒ 0x3FC00002 = 1.5000001
 ### 2.10 `-S` 文本缺陷（2026-12-14，顺手修掉三类）
 
 `-c` 直产字节与 `-S` 文本是两套 renderer，而且**默认 `-S` 那条没有任何门禁**：
-`check_asm_text_parity.sh` 只比对 `-S --asm-fallback=gas`（另一条通道），
+`asm_text_parity.sh` 只比对 `-S --asm-fallback=gas`（另一条通道），
 所以下面这些错能一直活着。发现方式是把默认 `-S` 的产物真喂一次汇编器：
 
 ```bash
@@ -863,7 +863,7 @@ sqlite3Stat` 一类）。这是文本写出的另一个家族，不在常量池�
 先做的是三件事：反汇编 → 基本块 → `USE/DEF` → 逆向不动点求 `LIVE_IN/LIVE_OUT`，
 然后回答三个「值是否还活着」的问题。当时的探针是按调试期脚本写的（Python），
 按仓库规则已移出仓库；**其中能长期复现的一类（死存储）改写成
-`scripts/dead_value_scan.sh deadslot`**，另外两类的读数保留在下表，标注为
+`scripts/probes/dead_value_scan.sh deadslot`**，另外两类的读数保留在下表，标注为
 一次性探针结果。
 
 **建模上踩过两个坑，都是抽样看反汇编才发现的**（读数因此差近 100 倍）：
@@ -1074,7 +1074,7 @@ SQLite `-O2` 同批读数：
 RMW 已由 §2.17.1 收掉（活的那条仍留给 L3 的分配）。
 
 门禁：`cargo test --release` 全绿；`make opt-eq` 0 OPT-DIFF；`check_fixtures`；
-`check_asm_text_parity`；`make rex-hygiene`；`scripts/bootstrap.sh` 全段通过。
+`check_asm_text_parity`；`make rex-hygiene`；`scripts/build/bootstrap.sh` 全段通过。
 快照 8 个用例只删了 `mov …, -off(%r13)` 与对齐 `<nop padding>`（已人工核对），
 新增 `tests/integration/c_asm.rs::l1_drops_whole_function_dead_frame_stores`；
 `opt.rs::const_evaluable_shift_count_does_not_spill_the_base` 显式 `DCC_L1=0` 以继续量
@@ -1163,7 +1163,7 @@ ALU」95 → **218**（约 1 000 个折叠站点，每站省两条）；`dead_va
 
 门禁：`cargo test --release` 全绿；`make opt-eq` 0 OPT-DIFF；`check_fixtures`；
 `check_asm_text_parity`（4 条既有 GAS alias WARN，无 FAIL）；`make rex-hygiene` 0；
-`scripts/bootstrap.sh` 8/8。快照改动只有三处语义等价形态：`loop-8`（`je`+`jmp`
+`scripts/build/bootstrap.sh` 8/8。快照改动只有三处语义等价形态：`loop-8`（`je`+`jmp`
 合成 `jne`，`mov/add/mov` 合成 `add`）、`o0_basic`、`va_arg_simple`（`addl` 折叠与
 对齐 `<nop padding>`）；`g10_string_const.sha256` 因 `while (s[n]) n++;` 的折叠
 重录（`.text` 仅这三类变化）。
@@ -1334,7 +1334,7 @@ phi 拷贝而不是无条件全发），那是重建器一级的工作，不是�
 sqlite3.c`；分阶段 `DCC_DBG_MEM=1`、`DCC_PASS_STATS=1`、`DCC_MEMDBG=1`；
 运行时把默认对象与 `DCC_DISPATCH_STRUCT=0` 对象分别与同一个 gcc 编出的
 `speedtest1.o` 链接，`taskset -c 3` 同批交替跑 5 轮；Ir 用
-`valgrind --tool=callgrind --testset main` + `scripts/cg_func_diff.sh`。
+`valgrind --tool=callgrind --testset main` + `scripts/perf/cg_func_diff.sh`。
 
 ### 2.21 按序落地 §2.20 的三刀并复测 SQLite（2026-12-15）
 先修正 §2.20 的一项归因：`sqlite3VdbeExec` 的 197 个派发目标块几乎**没有** mixed-base
@@ -1547,8 +1547,8 @@ phi（全函数目标块仅 1 个 phi），`__dcc_dispatch_pred` 不是主因。
 SQLite 3.54.1 `-O2` 对象 2,419,584 B（较基线 2,524,992 B **−4.2%**），
 `--verify` 哈希仍为 `65386787 199446be…`。
 **门禁**：`cargo test --release` 全绿（4204 lib + 1929 integration 等）；
-`check_opt_equivalence.sh` **0 OPT-DIFF**；`check_fixtures.sh` 全过；
-`check_reproducible_output.sh` 14610 组合全部可复现。
+`opt_equivalence.sh` **0 OPT-DIFF**；`check.sh` 全过；
+`reproducible_output.sh` 14610 组合全部可复现。
 
 ### 2.27 P2/P3/P4 收口：非结构化基名活性复用、生产搬运合并与页数 off-by-one（2026-12-16）
 
@@ -1606,7 +1606,7 @@ SQLite 3.54.1 `sqlite3.c -O2`（`-DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNC
 `23674002 573a4409d3d2efb9a2072aff97c6cefa6111b1b90cc7a0ef` 与 gcc 相同；
 `main,cte,orm,fp` 三轮交错中位 7.258 → 7.224 s（−0.47%），`main` 五轮 2.540 → 2.530 s
 （–0.39%，在噪声内但方向一致）。门禁：`cargo test --release` 全绿（含重录快照）、
-`check_opt_equivalence.sh` 0 OPT-DIFF、`check_fixtures.sh` 全过。
+`opt_equivalence.sh` 0 OPT-DIFF、`check.sh` 全过。
 
 ### 2.28 P0 收口：switch/dispatch 分析通道补齐精确 CFG 与 prelude，解锁主解释器基名活性复用（2026-12-16）
 
@@ -1642,7 +1642,7 @@ SQLite 3.54.1 `sqlite3.c -O2`（`-DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNC
 2,394,776 → **2,387,864 B**（−6,912 B，相对 P4 基线累计 −31,720 B / −1.31%），
 静态指令 351,269 → **350,802**（−467，累计 −2,695 / −0.76%）。`speedtest1 --verify`
 哈希不变（`23674002 573a4409…`，与 gcc 相同）。门禁：`cargo test --release` 全绿、
-`check_opt_equivalence.sh` 619 个夹具 **0 OPT-DIFF**、`check_fixtures.sh` 全过、
+`opt_equivalence.sh` 619 个夹具 **0 OPT-DIFF**、`check.sh` 全过、
 重编 `testfixture` 的 `temptable2`（257/257）与 `walckptnoop`（12/12）保持 0 errors。
 
 ### 2.29 P3 链式收口：成员偏移多段合并与已有位移自反装载（2026-12-16）
@@ -1723,30 +1723,30 @@ done
 callgrind_annotate --auto=no --threshold=99 /tmp/cg-main.out | head -20
 
 # 按函数的动态差（Top-N）：不用 annotate 的文本手动 diff，脚本自己配对
-scripts/cg_func_diff.sh /tmp/cg-gcc.out /tmp/cg-dcc.out 30
+scripts/perf/cg_func_diff.sh /tmp/cg-gcc.out /tmp/cg-dcc.out 30
 # gcc 的特化符号（.isra/.constprop/.part/.cold）另外给一份并到基名的视图
-scripts/cg_func_diff.sh /tmp/cg-gcc.out /tmp/cg-dcc.out 30 --group
+scripts/perf/cg_func_diff.sh /tmp/cg-gcc.out /tmp/cg-dcc.out 30 --group
 
 # 动态指令**分类**（需要指令地址：--dump-instr=yes）
 valgrind --tool=callgrind --dump-instr=yes --callgrind-out-file=/tmp/cg-i-gcc.out \
     ./bin/gcc --testset main --memdb :memory:
 valgrind --tool=callgrind --dump-instr=yes --callgrind-out-file=/tmp/cg-i-dcc.out \
     ./bin/cur  --testset main --memdb :memory:
-scripts/ir_category.sh --pair /tmp/cg-i-gcc.out=./bin/gcc /tmp/cg-i-dcc.out=./bin/cur
+scripts/perf/ir_category.sh --pair /tmp/cg-i-gcc.out=./bin/gcc /tmp/cg-i-dcc.out=./bin/cur
 # 只看一个函数（例：opcode dispatch 所在的 VdbeExec）
-scripts/ir_category.sh --pair /tmp/cg-i-gcc.out=./bin/gcc /tmp/cg-i-dcc.out=./bin/cur \
+scripts/perf/ir_category.sh --pair /tmp/cg-i-gcc.out=./bin/gcc /tmp/cg-i-dcc.out=./bin/cur \
     --func sqlite3VdbeExec
 
 # 局部槽冗余：静态形态 + 动态覆盖（不改产物；只读反汇编和上面的 --dump-instr 剖面）
-scripts/dead_value_scan.sh slots ./bin/gcc --cg /tmp/cg-i-gcc.out --top 10
-scripts/dead_value_scan.sh slots ./bin/cur --cg /tmp/cg-i-dcc.out --top 10
+scripts/probes/dead_value_scan.sh slots ./bin/gcc --cg /tmp/cg-i-gcc.out --top 10
+scripts/probes/dead_value_scan.sh slots ./bin/cur --cg /tmp/cg-i-dcc.out --top 10
 # 只要一个函数（例：VdbeExec）
-scripts/dead_value_scan.sh slots ./bin/cur --cg /tmp/cg-i-dcc.out --func sqlite3VdbeExec
+scripts/probes/dead_value_scan.sh slots ./bin/cur --cg /tmp/cg-i-dcc.out --func sqlite3VdbeExec
 # 编译器内的独立校验（影子表：静态候选 + 屏障分布）
 DCC_SLOT_SHADOW=1 target/release/dcc -O2 -c sqlite3.c -o /tmp/s.o 2>&1 | grep slotshadow
 
 # 机器层活性：调用后恢复装载 / push-pop 配对 / 从未被装载的帧槽
-scripts/dead_value_scan.sh deadslot ./bin/cur --cg /tmp/cg-i-dcc.out --top 10
+scripts/probes/dead_value_scan.sh deadslot ./bin/cur --cg /tmp/cg-i-dcc.out --top 10
 
 # libc memcpy 的**动态调用次数**（callgrind 的 cfn= 名字表是压缩的，
 # 直接 grep 'calls=' 会漏掉只出现一次的 id 映射）
@@ -1772,10 +1772,10 @@ EOF
 # （`time` 内建在自定义 TIMEFORMAT 下只打印格式串里的字段），所以那个片段永远是空的；
 # 实际读数来自 /tmp/sqlbench/interleave.sh，它用 `read -r real user sys` 接三列。
 d=bench-results/gap-p0
-scripts/bench_gap_baseline.sh build "$d" gcc=gcc old=/tmp/dcc-c9fb/target/release/dcc \
+scripts/perf/bench_gap_baseline.sh build "$d" gcc=gcc old=/tmp/dcc-c9fb/target/release/dcc \
                                     cur=target/release/dcc
-PIN=3 scripts/bench_gap_baseline.sh run    "$d" 25 main,cte,orm,fp
-scripts/bench_gap_baseline.sh report "$d" gcc
+PIN=3 scripts/perf/bench_gap_baseline.sh run    "$d" 25 main,cte,orm,fp
+scripts/perf/bench_gap_baseline.sh report "$d" gcc
 
 # memcpy 内联阈值的 A/B（同一个 dcc 二进制，只换环境变量；四步都要做全）
 S=/root/sqlite-src-3540100
@@ -1816,8 +1816,8 @@ PIN=3 /tmp/sqlbench/interleave.sh 15 /tmp/sqlbench/bin/mc{0,16,32,64,128}
 诊断窗全部由环境变量门控，关闭时只多一次 `OnceLock` 读与分支，不进产物字节。
 
 **门禁状态**（改动后）：`cargo test --release` 6240 passed / 0 failed；
-`check_fixtures.sh` 173 扫描全过；`check_opt_equivalence.sh` **0 OPT-DIFF**；
-`check_asm_text_parity.sh` 无 PARITY-FAIL；`check_rex_hygiene.sh` 零违规；
+`check.sh` 173 扫描全过；`opt_equivalence.sh` **0 OPT-DIFF**；
+`asm_text_parity.sh` 无 PARITY-FAIL；`rex_hygiene.sh` 零违规；
 SQLite `--verify` 的**运行结果哈希**与 gcc 一致
 （`65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`；
 这是 speedtest1 跑完算出的结果哈希，**不是**目标文件或链接产物逐字节相同 ——
@@ -1887,7 +1887,7 @@ SQLite `--verify` 的**运行结果哈希**与 gcc 一致
    语料抽样 80/80 可汇编。后续已补齐数据节、手写 Raw 兜底、内联汇编前缀、
    switch 跳表标号与 `Setcc` 4..7 REX：`sqlite3.c` 整 TU `-S` 重汇编链接后
    `--verify` 哈希与 `-c` 一致（§2.15）。
-2. 死存储第二半的**判据**已落地：`scripts/dead_value_scan.sh deadslot` 把
+2. 死存储第二半的**判据**已落地：`scripts/probes/dead_value_scan.sh deadslot` 把
    「整函数内从未被装载的帧槽」变成可复算的机器层读数（当前 3 787 条 /
    342.6 M Ir）。剩下一半（值临时量只被求值寄存器消费）还没有独立判据，
    那是 L1 的输入。
@@ -1927,7 +1927,7 @@ memset 内联、继续加窥孔规则、函数克隆。
 | 项 | 状态 | 证据 / 提交 |
 |---|---|---|
 | `-S` 常量池标号（浮点 / x87 / 字符串） | **完成** | `sqlite3.s` 汇编错误 2→0；`a4f4a659` |
-| 死存储判据固化为工具 | **完成** | `scripts/dead_value_scan.sh deadslot`；3 787 条 / 342.6 M |
+| 死存储判据固化为工具 | **完成** | `scripts/probes/dead_value_scan.sh deadslot`；3 787 条 / 342.6 M |
 | `-S` 数据节（`.data`/`.bss`/`.tdata`/`.tbss` + 数据内重定位） | **对象级完成** | 与 `-c` 对象逐字节相同；小程序 `-S`→汇编→链接→运行与 `-c` 一致；`0ae55503` |
 | `-S` 文本与字节同源（宽度 / 位移符号 / SIMD 助记符 / 符号名 / 手写 Raw / 前缀 / 跳表 / Setcc） | **完成** | `0ae55503`、`e17bc43f`、§2.15；`sqlite3.c -S` 重汇编 `--verify` 与 `-c` 一致 |
 | `-S` 整 TU 重汇编可运行 | **完成** | `sqlite3.c -S`→GAS→链接→`--verify` 哈希与 `-c` 一致；§2.15 |

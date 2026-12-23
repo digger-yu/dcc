@@ -86,7 +86,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # 只需宿主 binutils: check_asm_text_parity.sh 的默认 ARCHES 只有
+      # 只需宿主 binutils: asm_text_parity.sh 的默认 ARCHES 只有
       # x86_64-linux-gnu（交叉后端的 -S 文本 emitter 还是 stub, 见脚本头注释）,
       # 交叉 as/objdump 在本 job 一次都不会被调用 —— 原先装四个交叉包纯属空转,
       # 也正是那一步让本 job 长期 exit 100。
@@ -109,13 +109,13 @@ jobs:
           DCC: ./bin/dcc
         run: |
           chmod +x "$DCC"
-          bash scripts/check_asm_text_parity.sh
+          bash scripts/checks/asm_text_parity.sh
 
   # 后端能力矩阵门禁 —— 原 ci.yml 的 matrix job, 逐字搬过来.
   #
   # 第一性原理：能力矩阵的 truth 是 dcc 的**产物指纹**，不是文档也不是 features.rs。
   # 探针把三方钉在一起: dcc 实测产物 == docs/backend_feature_matrix.md == FeatureSet 声明。
-  # 三方一致性的推导全在 scripts/probe_backend_features.sh 里（从 cli.rs::Arch::ALL/
+  # 三方一致性的推导全在 scripts/checks/backend_features.sh 里（从 cli.rs::Arch::ALL/
   # has_backend 与 shared/registry.rs::backend_for() 的 Some() 分支同源推导，不写魔法
   # 数字），所以这里不再抄第二份会腐烂的算法。
   #
@@ -160,7 +160,7 @@ jobs:
           chmod +x "$DCC_BIN"
           mkdir -p probe-artifacts
           set +e
-          bash scripts/probe_backend_features.sh --dcc "$DCC_BIN" \
+          bash scripts/checks/backend_features.sh --dcc "$DCC_BIN" \
             --check docs/backend_feature_matrix.md -o tsv \
             > /tmp/probe_stdout.txt 2> /tmp/probe_stderr.txt
           rc=$?

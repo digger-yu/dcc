@@ -256,7 +256,7 @@ fn ssa_assign_value_matches_gcc_at_all_levels() {
 ///      读回 0 而同一行 `[i][1]`/`[i][2]` 正常。
 ///
 /// 为什么不只靠语料级门：同一个夹具在 `c_cross.rs` 里只跑 `run_gcc_cross_check`
-/// （相等于 -O0），能接住它的只有 `check_opt_equivalence.sh` 那条全档位语料级测试；
+/// （相等于 -O0），能接住它的只有 `opt_equivalence.sh` 那条全档位语料级测试；
 /// 而那是 611 夹具 × 3 档的十余分钟门，红一条时定位慢。这里按档逐个比，失败信息
 /// 直接给出函数名与档位。
 #[test]
@@ -1144,7 +1144,7 @@ int main(void) { long r = f(7); return (int)(r % 251); }
 //   1. 池每漏一次就永久少一格，`-O2` 的深表达式链很快把池读到 `00001111`；
 //   2. 池真满之后连 `alloc_temp` 也返 `None`，这条路只剩一条硬错误 `E1135` ——
 //      实测 libiberty `md5.c` 732 次取号里 113 次落到这里、`rc=1` 不出目标文件，
-//      `sha1.c` 同死（`scripts/gcc_c_probe.sh` 不带 `-O2` 看不见这条）。
+//      `sha1.c` 同死（`scripts/gcc/c_probe.sh` 不带 `-O2` 看不见这条）。
 // 现在退路不需要任何新的号：左操作数此刻已经停车，所以 `dst` 那份是死副本
 // （`dead-dst`）；只有当左操作数停在帧槽里、或 `dst` 正是除法族钉死的那两个号
 // （`rax` 被除数 / `rdx` 符号扩展高半）时，才 `push/pop` 借 `%rcx`（`borrow-rcx`）。
@@ -1335,49 +1335,6 @@ fn c_conv_bool_test_width_follows_the_condition_type() {
         wl.contains("test %rax, %rax") && !wl.contains("test %eax, %eax"),
         "`long` 条件必须按 64 位判, 否则 0x1_0000_0000 会被读成假:\n{wl}"
     );
-}
-
-/// 取 `name:` 到该函数 `ret` 之间的汇编（D336 的逐函数指纹用）。
-fn gate_fn_body(asm: &str, name: &str) -> String {
-    let mut out = String::new();
-    let mut hit = false;
-    for line in asm.lines() {
-        if !hit {
-            hit = line.trim_end() == format!("{name}:");
-            continue;
-        }
-        if line.trim() == "ret" {
-            return out;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
-}
-
-/// 判断函数体里是否存在「同时含 `mnem` 与 `operand` 的一行」。
-fn gate_body_has(mnemonic: &str, operand: &str, body: &str) -> bool {
-    body.lines()
-        .any(|l| l.contains(mnemonic) && l.contains(operand))
-}
-
-/// 「取帧内复数带的地址，紧接着从那个地址按分量宽度载入」这一对指令是否存在。
-///
-/// 为什么不能只查「函数体里有没有 `movsd (%rax), %xmm0`」：物化复数值本身的那次拷贝
-/// 也从 `(%rax)` 载入，形态一模一样。实测把 `complex_to_scalar_take_real` 的发载删掉
-/// （只留类型改写）后，`decl_int` 里仍然留着 `lea vc(%rip), %rax` + `movsd (%rax), %xmm0`
-/// 一对，那种指纹全绿而执行值全红 —— 恒绿的假门禁。取地址→载入这个**相邻关系**才是
-/// 「交付点自己重新读了实部」的证据。
-fn gate_band_component_load(body: &str, mnemonic: &str) -> bool {
-    let mut prev_band_addr = false;
-    for l in body.lines() {
-        let t = l.trim();
-        if prev_band_addr && t.starts_with(mnemonic) && t.contains("(%rax)") {
-            return true;
-        }
-        prev_band_addr = t.starts_with("lea -") && t.ends_with("(%r13), %rax");
-    }
-    false
 }
 
 /// D336 —— 复数交进标量的五个位点逐档与 gcc 对照。
@@ -2099,7 +2056,7 @@ fn bitfield_compare_in_if_still_materializes_bool() {
 /// 「落点是下一条指令」的 `jmp` 必须在发射期削掉（`jmp L; L:` ⇒ 一条不剩）。
 ///
 /// 历史：早先删 135 条恒定跳转（静态 −675 字节）曾按「各臂 best-of-9 取 min」判成慢 3.8%。
-/// 那个口径已被 `scripts/ab_pair.sh` 头部的实测证伪（同二进制跨轮 min 能漂 11%，
+/// 那个口径已被 `scripts/opt/ab_pair.sh` 头部的实测证伪（同二进制跨轮 min 能漂 11%，
 /// 拿它比臂等于专挑对本机最幸运的一轮）。按轮内配对重测后方向相反：
 ///   * Lua 5.5.1（fib + table.sort + string.concat，R=31 轮，绑核）：median(r)=0.9862，
 ///     95%CI=[0.9719, 0.9982]，23/31 轮更快；

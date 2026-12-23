@@ -1,7 +1,7 @@
 # DCC 冒烟回归语料（smoke）
 
 本目录是 DCC 的**端到端冒烟回归语料**：每个文件都是完整、可编译、可运行的 C/C++ 程序，
-由 `scripts/test_all.sh`、CI 的 `ci.yml` / `kernel-bench.yml` 逐个「编译 + 运行 + 校验退出码」。
+由 `scripts/ci/test_all.sh`、CI 的 `ci.yml` / `kernel-bench.yml` 逐个「编译 + 运行 + 校验退出码」。
 它们与 `tests/fixtures/c/`（单特性、喂进 harness 的夹具）不同——这里强调的是「跑通整程序、验退出码」。
 
 > 迁移说明：本目录前身是仓库顶层 `examples/`（按主题分目录的示例程序）。为收敛测试相关路径、
@@ -40,8 +40,8 @@ dcc -fsyntax-only tests/fixtures/smoke/hello.c
 dcc -c -o /tmp/hello.o tests/fixtures/smoke/hello.c
 ```
 
-## 与测试用例脚本 check_fixtures.sh 的关系
+## 与测试用例脚本 check.sh 的关系
 
-本目录的文件会被 `scripts/check_fixtures.sh` 纳入 `tests/fixtures/**` 的引用完整性检查：
+本目录的文件会被 `scripts/fixtures/check.sh` 纳入 `tests/fixtures/**` 的引用完整性检查：
 每个 `.c/.cpp` 必须被某个 `.rs` / `.sh` / `.yml` 以字面量路径引用，否则判为 `UNREFERENCED`。
 因此新增/删除用例时，务必同步其在 CI 或脚本中的引用点。

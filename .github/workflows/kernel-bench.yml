@@ -170,7 +170,7 @@ jobs:
           START=$(date +%s)
           KERNEL_DIR="$KERNEL_DIR" BUILD="$GCC_TREE" CC_KIND=gcc \
             JOBS="${{ steps.params.outputs.jobs }}" TARGET=vmlinux \
-            bash scripts/kernel_build_with_wrappers.sh
+            bash scripts/kernel/build_with_wrappers.sh
           END=$(date +%s)
           echo "time=$((END-START))" >> $GITHUB_OUTPUT
           echo "vmlinux_size=$(stat -c%s "$GCC_TREE/vmlinux")" >> $GITHUB_OUTPUT
@@ -184,7 +184,7 @@ jobs:
           KERNEL_DIR="$KERNEL_DIR" BUILD="$DCC_TREE" CC_KIND=dcc \
             DCC_BIN="$GITHUB_WORKSPACE/bin/dcc" \
             JOBS="${{ steps.params.outputs.jobs }}" TARGET=vmlinux \
-            bash scripts/kernel_build_with_wrappers.sh
+            bash scripts/kernel/build_with_wrappers.sh
           END=$(date +%s)
           echo "time=$((END-START))" >> $GITHUB_OUTPUT
           echo "vmlinux_size=$(stat -c%s "$DCC_TREE/vmlinux")" >> $GITHUB_OUTPUT
@@ -193,49 +193,49 @@ jobs:
         run: |
           set -o pipefail
           KERNEL_DIR="$KERNEL_DIR" BUILD="$DCC_TREE" \
-            bash scripts/kernel_perf_baseline.sh --refresh-inputs
+            bash scripts/kernel/perf_baseline.sh --refresh-inputs
           R=3 PERF_ALLOW_LOW_R=1 KERNEL_DIR="$KERNEL_DIR" BUILD="$DCC_TREE" \
             PERF_BASELINE="$GITHUB_WORKSPACE/perf-ci.json" \
-            bash scripts/kernel_perf_baseline.sh --write
+            bash scripts/kernel/perf_baseline.sh --write
           R=3 PERF_ALLOW_LOW_R=1 KERNEL_DIR="$KERNEL_DIR" BUILD="$DCC_TREE" \
             PERF_BASELINE="$GITHUB_WORKSPACE/perf-ci.json" \
-            bash scripts/kernel_perf_baseline.sh --check
+            bash scripts/kernel/perf_baseline.sh --check
 
       - name: frame and stack gates
         run: |
           set -o pipefail
-          ALLOW_FRAME_WRITE=1 bash scripts/kernel_frame_baseline.sh --write \
+          ALLOW_FRAME_WRITE=1 bash scripts/kernel/frame_baseline.sh --write \
             --dcc-tree="$DCC_TREE" --gcc-tree="$GCC_TREE" \
             --objs=scripts/baselines/frame_objs.txt
-          bash scripts/kernel_frame_baseline.sh --check \
+          bash scripts/kernel/frame_baseline.sh --check \
             --dcc-tree="$DCC_TREE" --gcc-tree="$GCC_TREE" \
             --objs=scripts/baselines/frame_objs.txt
-          bash scripts/kernel_stack_chain.sh --write \
+          bash scripts/kernel/stack_chain.sh --write \
             --dcc-tree="$DCC_TREE" --gcc-tree="$GCC_TREE"
-          bash scripts/kernel_stack_chain.sh --check \
+          bash scripts/kernel/stack_chain.sh --check \
             --dcc-tree="$DCC_TREE" --gcc-tree="$GCC_TREE"
 
       - name: runtime/artifact audit
         run: |
           set -o pipefail
-          BUILD="$DCC_TREE" GCC_BUILD="$GCC_TREE" bash scripts/runtime_closure.sh --audit
-          BUILD="$DCC_TREE" GCC_BUILD="$GCC_TREE" bash scripts/runtime_closure.sh --audit-artifacts
-          BUILD="$DCC_TREE" GCC_BUILD="$GCC_TREE" bash scripts/runtime_closure.sh --audit-dtc
+          BUILD="$DCC_TREE" GCC_BUILD="$GCC_TREE" bash scripts/kernel/runtime_closure.sh --audit
+          BUILD="$DCC_TREE" GCC_BUILD="$GCC_TREE" bash scripts/kernel/runtime_closure.sh --audit-artifacts
+          BUILD="$DCC_TREE" GCC_BUILD="$GCC_TREE" bash scripts/kernel/runtime_closure.sh --audit-dtc
 
       - name: Build runtime initramfs
-        run: bash scripts/build_runtime_initramfs.sh
+        run: bash scripts/kernel/build_runtime_initramfs.sh
 
       - name: boot gate (gate tier)
         run: |
           set -o pipefail
           VMLINUX="$DCC_TREE/vmlinux" \
             INITRD_GZ="$GITHUB_WORKSPACE/initramfs/runtime.cpio.gz" \
-            bash scripts/kernel_boot_gate.sh --gate
+            bash scripts/kernel/boot_gate.sh --gate
 
       - name: manifests and debug-key census
         run: |
           set -o pipefail
-          bash scripts/check_debug_key_census.sh
+          bash scripts/checks/debug_key_census.sh
           # 清单路径存在性 + 数量（sha256 漂移由各门禁在真实编译前校验）。
           test "$(grep -vc '^#\|^$' scripts/baselines/torture60.txt)" -eq 60
           test "$(grep -vc '^#\|^$' scripts/baselines/opt_fixtures.txt)" -eq 88

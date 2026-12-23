@@ -182,11 +182,11 @@ dcc MIR 在 `src/codegen/x86_64/mir/`：
    - 目标：`sqlite3VdbeExec`、`luaV_execute` 等 25%+ 动态热点进入 MIR。
 
 3. **每次放开都必须过四道门**
-   - 正确性：`make opt-eq`、`scripts/check_fixtures.sh`、SQLite `--verify`（四档哈希）、
+   - 正确性：`make opt-eq`、`scripts/fixtures/check.sh`、SQLite `--verify`（四档哈希）、
      Lua 测试集/`make test`；
-   - 静态：`.text`/指令行/帧访存 `scripts/reg_quality_metrics.sh` 同批对比；
-   - 动态：callgrind `scripts/ir_category.sh` 总 Ir 与热点函数变化；
-   - 编译期/RSS：`scripts/check_sqlite_compile_perf.sh` 与 `bench-results/sqlite/` 不退化。
+   - 静态：`.text`/指令行/帧访存 `scripts/opt/reg_quality_metrics.sh` 同批对比；
+   - 动态：callgrind `scripts/perf/ir_category.sh` 总 Ir 与热点函数变化；
+   - 编译期/RSS：`scripts/upstream/check_sqlite_compile_perf.sh` 与 `bench-results/sqlite/` 不退化。
 
 ### P2：按 LLVM MIR 思路升级 MIR 表达与分配质量（在覆盖率推进中同步做）
 
@@ -294,7 +294,7 @@ done
 
 - **Verifier**：`src/codegen/x86_64/mir/verify.rs` 在 lower / isel / RA / frame 四阶段检查结构、寄存器范围、栈槽、FrameAddr、帧后无虚拟寄存器，并新增 `RegWidthClass`/`MemOperand`/`FrameInfo` 一致性检查；`DCC_MIR_VERIFY=1` 全量 SQLite 编译通过（0 失败）。
 - **确定性打印/分阶段 dump**：`print.rs` 输出稳定 MIR 文本，包含 vreg width/regclass、栈对象 kind、operand flags、帧信息、call masks；`DCC_MIR_DUMP` + `DCC_MIR_DUMP_STAGE=lower,isel,ra,frame` 可用。
-- **覆盖率记分板**：`DCC_MIR_STATS=1` 输出 `MIRSTAT fn=... ok=... reason=...`；新增 `scripts/mir_coverage_scoreboard.sh` 汇总接受率/拒绝原因，并可用 `--callgrind` 与 callgrind 交集估算动态指令覆盖率。
+- **覆盖率记分板**：`DCC_MIR_STATS=1` 输出 `MIRSTAT fn=... ok=... reason=...`；新增 `scripts/opt/mir_coverage_scoreboard.sh` 汇总接受率/拒绝原因，并可用 `--callgrind` 与 callgrind 交集估算动态指令覆盖率。
 
 ### P1 完成
 
@@ -809,7 +809,7 @@ PY_MEASURE
 (cd /root/sqlite-src-3540100 && DCC_MIR=1 DCC_MIR_STATS=1 /root/dcc/target/release/dcc -O2 \
   -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_RTREE -DSQLITE_THREADSAFE=1 \
   -I. -c sqlite3.c -o /tmp/sqlite-mir.o 2>/tmp/mirstat.log)
-bash scripts/mir_coverage_scoreboard.sh /tmp/mirstat.log
+bash scripts/opt/mir_coverage_scoreboard.sh /tmp/mirstat.log
 # verifier
 (cd /root/sqlite-src-3540100 && DCC_MIR=1 DCC_MIR_VERIFY=1 ... -c sqlite3.c -o /tmp/sqlite-v.o)
 # MIR 四阶段 dump（单函数）

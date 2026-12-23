@@ -20,9 +20,9 @@ use crate::const_eval;
 // 滴定，再用斜率去折算某个改动的体量收益值多少 ms。这两个旋钮就是滴定用的砝码。
 //
 // 只用单字节 `nop`（`0x90`）：多字节 `nopw`/`cs` 形态会把
-// `scripts/check_asm_text_parity.sh`（它只跳精确 `nop`）直接打成 PARITY-FAIL，
+// `scripts/checks/asm_text_parity.sh`（它只跳精确 `nop`）直接打成 PARITY-FAIL，
 // 也会让主代理量 `E` 的 nop 过滤漏网。两个旋钮默认 0 ⇒ 一条指令都不发，
-// 产物与本改动之前逐字相同（`scripts/aa_layout.sh` 会断言这一点）。
+// 产物与本改动之前逐字相同（`scripts/opt/aa_layout.sh` 会断言这一点）。
 
 // std::sync::OnceLock 各自只读一次 env：布局规则在发射途中变化会让同一 TU 的
 // 两段按不同规则发射，那种产物没人能复现（与 `blockopt::level()` 同一条纪律）。
@@ -53,7 +53,7 @@ fn taken_pad() -> u64 {
 //
 // 为什么还要这一根：`DCC_TAKEN_PAD` 同时动了「每步执行条数」与「每步 taken 分支」两个轴，
 // 单靠它分不开两个斜率；`DCC_HANDLER_PAD` 只动体量（nop 在标签前，从不执行）。三根正交
-// 砝码联立才能解出 a·ΔKB + b·Δ(条/步) + c·Δ(taken/步) 的三个系数（`scripts/meta_gate.sh`）。
+// 砝码联立才能解出 a·ΔKB + b·Δ(条/步) + c·Δ(taken/步) 的三个系数（`scripts/perf/meta_gate.sh`）。
 fn exec_pad() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *V.get_or_init(|| read_layout_knob("DCC_EXEC_PAD"))

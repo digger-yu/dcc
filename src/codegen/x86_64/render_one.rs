@@ -1722,7 +1722,7 @@ impl<'a> Dec<'a> {
     ///
     /// 为什么必须有：旧解码器只有 `rep movs*` 两条，于是 **dcc 自己发射的** `f3 48 ab`
     /// （栈帧里那个 `rep stos %rax` 清零循环，见 `emit/func_setup.rs`）落进 fallback，
-    /// 只吞 2 字节不消费后续 ⇒ 从这一条起整份反汇编错位；`check_disasm_coverage.sh` 的
+    /// 只吞 2 字节不消费后续 ⇒ 从这一条起整份反汇编错位；`disasm_coverage.sh` 的
     /// 残留清单里那些 `ae`、`a0`、`cb`、`45 90` 零碎字节就是同一条指令被切碎的重读产物。
     fn string_op_text(op: u8, pfx: &Prefixes, w: bool) -> Option<String> {
         // 尺寸后缀（movs/cmps 用）与寄存器写法（stos/scas 用），按 REX.W / 66 / 默认三档

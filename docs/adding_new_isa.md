@@ -55,7 +55,7 @@ Create `src/codegen/<arch>/backend.rs`:
 ## 4. Declaring features
 
 The source of truth is `FeatureSet` in `src/codegen/shared/features.rs`. Every item must be
-backed by a real artifact probe in `scripts/probe_backend_features.sh`; the mapping lives in
+backed by a real artifact probe in `scripts/checks/backend_features.sh`; the mapping lives in
 `backend_feature_matrix.md`.
 
 * Reuse `tier1_cross()` / `riscv64_cross()` / `tier2_cross()` only when the new backend's
@@ -89,8 +89,8 @@ Never encode an unknown instruction as a NOP. If a template line is not encodabl
   cross objdump read-back, and the `--asm-fallback=gas` degrade path. Gate anything that
   needs `<triple>-as` behind a `which` probe and print `ASM-FALLBACK-SKIP: ...` on a miss —
   never pass silently.
-* Extend `scripts/probe_backend_features.sh` (CI matrix) and add the target to
-  `scripts/check_asm_text_parity.sh` (G5: `-c` `.o` vs `-S --asm-fallback=gas` `.o`).
+* Extend `scripts/checks/backend_features.sh` (CI matrix) and add the target to
+  `scripts/checks/asm_text_parity.sh` (G5: `-c` `.o` vs `-S --asm-fallback=gas` `.o`).
 
 The smallest complete reference implementation is `src/codegen/x86_16/`; copy its layout
 before inventing a new one.

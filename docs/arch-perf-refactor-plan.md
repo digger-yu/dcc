@@ -21,9 +21,9 @@
 ### 0.1 主 KPI：内核 warm 编译时间 < GCC/2
 
 仓库既有定义（`docs/performance.md:73-77`）：内核编译时间（warm）目标 `< GCC/2`；二进制大小与 GCC 同档；诊断每条 <200 字符。
-问题在于**这个 KPI 从来没有被实测过**：`scripts/kernel_perf_baseline.sh --check` 的判据是"相对 dcc 自身冻结基线不退化"（`:637` 时间 ≤基线×1.02、`:650` RSS ≤基线×1.05），`scripts/baselines/perf.json` 的字段里**没有 gcc 侧读数**（顶层键：`dcc/dcc_sha256/inputs/measurements/metric/rounds/...`）。
+问题在于**这个 KPI 从来没有被实测过**：`scripts/kernel/perf_baseline.sh --check` 的判据是"相对 dcc 自身冻结基线不退化"（`:637` 时间 ≤基线×1.02、`:650` RSS ≤基线×1.05），`scripts/baselines/perf.json` 的字段里**没有 gcc 侧读数**（顶层键：`dcc/dcc_sha256/inputs/measurements/metric/rounds/...`）。
 
-主 KPI 已进夹具（`kernel_perf_baseline.sh` 的 gcc 腿，§9.1）。2026-12-03 实测（同机，`fs/open.i` vs 同一条 `.cmd` 的 `fs/open.c`）：
+主 KPI 已进夹具（`perf_baseline.sh` 的 gcc 腿，§9.1）。2026-12-03 实测（同机，`fs/open.i` vs 同一条 `.cmd` 的 `fs/open.c`）：
 
 | 档 | dcc | gcc | dcc/gcc | 目标 | 状态 |
 |---|---:|---:|---:|---:|---|
@@ -37,7 +37,7 @@
 - 直接把 `.i` 喂给宿主 gcc **会失败**：`fs/open.i:55340: static assertion failed: "sizeof(struct filename) % 64 == 0"`（randstruct/配置相关）。所以 gcc 腿只能走 `.c + .cmd`。
 - gcc 腿对 `-Werror*` 一律去掉再计时（否则 `-O0` 在 `fs/open.c:196` 撞 `-Werror=return-type`，一行没编完就退出，量到的是失败时间）；去掉与否记在 `gcc_werror_disabled`。
 
-历史对照（同一 TU，dcc 自己）：`perf.json` 冻结基线 4.70 s（11-26），当前 2.68 s ≈ 基线的 ×0.57，与 `kernel_perf_baseline.sh --check` 的 ×0.527–0.567 自洽。
+历史对照（同一 TU，dcc 自己）：`perf.json` 冻结基线 4.70 s（11-26），当前 2.68 s ≈ 基线的 ×0.57，与 `perf_baseline.sh --check` 的 ×0.527–0.567 自洽。
 
 ### 0.2 副 KPI（不得因提速而退步）
 
@@ -47,7 +47,7 @@
 | malloc 家族份额 | **51.38%** | ≤18% | `performance.md:183-195` |
 | clone+drop 份额 | **10.66%** | ≤5% | 同上 |
 | 编译时间比（`-O2/-O0`） | ×1.02–×1.08 | ≤2.3× | `torture_ratio.sh` |
-| 帧 adjusted 总和 / p95 | 351808 B / 304 B | ratchet 不退化 | `kernel_frame_baseline.sh` |
+| 帧 adjusted 总和 / p95 | 351808 B / 304 B | ratchet 不退化 | `frame_baseline.sh` |
 | 帧 dcc/gcc 比值 | 4.28× | 目标 1.3×（当前**只报不判红**） | 报告 §8.23.7 |
 | 二进制大小 | `.text` 有读数（`perf.json` 的 `median_text_bytes`），**a.out 总大小未与 gcc 对比** | 与 GCC 同档 | §7.1 代码尺寸护栏仅比自身基线 ⇒ 待 L0 补 |
 
@@ -65,7 +65,7 @@
 |---|---|
 | "停止每 pass 克隆 AST" | 已实现，收益 0（§1.1） |
 | 重做 SSA / φ / 图着色 / LTO | 已具备；跨块分配方案已结案 M1 |
-| 新建 RSS 预算机制 | `kernel_perf_baseline.sh --check` 已内建 4096 MB + `W1018` 判红 |
+| 新建 RSS 预算机制 | `perf_baseline.sh --check` 已内建 4096 MB + `W1018` 判红 |
 | 再砍 AST 节点尺寸（P1/P2/P3 那类） | 已做完：`Expr` 288→**96**、`Stmt` 624→**160**、`Decl` 704→**208**（`tests/ast_layout.rs:37-56`）。v1 引用的 288/624/704/864 是**旧值** |
 | 以"份额降到 18%"作为 P1 目标 | 站点已分散，单点收益 ≤5.8 pts；18% 需要 P5 级结构改造 |
 
@@ -211,7 +211,7 @@ grep -n 'facts.clone()' src/opt.rs
 
 #### L0-a `perf.json` 增加 gcc 列（S，1 人日）— ✅ 已完成（§9.1）
 
-- **现状**：`kernel_perf_baseline.sh --check` 只有 dcc 自身基线（`:637`/`:650`），`perf.json` 无 gcc 字段；主 KPI 不可判定。
+- **现状**：`perf_baseline.sh --check` 只有 dcc 自身基线（`:637`/`:650`），`perf.json` 无 gcc 字段；主 KPI 不可判定。
 - **做法**：以 gcc 参考树的 `.cmd` 为真源取旗标，`cwd=O=`、替换 `-o /tmp/...`、按档覆盖 `-O*`，跑 3 次取 median，写 `gcc_ms`/`dcc_ms`/`ratio`；**必须记录 rc 与 flag diff**（本次实测 `-O0` 腿 rc=1，说明强改档位会破坏旗标组合）。
 - **目标**：`perf.json` 每格含 `dcc_ms`、`gcc_ms`、`gcc_rc`、`ratio`、`ratio_target`（0.5）。
 - **判据**：
@@ -262,7 +262,7 @@ grep -n 'facts.clone()' src/opt.rs
   ```bash
   grep -n 'facts.clone()' src/opt.rs          # 期望 0 命中
   grep -n 'install(Rc::new' src/opt.rs        # 期望看到 moved 而非 clone
-  R=15 bash scripts/kernel_perf_baseline.sh --check   # 期望 PASS 且 median ≤0.98
+  R=15 bash scripts/kernel/perf_baseline.sh --check   # 期望 PASS 且 median ≤0.98
   ```
 - **回滚**：`DCC_FACTS_RC=0`（新开关）走旧克隆路径。
 
@@ -297,7 +297,7 @@ grep -n 'facts.clone()' src/opt.rs
 ### L6 目标码与帧（副目标，L，不在主收益表）
 
 - **现状**：帧 dcc/gcc 4.28×（目标 1.3×）；`--check` 只做 ratchet；`--check-ratio` 不存在。
-- **触及**：`scripts/kernel_frame_baseline.sh`、`scripts/baselines/frames.json`、`src/codegen/x86_64/emit/func_setup.rs`（槽复用）。
+- **触及**：`scripts/kernel/frame_baseline.sh`、`scripts/baselines/frames.json`、`src/codegen/x86_64/emit/func_setup.rs`（槽复用）。
 - **做法**：先加比值门（否则退步无人拦），再谈整函数栈槽复用与 aarch64 回收。
 - **位置**：**不进主 KPI**。它服务于 kselftest 与启动链，不服务"编译时间"。
 
@@ -359,12 +359,12 @@ print("rc!=0 时读数作废：",r.stderr[:200].decode(errors="replace"))
 PY
 
 # 3) 分配次数/字节（完整编译；rc≠0 会被脚本自己拒掉）
-DCC_ALLOC_REPS=3 bash scripts/dcc_alloc_count.sh open-i -- \
+DCC_ALLOC_REPS=3 bash scripts/probes/dcc_alloc_count.sh open-i -- \
   ./target/release/dcc $CCF -O2 -c -o /tmp/open.o /root/build-7.1-all/fs/open.i
 head -1 scripts/baselines/alloc_count/open-i.raw   # 期望 calls≈43.2e6（旧文件是 4.92e6 残样）
 
 # 3b) 站点级归因（采样，只到 ≤16 B 档；不是全量计数）
-DCC_SITE_RATE=5 bash scripts/dcc_alloc_sites.sh -- ./target/release/dcc $CCF -O2 \
+DCC_SITE_RATE=5 bash scripts/probes/dcc_alloc_sites.sh -- ./target/release/dcc $CCF -O2 \
   -c /root/build-7.1-all/fs/open.i -o /tmp/o.o
 head -3 /tmp/dcc_alloc_sites/sites.raw
 
@@ -373,7 +373,7 @@ DCC_PASS_STATS=1 ./target/release/dcc $CCF -O1 \
   -c /root/build-7.1-all/kernel/sched/fair.i -o /tmp/f.o 2>&1 | grep PASSSTAT | head -10
 
 # 5) 回归门（相对自身基线；R=15 才有结论）
-R=15 bash scripts/kernel_perf_baseline.sh --check
+R=15 bash scripts/kernel/perf_baseline.sh --check
 ```
 
 ---
@@ -442,15 +442,15 @@ R=15 bash scripts/kernel_perf_baseline.sh --check
 | `implicit_builtins` N² 克隆 | alloc-arena `:1060-1082` | 11.50→3.95 s；85.43→43.20 M |
 | 残样陷阱 | alloc-arena `:915`、`:986-987` | 3.59 M vs 85.4 M |
 | PASSSTAT 指纹 | `src/pass_probe.rs:72-77`、`:97-106` | 指纹已在计时外；`probe_fn` 不算指纹 |
-| perf 判据（dcc 自身） | `scripts/kernel_perf_baseline.sh:637`、`:650` | 1.02 / 1.05，仅对自身基线 |
+| perf 判据（dcc 自身） | `scripts/kernel/perf_baseline.sh:637`、`:650` | 1.02 / 1.05，仅对自身基线 |
 | gcc 腿（新增） | `gcc_measure` / `gcc_cmd_path` / `gcc_capability`（同一脚本） | 每格 `gcc_ns`/`gcc_rc`/`ratio_dcc_gcc`/`ratio_target=0.5`；`--check` 打印 `RATIO:` |
-| 分配基线 meta（新增） | `scripts/dcc_alloc_count.sh` 尾部 + `baselines/alloc_count/open-i.meta` | `rc=0` / 命令 / `binary_sha256` / 日期 |
+| 分配基线 meta（新增） | `scripts/probes/dcc_alloc_count.sh` 尾部 + `baselines/alloc_count/open-i.meta` | `rc=0` / 命令 / `binary_sha256` / 日期 |
 | 分配计数器 | `scripts/dcc_alloc_sites.{sh,c}`、`dcc_alloc_count.c:50-62` | calls=malloc+calloc+realloc；frees/reallocs 旁挂 |
 | facts 整表 clone | `src/opt.rs:899-902` | `facts.clone()` 进 thread_local `Rc` |
 | SSA 窄化 clone | `src/opt.rs:9851-9852`、`:14148` | `HashMap<String, MemVal>` |
 | GVN 每轮重建 | `src/ssa/passes.rs:5633` | 全量重扫 ≤16 轮 |
 | 节点尺寸（当前） | `tests/ast_layout.rs:37-56` | Expr 96 / Stmt 160 / Decl 208 / Ident 20 / Span 16 |
-| 帧 ratchet | `kernel_frame_baseline.sh`、`pid1_chain.txt:29-30` | 351808 B / p95 304 B；budget 10500 |
+| 帧 ratchet | `frame_baseline.sh`、`pid1_chain.txt:29-30` | 351808 B / p95 304 B；budget 10500 |
 | 本文实测（2026-12-03） | `fs/open.i` -O2 vs `fs/open.c` -O2 | dcc 2.68/2.72 s；gcc 0.67/0.69 s；×4.0 |
 | 本文实测（2026-12-03） | `fs/open.i` -O0 vs `fs/open.c` -O0 | dcc 1.55 s；gcc 0.40 s **rc=1（作废）** |
 
@@ -458,9 +458,9 @@ R=15 bash scripts/kernel_perf_baseline.sh --check
 
 ## §9 实施记录（L0 已完成，2026-12-03）
 
-### 9.1 L0-a：gcc 腿进 `kernel_perf_baseline.sh`
+### 9.1 L0-a：gcc 腿进 `perf_baseline.sh`
 
-改动只在 `scripts/kernel_perf_baseline.sh`：
+改动只在 `scripts/kernel/perf_baseline.sh`：
 
 | 改动 | 位置 |
 |---|---|
@@ -641,7 +641,7 @@ drop 时按 `<parent>#<phase>` 记账；`flush` 的降序表天然把子阶段�
 | 墙钟 `fs/open.i -O2`（交错 5 轮） | 2675 ms | 2683 ms | 噪声内 |
 
 产物 `sha256`（`fair.i -O1` = `882cd38a…`、`open.i -O2` = `84e96ff9…`）逐字节相同；
-`cargo test --release` 全绿；`scripts/check_opt_equivalence.sh` 的 5 条 OPT-DIFF 与改前二进制
+`cargo test --release` 全绿；`scripts/checks/opt_equivalence.sh` 的 5 条 OPT-DIFF 与改前二进制
 逐条相同（存量，3 个文件，非本轮引入）。`measure_items` 与
 `item_node_count`/`max_local_object_bytes` 的一致性由 `debug_assert_eq!` 守住。
 
@@ -699,8 +699,8 @@ drop 时按 `<parent>#<phase>` 记账；`flush` 的降序表天然把子阶段�
 | 墙钟 `kernel/sched/core.i -O2`（交错 2 轮） | 13.27 s | 12.86 s（−3.2%） |
 
 产物逐字节相同：`dev.i` = `7f6301d4…`、`core.i` = `d1345eb7…`、`memory.i` = `a186acbd…`、
-`fair.i -O1` = `882cd38a…`、`open.i -O2` = `84e96ff9…`；`check_fixtures.sh` 173 项全过；
-`check_opt_equivalence.sh` 仍是那 5 条存量 OPT-DIFF（3 个文件，与改前二进制逐条相同）；
+`fair.i -O1` = `882cd38a…`、`open.i -O2` = `84e96ff9…`；`check.sh` 173 项全过；
+`opt_equivalence.sh` 仍是那 5 条存量 OPT-DIFF（3 个文件，与改前二进制逐条相同）；
 `cargo test --release` 全绿（`--lib` 4144 项，含 `ssa::defassign` 新增的 5 项：单臂未初始化 /
 双臂都定义 / 不可达前驱按 ⊤ / 循环体定义不能喂循环头首用 / 入口定义要能穿过循环）。
 
@@ -907,7 +907,7 @@ N1–N3 是本次按顺序做的三项，执行结果见 §9.10.1。
 沿用至今的 `7f6301d4…` 是并行命名下的读数；机器码等价，但对**整文件哈希**做黄金基线的
 脚本需要按新的默认值重录。
 
-**`check_opt_equivalence.sh` 的两条红不是本次引入的**：`c_nested_loops_run.c`（`-O2/-O3` 超时）
+**`opt_equivalence.sh` 的两条红不是本次引入的**：`c_nested_loops_run.c`（`-O2/-O3` 超时）
 与 `c_uint64_to_double_rounding.c`（`-O2/-O3` `rc=3`）在 `2501161d`（12-07，早于本轮全部
 提交）的二进制上同样复现，`docs/dcc-sqlite-build-verify-report.md` §「Session total」也早已
 把它们登记为 pre-existing（另一条 `enum.c` 已被 `807b502b` 修掉）。这两个是优化器常量折叠
@@ -1128,7 +1128,7 @@ done
 disp 版 load 漏了 `__int128` 的"先高后低"分支，`-O2` 返回 3（应为 0）；补上 size=16 的
 双次 `mov_rm_mem` 后转绿。disp 上限也收到 `i32::MAX - 8`，给高半字的 `disp+8` 留空间。
 
-`scripts/temp_access_buckets.sh` 把 `[r13+off]` 按偏移分桶：`move` 的 37 次帧访存是变量区
+`scripts/probes/temp_access_buckets.sh` 把 `[r13+off]` 按偏移分桶：`move` 的 37 次帧访存是变量区
 33 / 表达式深度槽 0 / 其它帧带 4，那 33 次落在 `_tcast_3`、`_tbin_4`、`_tcall_8` 这些编译器
 临时变量上，所以"合并表达式临时槽"这条路找错了对象。`DCC_DEFASSIGN_HOME` 只收"所有出现
 都在同一个块、第一次出现是定义"的局部，`move` 的两个 `temp` 分处不同块仍不进家——要收它
@@ -1140,9 +1140,9 @@ disp 版 load 漏了 `__int128` 的"先高后低"分支，`-O2` 返回 3（应�
 复跑：
 
 ```bash
-bash scripts/reg_quality_metrics.sh --cc dcc --opt -O2 --src tests/bench/regpressure/p8.c --fn run
+bash scripts/opt/reg_quality_metrics.sh --cc dcc --opt -O2 --src tests/bench/regpressure/p8.c --fn run
 DCC_LEA_MUL=1 DCC_ALU_IDENT=1 DCC_LOOP_HOME=1 DCC_LEAF_HOME=1 \
-    bash scripts/reg_quality_metrics.sh --cc dcc --opt -O2 --src tests/bench/regpressure/p8.c --fn run
+    bash scripts/opt/reg_quality_metrics.sh --cc dcc --opt -O2 --src tests/bench/regpressure/p8.c --fn run
 ```
 
 ### 10.2 优化档位的性能读数与决定（原架构 §7.1 / §7.4）
@@ -1613,8 +1613,8 @@ DCC_SSA_UNSTRUCT=0 DCC_LABEL_PHI_STRICT=0 DCC_VERSION_HOME=0
 
 本轮门禁：`cargo test --release` 1913 passed / 0 failed / 6 ignored（另有 4184 个
 库内单测）；`cargo fmt --check`；`cargo clippy --all-targets -- -D warnings`；
-`scripts/check_fixtures.sh`（1345 个候选夹具）；`scripts/check_opt_equivalence.sh`
-→ `OK (0 OPT-DIFF)`；`scripts/torture_gate.sh` → compile 2016/0、execute 1701/0。
+`scripts/fixtures/check.sh`（1345 个候选夹具）；`scripts/checks/opt_equivalence.sh`
+→ `OK (0 OPT-DIFF)`；`scripts/upstream/torture_gate.sh` → compile 2016/0、execute 1701/0。
 
 ---
 
@@ -1648,7 +1648,7 @@ DCC_SSA_UNSTRUCT=0 DCC_LABEL_PHI_STRICT=0 DCC_VERSION_HOME=0
 在 SQLite 上 **0.017 ms**；`definitely_assigned` 的 `HashSet<String>` 已在 §9.9
 位图化。
 
-testfixture 的 88 个 TU 仍按 `scripts/check_sqlite_suite.sh` 的「一 TU 一进程 +
+testfixture 的 88 个 TU 仍按 `scripts/upstream/check_sqlite_suite.sh` 的「一 TU 一进程 +
 一次链接」构建；dcc 自己的多文件入口另加内存上限（§10.10.4）。
 
 #### 10.10.2 O(B²)：`pending` 闭合检查的 O(函数数 × 累计跳转数)
@@ -1725,8 +1725,8 @@ per-caller `800` 的默认值。报告里的反例仍然成立：SQLite 上把�
 #### 10.10.6 门禁与回滚
 
 * `cargo test --release --lib`：4196 passed / 0 failed。
-* `scripts/check_fixtures.sh`：1345 个候选夹具全过。
-* `scripts/check_opt_equivalence.sh`：`OK (0 OPT-DIFF)`。
+* `scripts/fixtures/check.sh`：1345 个候选夹具全过。
+* `scripts/checks/opt_equivalence.sh`：`OK (0 OPT-DIFF)`。
 * `sqlite3.c -O0/-O2` 对象 sha256 与改动前一致（见本节开头）。
 * 回滚：`DCC_JOBS_RSS_MB=0` 关闭并行内存压；其余为无开关的扫描范围/镜像构造
   优化，不改变产物。

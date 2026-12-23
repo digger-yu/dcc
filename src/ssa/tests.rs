@@ -343,7 +343,7 @@ fn branch_join_keeps_divergent_arms_apart() {
 ///
 /// 判据强度：造一扇入 7 个前驱到同一个 `join` 的 CFG。若退化回 HashMap 迭代，
 /// 随机序恰好用不上等于规范序的概率是 1/7! = 1/5040 ⇒ **单次运行就有足够
-/// 判定力**，不需要多次采样碰运气（同 `check_fixtures_selftest.sh` 的思路）。
+/// 判定力**，不需要多次采样碰运气（同 `selftest.sh` 的思路）。
 #[test]
 fn collect_all_preds_yields_canonical_deterministic_order() {
     let span = Span::point("t.c", 1, 1);

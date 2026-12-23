@@ -122,7 +122,7 @@ pub fn report_tu() {
     if functions == 0 && items == 0 {
         return;
     }
-    // 报告项，不是失败项：release 下每 TU 一条，便于在 `kernel_perf_baseline.sh`
+    // 报告项，不是失败项：release 下每 TU 一条，便于在 `perf_baseline.sh`
     // 日志里直接看到「这一 TU 的 pass 重复走查到了什么量级」。
     eprintln!(
         "dcc: warning: pass_metrics(TU): functions={functions} blocks={blocks} \

@@ -2855,7 +2855,7 @@ int probe(unsigned int *rd)
 
 /// 四个「档位敏感」夹具的行为回归：同一份源码在 -O0/-O1/-O2/-O3 下必须**行为一致**。
 ///
-/// 为什么单列一条：这四份夹具也正是 `scripts/check_opt_equivalence.sh` 里原来的 12 条
+/// 为什么单列一条：这四份夹具也正是 `scripts/checks/opt_equivalence.sh` 里原来的 12 条
 /// OPT-DIFF（4 夹具 × 3 档）。那个脚本是**外部手工闸**，平时不跑；这里把它们钉成
 /// `cargo test` 的一部分，任何一次优化器改动都能当场看见。四条的病灶互不相同：
 ///
@@ -3137,7 +3137,7 @@ int use(void)
 }
 
 /// `"i"` 操作数的常量链**穿过两层内联临时量**时也必须接上（`-O0` 档整批内核 TU 曾因此
-/// SKIP，判据是 `kernel_perf_baseline.sh --check` 的 `core.i -O0` / `memory.i -O0` /
+/// SKIP，判据是 `perf_baseline.sh --check` 的 `core.i -O0` / `memory.i -O0` /
 /// `dev.i -O0,-O1` 四格一直是 SKIP）。
 ///
 /// 现场形状（`kernel/sched/core.c` 的 `__perf_sw_enabled`）：

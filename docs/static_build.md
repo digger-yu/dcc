@@ -48,10 +48,10 @@ rustup target add riscv64gc-unknown-linux-musl
 
 ```bash
 # Release 构建（默认）
-./scripts/build_static.sh
+./scripts/build/static.sh
 
 # Debug 构建
-./scripts/build_static.sh debug
+./scripts/build/static.sh debug
 ```
 
 脚本会自动检测架构、安装 musl 目标（如未安装）、构建并验证静态链接。
@@ -164,7 +164,7 @@ rustflags = ["-C", "target-feature=+crt-static"]
   run: rustup target add x86_64-unknown-linux-musl
 
 - name: Build static binary
-  run: ./scripts/build_static.sh release
+  run: ./scripts/build/static.sh release
 
 - name: Upload artifact
   uses: actions/upload-artifact@v4

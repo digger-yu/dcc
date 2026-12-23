@@ -150,7 +150,7 @@ impl FeatureSet {
 
     /// Tier-1 交叉后端能力集 (aarch64)。
     ///
-    /// 每一项都以 `scripts/probe_backend_features.sh` 的**产物指纹级**判据
+    /// 每一项都以 `scripts/checks/backend_features.sh` 的**产物指纹级**判据
     /// (artifact 级：节名 / UND 符号 / ELF 头) 为准；探针与这张表不一致时
     /// CI 直接变红，所以这里只列实测拿得出指纹的项。**不**由 `full()` 减法推导。
     ///

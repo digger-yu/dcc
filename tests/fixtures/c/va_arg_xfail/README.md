@@ -1,7 +1,7 @@
 # va_arg 已知失败用例（XFAIL）
 
 这里放**已定位但尚未修复**、且有 gcc oracle 的复现器，与 `../va_arg/`
-（必须全绿，由 `scripts/dcc_gcc_diff.sh tests/fixtures/c/va_arg/*.c` 全量扫）
+（必须全绿，由 `scripts/checks/gcc_diff.sh tests/fixtures/c/va_arg/*.c` 全量扫）
 分开，使那条命令的绿/红语义保持纯净。跨 TU 的绿灯用例在 `../va_arg_mix/`。
 
 | 文件 | 症状 | 已定位的缺陷 |
@@ -41,6 +41,6 @@ AST 路径（与同列的 `static`/`cleanup`/嵌套函数同一口径）。
    只有混合链接能照出来。反之，修这类缺陷时两侧必须同批改，
    只改一侧会立即破坏 dcc↔dcc。
 
-跑本目录用例时注意：`scripts/dcc_gcc_diff.sh` 默认用 `target/release/dcc`，
+跑本目录用例时注意：`scripts/checks/gcc_diff.sh` 默认用 `target/release/dcc`，
 改完代码不重链会得到上一个版本的假红/假绿（已踩过两次）。要么
 `cargo build --release`，要么显式 `DCC=target/debug/dcc bash scripts/...`。

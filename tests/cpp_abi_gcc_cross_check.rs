@@ -10,7 +10,7 @@
 //! 夹具自己把观察值 printf 出来，因此 **stdout 逐行相等**就是逐条一致；
 //! 只看退出码会把「算错了但没触发断言」放过去。
 //!
-//! 同一套流程也有独立脚本 `scripts/cpp_abi_gcc_cross_check.sh`（可单独跑、
+//! 同一套流程也有独立脚本 `scripts/cpp/abi_gcc_cross_check.sh`（可单独跑、
 //! 给 CI 出报表）；这里把它接进 `cargo test`，让验收标准「全部测试用例通过」
 //! 天然包含 GCC 对照。夹具按 `tests/fixtures/cpp_abi_<主题>/` 分组，
 //! 新增分组目录会被 `cpp_abi_groups_are_all_covered` 抓到，不需要改这里的清单。
@@ -97,7 +97,7 @@ fn gxx_truth(fixture: &Path, dir: &Path, std: &str) -> RunResult {
 
 /// dcc 自己的运行时 (`src/cpp/stdlib/runtime/dccpp_runtime.c`) 预编一次并缓存。
 ///
-/// 与 `scripts/cpp_abi_gcc_cross_check.sh` 里同名的那一段是**同一真源、同一理由**:
+/// 与 `scripts/cpp/abi_gcc_cross_check.sh` 里同名的那一段是**同一真源、同一理由**:
 /// dcc 的非 `-c` 驱动 (`src/driver.rs`) 会把运行时源一并交给宿主链接器, 而本测试走
 /// `dcc -c` + 宿主链接, 绕过了驱动 —— 不补这一步, 任何引用 stdlib 替身头里 inline
 /// runtime 符号 (`dccpp_*`, 如 `<utility>` 的 `std::swap_bytes`) 的夹具都会在链接期

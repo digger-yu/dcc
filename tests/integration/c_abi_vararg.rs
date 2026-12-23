@@ -729,7 +729,7 @@ fn va_arg_mix_ild_param_cross_tu_gcc_interop() {
 /// 整函数退回 AST 路径 —— 与同列的 `static`/`cleanup`/嵌套函数同一口径。
 ///
 /// 旧形状（修前）：四档全 SIGSEGV(139)，本件因此住在 `c/va_arg_xfail/`；现在它已
-/// 移入 `c/va_arg/`（该目录由 `scripts/dcc_gcc_diff.sh` 全量扫，必须全绿）。
+/// 移入 `c/va_arg/`（该目录由 `scripts/checks/gcc_diff.sh` 全量扫，必须全绿）。
 #[test]
 #[cfg(unix)]
 fn va_arg_vla_agg_via_va_arg_matches_gcc_at_all_levels() {

@@ -19,7 +19,7 @@
  * `movsd %xmm1, %xmm0` 被编成 `0xA5`（`rep movsd`），产出**一跑就段错误**的程序
  * （修前 `=x` 输出连 Ident 左值也崩；见 `asm_output_on_indexed_lvalue_is_written_back`）。
  *
- * 为什么放在 `tests/fixtures/c/`：这个目录是 `check_opt_equivalence.sh` 的语料，以后
+ * 为什么放在 `tests/fixtures/c/`：这个目录是 `opt_equivalence.sh` 的语料，以后
  * 「暂存约定一改就只在某一档暴露」的形状回归也会被门禁拦住。
  *
  * 控制项：宽度 1/2/4/8 各一条、局部与全局两种基址、一条字符串 `movsl`（证明按操作数

@@ -38,11 +38,11 @@ Thumbs.db
 .zcode-cn
 .zcode-server
 .zcode-cn-server
-# GCC torture and dg Test Suites (populated by scripts/setup_torture.sh and gcc-dg.yml workflow)
+# GCC torture and dg Test Suites (populated by scripts/upstream/setup_torture.sh and gcc-dg.yml workflow)
 tests/gcc-torture/
 tests/gcc-dg/
 
-# gcc vs dcc 基准：测试程序由 scripts/bench_vs_gcc.sh 首次运行时浅克隆到此处，结果目录同理
+# gcc vs dcc 基准：测试程序由 scripts/perf/bench_vs_gcc.sh 首次运行时浅克隆到此处，结果目录同理
 tests/bench/turing_machine/
 tests/bench/sqlite/
 bench-results/
@@ -200,7 +200,7 @@ fuzz/
 # helper scripts. tmpx/ grows to hundreds of MB of QEMU logs and must never
 # enter the commit surface.
 tmpx/
-# Compiled LD_PRELOAD allocator probe; rebuild with scripts/dcc_alloc_count.sh.
+# Compiled LD_PRELOAD allocator probe; rebuild with scripts/probes/dcc_alloc_count.sh.
 scripts/baselines/alloc_count/*.so
 
 # Kernel baseline 原始快照（只有 --refresh 时写入，脚本与门禁都不读取；

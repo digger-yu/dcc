@@ -172,7 +172,7 @@ SQLite 3.54.1 amalgamation（`sqlite3.c` 271131 行 +
 ---
 
 *生成于 2026-12-16T08:18:05Z*；
-本文件由 `scripts/bench_report.sh` 从 `bench-results/`（原始样本，已 gitignore，不入仓）渲染，
+本文件由 `scripts/perf/bench_report.sh` 从 `bench-results/`（原始样本，已 gitignore，不入仓）渲染，
 复现：`make bench PIN_CPU=N && make bench-report`。*
 
 ## 附录 A. hyperfine 串行统计（仅供参考）

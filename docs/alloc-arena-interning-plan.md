@@ -132,8 +132,8 @@ clone 的 self 时间与**单次拷贝字节数**成正比：`BlockItem` 704 B �
 审查同时纠正了 v1 的 14 处行号/符号引用（`symbol.rs`、`tokens.rs`、`node_pool.rs`、
 `reporting.rs`→`diagnostics.rs`、`location.rs`、`home_overrides` 落点等），已并入 §1.4 与本篇各处。
 **v2 复审另核对了 7 个脚本、6 个环境变量、`docs/p12-physreg-spill-design.md` 的存在性，
-全部命中**（`dcc_alloc_count.sh`/`check_opt_equivalence.sh`/`check_reproducible_output.sh`/
-`check_rex_hygiene.sh`/`kernel_frame_baseline.sh`/`kernel_frame_hist.sh`/`kernel_perf_baseline.sh`
+全部命中**（`dcc_alloc_count.sh`/`opt_equivalence.sh`/`reproducible_output.sh`/
+`rex_hygiene.sh`/`frame_baseline.sh`/`frame_hist.sh`/`perf_baseline.sh`
 均存在；`DCC_EXT_POOL`@`regalloc.rs:135`、`DCC_AUTO_HOME`@`functions.rs:367`（默认 0 关闭）、
 `DCC_REGALLOC_DUMP`@`regalloc.rs:187`、`DCC_REGALLOC_ONLY`@`:738`、`DCC_SPILL_COLOR`@`:196`
 （默认开）、`DCC_FACTS_STRICT`@`facts.rs:74` 均真实存在）。
@@ -163,7 +163,7 @@ P1b 的 `Decl`），见 §1.6 第 5 条。
 **真正的 KPI 判据**（不是枚举尺寸，而是份额）：
 
 - `fs/open.i -O2`：malloc 家族 ≤18%、clone+drop ≤5%。
-- `scripts/dcc_alloc_count.sh open-i`：calls −35%、bytes −45%（以 P0 入库的 `open-i.raw` 为基线）。
+- `scripts/probes/dcc_alloc_count.sh open-i`：calls −35%、bytes −45%（以 P0 入库的 `open-i.raw` 为基线）。
 - 时间中位数 ≤×1.00、RSS ≤×1.02。
 
 **非目标**：不改代码生成质量、不改优化顺序、不改诊断文本与位置、不引第三方 crate
@@ -237,7 +237,7 @@ AST 以**所有权**流转，且至少三处跨线程/跨阶段共享：
 
 - **`tests/ast_layout.rs` 入库**（替代 v1 的"临时探针跑完即删"）：打印并 assert
   §1.1 的全部尺寸上限。任何一刀让数字偏离预期即测试失败——这是唯一能防"归因靠猜"的设施。
-- `bash scripts/dcc_alloc_count.sh open-i -- ./target/release/dcc -std=gnu11 -O2 -c -o /tmp/open.o /root/build-7.1-all/fs/open.i`
+- `bash scripts/probes/dcc_alloc_count.sh open-i -- ./target/release/dcc -std=gnu11 -O2 -c -o /tmp/open.o /root/build-7.1-all/fs/open.i`
   **`-std=gnu11` 不可省**（本次复现实测）：dcc 默认按 C23 把 `false`/`true` 当关键字，
   缺它就在 `open.i:577` 的 `false = 0,` 处报 `E0004 expected identifier, got Ident`；
   内核 TU 另会触发 `E1207 -Wincompatible-pointer-types`（`open.i:2333`），
@@ -464,13 +464,13 @@ P3 只对**具名聚合**建 id，其余类型保持结构比较。逐类钉死�
 
 | 维度 | 命令 | 阈值 |
 |---|---|---|
-| 产物等价 | `scripts/check_opt_equivalence.sh`（四档逐字节） | 必须 0 差异 |
-| 可复现 | `scripts/check_reproducible_output.sh` | 0 差异 |
+| 产物等价 | `scripts/checks/opt_equivalence.sh`（四档逐字节） | 必须 0 差异 |
+| 可复现 | `scripts/checks/reproducible_output.sh` | 0 差异 |
 | 自举 | `dcc1` vs `dcc2` 产物 | 字节差 0 |
-| 分配 | `scripts/dcc_alloc_count.sh <tag> -- ...` | P1 bytes ≥30%；P2 calls ≥15%；P3 bytes ≥10% |
+| 分配 | `scripts/probes/dcc_alloc_count.sh <tag> -- ...` | P1 bytes ≥30%；P2 calls ≥15%；P3 bytes ≥10% |
 | 份额 | `perf record -e cpu-clock` + `perf report` | malloc ≤18%，clone ≤5% |
-| 时间 | `scripts/kernel_perf_baseline.sh --check` | 中位数 ≤×1.00，RSS ≤×1.02 |
-| 规模 | `scripts/kernel_frame_baseline.sh`、`scripts/kernel_frame_hist.sh` | frame 直方图不退化 |
+| 时间 | `scripts/kernel/perf_baseline.sh --check` | 中位数 ≤×1.00，RSS ≤×1.02 |
+| 规模 | `scripts/kernel/frame_baseline.sh`、`scripts/kernel/frame_hist.sh` | frame 直方图不退化 |
 | 布局 | `tests/ast_layout.rs` | 命中 §2 表，超限即失败 |
 | 正确性 | `cargo test`（含 `tests/cpp/`、`tests/torture60`） | 全绿 |
 
@@ -714,7 +714,7 @@ P5 从 12 降为条件项。**总投入从 26.5 降到 16，且不再承诺"P1 �
 1. slab 协议：**已落地**（见 §8.7）；`StableSlab<T, 256>` 提供页式、只追加、
    地址稳定的存储，`NodePool` 已切换到它 ⇒ **满足**。
 2. `Expr` ≤144：实测 **96 B** ⇒ 满足。
-3. malloc calls 仍为主项：**已补测**（`scripts/dcc_alloc_count.sh`，同一条
+3. malloc calls 仍为主项：**已补测**（`scripts/probes/dcc_alloc_count.sh`，同一条
    `-std=gnu11 -O2` open.i 口径）。P0 基线 `calls=4,920,143,
    bytes=584,459,057`；P1–P4 后 `calls=4,601,424, bytes=413,590,371`。
    calls 只降 **6.5%**，bytes 降 **29.2%**，平均每次 118.8→89.9 B。
@@ -994,7 +994,7 @@ clone+drop **7.86%**——离 ≤18% / ≤5% 差得很远。同时，同一个 T
 2. P5 的 AST 接线（`ExprId`/`Sym` 进 `Expr`）——现在的读数是它的**起点**，
    不再用残样数字做基线。
 3. 份额回填 `docs/performance.md` 第 9 节（已按本轮读数更正）。
-4. 最后再跑 `kernel_perf_baseline.sh --check`（R=15，约 37 分钟）；它现在会以
+4. 最后再跑 `perf_baseline.sh --check`（R=15，约 37 分钟）；它现在会以
    「墙钟 ×2.78」判 FAIL，那是真退化、不是夹具问题。
 5. 二进制必须**未 strip**（`CARGO_PROFILE_RELEASE_STRIP=none`；`Cargo.toml` 里
    `profile.release.strip = "symbols"` 会被覆盖），否则 clone+drop 读成 0.00%。
@@ -1276,7 +1276,7 @@ raw `perf_raw/20261202T130133`，`status=MEASURED`、`errors={}`，18/18 档都�
 **`== perf check: 0 failed, 0 skipped`**，18 格全部 PASS（四格：core.i -O0 ×0.993、
 memory.i -O0 ×1.000、dev.i -O0 ×0.999、dev.i -O1 ×0.991；RSS 也是 18/18 PASS）。
 
-⚠ 重录时 `perf_pass_stats.sh` 报了两件事，都不是本修复的问题：
+⚠ 重录时 `pass_stats.sh` 报了两件事，都不是本修复的问题：
 - `net/core/dev.o` 的 **-O1** 源码级构建当时也撞 `E0311`（`nf_hook` 的
   `__inl15440$_key`），但根因不是编译器：**kbuild 走的是 11-26 冻结副本
   `bin/dcc-kernel`，没有本轮的常量初值链修复**。冻结副本原子替换成新产物
@@ -1287,7 +1287,7 @@ memory.i -O0 ×1.000、dev.i -O0 ×0.999、dev.i -O1 ×0.991；RSS 也是 18/18 
   （`rm` 累计 500 次后拒删）打断，导致 `net/core/dev.o` 缺失、另 5 个对象停在 `-O1`。
   已逐对象重编回默认档并核对：6 个 `.o` 都在，`.cmd` 里没有 `KCFLAGS`。
 
-同时 `scripts/kernel_perf_baseline.sh` 补了 `PERF_CC_FLAGS`（默认
+同时 `scripts/kernel/perf_baseline.sh` 补了 `PERF_CC_FLAGS`（默认
 `-std=gnu11 -fpermissive -Wno-implicit-declaration -fno-builtin-linker`）：dcc 裸档默认已
 跟 gcc 15 走 `-std=gnu23`，而 `.i` 是 kbuild 用 `-std=gnu11` 生成的，不加这组旗标会把
 `enum { false = 0, true = 1 };` 当 C23 关键字拒掉，18 档会一起变成「编译失败」。

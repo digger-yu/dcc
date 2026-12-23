@@ -126,7 +126,7 @@ fn sanitizer_prologue_in_all_functions() {
 #[cfg(unix)]
 fn host_wrapper_fixdep_failure_does_not_write_stub_depfile() {
     let script_path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/dcc-host-wrapper.sh");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/kernel/dcc-host-wrapper.sh");
     let temp = std::env::temp_dir().join(format!("dcc-fixdep-failure-{}", std::process::id()));
     fs::create_dir_all(&temp).expect("create fixdep fixture");
     let depfile = temp.join("fixdep.d");

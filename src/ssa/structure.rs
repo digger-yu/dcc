@@ -1147,7 +1147,7 @@ fn lower_switch_stmt(s: &Stmt) -> Option<Stmt> {
     //     省掉了重复求值），所以夹具里特意放了一条例在末环的 `sw_lastarm`。
     //     这里的处置：把 selector 存进一个临时局部，链里只 clone 那个名字（纯 lvalue，
     //     clone 多少次都无害）。名字按源码位置取 ⇒ 同一 TU 内唯一，且不引入全局
-    //     计数器（产物字节必须可复现，`check_reproducible_output.sh` 在卡这件事）。
+    //     计数器（产物字节必须可复现，`reproducible_output.sh` 在卡这件事）。
     //     **无副作用的 selector 保持原形态**，因而绝大多数 switch 零产物漂移。
     //     残留：`switch (volatile 对象)` 仍会逐臂重读一次。含 volatile 的函数本来就被
     //     `opt::func_refs_volatile` 整函数挡在 SSA 外，这条不在本判据的射程内。
@@ -1460,7 +1460,7 @@ fn expr_ty(e: &Expr) -> Type {
 // `shared/control_flow.rs` 全仓零个 `impl ControlFlowBackend`），不能「接回」。
 //
 // 开关 `DCC_SWITCHTABLE`：**默认开**。这个默认值只由实测决定：
-// 链/表两臂交替跑 15 轮（`scripts/ab_pair.sh`，被测是 sqlite3.c 的 20 万行负载），
+// 链/表两臂交替跑 15 轮（`scripts/opt/ab_pair.sh`，被测是 sqlite3.c 的 20 万行负载），
 // median(r) = 0.7245、95%CI = [0.713, 0.755]、15/15 轮同向，同二进制 dup 臂
 // 与表臂只差 0.3% ⇒ 这是 -27.5% 的真实收益，不是布局运气（实测：纯布局
 // 就能让 SQLite 动 10%，所以必须配对实测）。要关掉只写 `DCC_SWITCHTABLE=0`：
@@ -1572,7 +1572,7 @@ fn switch_jt_plan(expr: &Expr, cases: &[Case], prelude: &[BlockItem]) -> Option<
 /// 就被 hoist 了 8 次），而标签名只到函数为止隔离（发射器加 `.Ll_<func>_`），
 /// 所以同函数内同名 ⇒ `self.labels` 后写覆盖前写 ⇒ 表项跳到错的臂体
 /// （实测链到 sqlite3 里一跑就是 SIGSEGV，倒在 `finalizeAggFunctions`）。序号由
-/// 本函数单线程递经一遍定序的 `Vec` 走完 ⇒ 可复现（`check_reproducible_output.sh` 卡）。
+/// 本函数单线程递经一遍定序的 `Vec` 走完 ⇒ 可复现（`reproducible_output.sh` 卡）。
 fn lower_switch_to_jumptable(
     s: &Stmt,
     hoisted_table: &mut Option<BlockItem>,

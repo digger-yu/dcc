@@ -532,7 +532,7 @@ mod tests {
     }
 
     /// Step 0 缺口报告的出口: 把能力矩阵落到 `<repo>/.work_tmp/feature_matrix_report.txt`,
-    /// 供 `scripts/cpp_native_feature_gap_report.sh` 消费 (脚本不重复统计, 只搬运).
+    /// 供 `scripts/cpp/native_feature_gap_report.sh` 消费 (脚本不重复统计, 只搬运).
     #[test]
     fn dump_feature_matrix_report() {
         let lines = report_lines();

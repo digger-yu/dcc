@@ -4169,7 +4169,7 @@ impl Codegen {
             1 => {
                 // 8 位源寄存器：`%spl/%bpl/%sil/%dil`（4..7）**必须**有 REX 存在位
                 // 才能编到；`%r8b..%r15b` 要走 REX.R。`%al/%cl/%dl/%bl`（0..3）不需要
-                // 任何 REX —— 恒发 0x40 就是多余前缀（`check_rex_hygiene.sh` 判据 A
+                // 任何 REX —— 恒发 0x40 就是多余前缀（`rex_hygiene.sh` 判据 A
                 // 抓的那 2 条 `64 40 88`）。
                 let mut p = Vec::with_capacity(1);
                 if reg >= 8 {

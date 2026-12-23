@@ -1309,7 +1309,7 @@ impl Insn {
         out.push(0x0F);
         out.push(0xC8 | (reg_idx & 0x7));
         // 带 gas_text：不带时 -S 只能渲染成 "/* raw */"，-S 与 -c 的 .text
-        // 文本就对不上了（check_asm_text_parity.sh 的判据正是逐行对齐）。
+        // 文本就对不上了（asm_text_parity.sh 的判据正是逐行对齐）。
         let gas = if matches!(width, Width::B64) {
             format!("bswap {}", crate::codegen::x86_64::emit::gas::REG64[(reg_idx & 15) as usize])
         } else {
@@ -2040,7 +2040,7 @@ impl Insn {
         bytes.push(modrm);
         bytes.extend_from_slice(&imm.to_le_bytes());
         // 附 gas_text, 否则 -S 渲染时只看到 raw_bytes 而输出 "/* raw */" 空注释,
-        // 导致 -c 与 -S 的 .text 长度不同 (见 check_asm_text_parity.sh).
+        // 导致 -c 与 -S 的 .text 长度不同 (见 asm_text_parity.sh).
         use crate::codegen::x86_64::emit::gas::REG64;
         let gas = format!("imul ${}, {}", imm, REG64[(reg_idx & 15) as usize]);
         let mut insn = Self::raw_bytes(&bytes);
@@ -2075,7 +2075,7 @@ impl Insn {
     /// DIV r/m32 (F7 /6, no REX.W). Same encoding shape as IDIV but /6.
     pub fn div_rm_reg_b32(reg_idx: u8) -> Self {
         // 32 位形式：只有 r8..r15 才需要 REX.B（`rex div %eax` 里的 0x40 是多余前缀，
-        // `check_rex_hygiene.sh` 判据 A 会抓）。
+        // `rex_hygiene.sh` 判据 A 会抓）。
         let bytes: &[u8] = if reg_idx >= 8 {
             &[0x41, 0xF7, 0xF0 | (reg_idx & 7)]
         } else {

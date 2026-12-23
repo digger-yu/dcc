@@ -99,7 +99,7 @@ int main(void) {
     // 在 -O2/-O3 会把 64 位结果折成 0（🔴 `D630`，优化器自己的宽度账）；该格已按
     // 实测复量闭合（见 `docs/cpp_native_gcc_ledger_local.md` 的 `D630` 条），现在这两行是 `D630` 的
     // **正面回归判据**：折叠宽度必须来自 `binop_ty` (`const_eval::normalize_int_value`)，
-    // `-O0`..`-O3` 四档与 gcc 逐值相同（`check_opt_equivalence.sh` 0 OPT-DIFF）。
+    // `-O0`..`-O3` 四档与 gcc 逐值相同（`opt_equivalence.sh` 0 OPT-DIFF）。
     unsigned long shift = 40;
     CHECK(__builtin_clzl(1ul << shift) == 23);
     CHECK(__builtin_popcountl((1ul << shift) | 3ul) == 3); // bit40 + bit1 + bit0

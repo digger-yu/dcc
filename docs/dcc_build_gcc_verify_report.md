@@ -29,7 +29,7 @@ cargo build --release -j2
 make test
 
 JOBS=6 OUT=/root/gcc-15.3.0/build-dcc-only \
-  bash scripts/build_gcc_with_dcc.sh
+  bash scripts/gcc/build_with_dcc.sh
 
 .work_tmp/cc1_frontend/run_guarded.sh c-family/c-common.cc 5400
 .work_tmp/cc1_frontend/run_guarded.sh c/gimple-parser.cc 5400

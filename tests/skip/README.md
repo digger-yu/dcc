@@ -9,8 +9,8 @@
 
 | File | Consumed by |
 |------|-------------|
-| `gcc_dg_skip.txt`  | `scripts/gcc_dg_test.sh`, `scripts/gcc_dg_summary.sh` |
-| `torture_skip.txt` | `scripts/torture_test.sh`, `scripts/torture_compile_test.sh`, `scripts/torture_execute_test.sh`, `scripts/torture_summary.sh` |
+| `gcc_dg_skip.txt`  | `scripts/upstream/gcc_dg_test.sh`, `scripts/upstream/gcc_dg_summary.sh` |
+| `torture_skip.txt` | `scripts/upstream/torture_test.sh`, `scripts/upstream/torture_compile_test.sh`, `scripts/upstream/torture_execute_test.sh`, `scripts/upstream/torture_summary.sh` |
 
 ## Format
 

@@ -95,7 +95,7 @@ jobs:
 
       - name: Download SQLite suite
         # 本地与 CI 同一个入口，避免两边拿到的树不一致
-        run: bash scripts/setup_sqlite_suite.sh
+        run: bash scripts/upstream/setup_sqlite_suite.sh
 
       - name: Run suite
         # 与 torture.yml 同一条纪律：先证明脚本存在且能解析，再抓真实 rc。
@@ -110,7 +110,7 @@ jobs:
           BUILD_TIMEOUT_S: 2400
           TEST_TIMEOUT_S: 1500
         run: |
-          s=scripts/check_sqlite_suite.sh
+          s=scripts/upstream/check_sqlite_suite.sh
           [ -f "$s" ] || { echo "::error::$s 不存在"; exit 1; }
           bash -n "$s" || { echo "::error::$s 语法错误"; exit 1; }
           rc=0

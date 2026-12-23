@@ -36730,7 +36730,7 @@ static_assert(!__is_standard_layout(Repeated), \"repeated base\");\n";
     ///
     /// 缺陷: `CppDecl::FreeFn` 的 `is_static` 走到 `native.rs` 就被丢掉, 符号一律
     /// 按默认 `External` 发强 `T`, 于是头文件里的 `static` helper 在每个 TU 各发
-    /// 一份 —— 两只 TU 相链即 `multiple definition` (`scripts/dcc_link_gate.sh` G1
+    /// 一份 —— 两只 TU 相链即 `multiple definition` (`scripts/checks/link_gate.sh` G1
     /// 的原始失败形态)。
     /// 修法: `build_decl` 的 FreeFn 臂按 `CxxLinkage::from_decl(is_static, is_inline)`
     /// 算出链接性, 由 `build_function` 与符号上的旧值 `join` ([basic.link]/6)。

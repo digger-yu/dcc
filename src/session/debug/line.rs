@@ -278,7 +278,7 @@ pub(crate) fn dbg_rss(tag: &str) {
 ///   当前/上限 MB）；
 /// * `DCC_MAX_RSS_MB_ABORT=1`：超限时直接失败退出（非 0 退出码）。
 ///
-/// 该环境变量名同时是 `scripts/kernel_perf_baseline.sh` capability probe 的
+/// 该环境变量名同时是 `scripts/kernel/perf_baseline.sh` capability probe 的
 /// 探测目标（之前基线 RSS 列打印 `SKIP`）。
 pub(crate) fn rss_budget_check(tag: &str) {
     static LIMIT_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();

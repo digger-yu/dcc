@@ -272,7 +272,7 @@ fn run_case(name: &str) -> Result<(), String> {
 
     let got = normalize_objdump(&String::from_utf8_lossy(&dump.stdout));
     if updating {
-        // 冻结新快照: 与 `scripts/update_error_snapshots.sh` (DCC_UPDATE_SNAPSHOTS)
+        // 冻结新快照: 与 `scripts/fixtures/update_error_snapshots.sh` (DCC_UPDATE_SNAPSHOTS)
         // 同一政策 —— 先人工 review `git diff` 里这段反汇编确实是对目标机语义,
         // 再提交。快照是「独立 oracle」, 从误编译输出冻结下来就再也抓不到它。
         fs::write(&expected, format!("{got}\n"))

@@ -11299,7 +11299,7 @@ fn cpp_toplevel_paren_list_is_object_init() {
     if !harness::tool_exists("nm") || !harness::tool_exists("g++") {
         return;
     }
-    // 逐值那一面归交叉脚本（`scripts/cpp_abi_gcc_cross_check.sh` 自动收
+    // 逐值那一面归交叉脚本（`scripts/cpp/abi_gcc_cross_check.sh` 自动收
     // `cpp_abi_*/*.cpp`）；这里只钉它钉不到的链接视图。
 
     let nm_def = |obj: &std::path::Path| -> String {

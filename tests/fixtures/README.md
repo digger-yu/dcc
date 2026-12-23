@@ -1,7 +1,7 @@
 # DCC 测试夹具（fixtures）目录约定
 
 > 本文是 `tests/fixtures/` 下**目录 = 语言/角色**、命名与引用完整性规则的**唯一真源**；
-> `scripts/check_fixtures.sh` 逐条实现的就是本文的判据。
+> `scripts/fixtures/check.sh` 逐条实现的就是本文的判据。
 > 如何跑、如何加测试见 [`tests/README.md`](../README.md)。
 
 ---
@@ -19,7 +19,7 @@
 | `cpp_abi_{template,eh,rtti,virtual,overload,lifecycle}/` | C++ Itanium ABI 的 GCC 差分夹具，按**目录名**被 `tests/cpp_abi_gcc_cross_check.rs` 动态发现 | 在 `.rs` 里逐个硬编码**夹具文件**清单（主题组名仍需登记，见 第 3 节） |
 | `gcc_tools/` | libiberty 探测组合（`config.h`/`gstdint.h`/`libdecnumber_combined.c`/`test_decbasic.c`） | 未登记进白名单 |
 | `corpus/` | 真实 `.o` 二进制样本（`io_delay.o`、`fair.o`、`clz_ctz.o`） | 源码 |
-| `probe/` | 后端能力探针（由 `scripts/probe_backend_features.sh` 消费，结果对应 [`docs/backend_feature_matrix.md`](../../docs/backend_feature_matrix.md)） | 本体系的语言/行为面主题化改动 |
+| `probe/` | 后端能力探针（由 `scripts/checks/backend_features.sh` 消费，结果对应 [`docs/backend_feature_matrix.md`](../../docs/backend_feature_matrix.md)） | 本体系的语言/行为面主题化改动 |
 | `_archive/` | 无测试引用的历史件 | **任何 `include_str!` / `.join()` / `Path` 引用** |
 
 三条边界说明：
@@ -44,7 +44,7 @@
 - `e\d{4}` / `w\d{4}` 由 `errors/` **独占**，其它目录不得使用该形态
 - `cpp_abi_` 前缀仅出现在 `cpp_abi_<主题>/` 目录族
 
-扩展名与目录必须一致（`check_fixtures.sh` 的 `DIR-MISMATCH` 项）：`c/` 内不得有 `.cpp`，
+扩展名与目录必须一致（`check.sh` 的 `DIR-MISMATCH` 项）：`c/` 内不得有 `.cpp`，
 `cpp/` 与 `cpp_abi_*/` 内不得有 `.c`，`asm/` 内只允许 `asm_*` 前缀（`asm/parity/` 子目录
 除外——那是汇编对拍的整目录 glob 语料，golden 名按 `<triple>_<base>.sha256` 锁定，见 第 4 节）。
 
@@ -55,12 +55,12 @@
 每个 `fixtures/**`（非 `_archive/`）文件**必须至少满足一条**，否则 CI 红：
 
 1. 某 `.rs` 的 `include_str!` / `.join("…")` / `Path` 引用
-2. 某 `scripts/*.sh` 引用
-3. 外部套件清单（gcc-dg / torture 目录），且已登记在 `scripts/check_fixtures.sh` 的白名单数组
+2. 某 `scripts/**/*.sh` 引用
+3. 外部套件清单（gcc-dg / torture 目录），且已登记在 `scripts/fixtures/check.sh` 的白名单数组
 4. `corpus/` 二进制样本（整目录豁免）
 
-扫描面（`check_fixtures.sh` 与 `gen_coverage_index.sh` 共用同一定义）：
-`tests/*.rs`、`tests/integration/*.rs`、`tests/common/*.rs`、`scripts/*.sh`、
+扫描面（`check.sh` 与 `coverage_index.sh` 共用同一定义）：
+`tests/*.rs`、`tests/integration/*.rs`、`tests/common/*.rs`、`scripts/**/*.sh`、
 `.github/workflows/*.yml`。
 
 `cpp_abi_*/` 目录族的语义是**整目录被 `check_group()` 引用**：夹具文件清单不在 `.rs` 里维护
@@ -72,15 +72,15 @@
 
 ## 4. 白名单目录
 
-零引用检查（`UNREFERENCED`）对以下目录**整目录豁免**，豁免项在 `scripts/check_fixtures.sh`
+零引用检查（`UNREFERENCED`）对以下目录**整目录豁免**，豁免项在 `scripts/fixtures/check.sh`
 的 `WHITELIST_DIRS` 数组中逐条登记（`cpp_abi_*/` 族例外：它由同脚本 `is_whitelisted()` 的
 **前缀匹配**豁免，不进数组）：
 
 | 目录 | 豁免理由 |
 |------|----------|
 | `corpus/` | 二进制样本，按 第 3 节 规则 4 整目录豁免 |
-| `gcc_tools/` | libiberty 探测组合，由 `scripts/*.sh` 与 GCC 源树用例消费 |
-| `asm/parity/` | 汇编对拍语料：「`-c` 直产 vs `-S --asm-fallback=gas`」专用语料（含 `known_g4_bugs/` 子目录），由 `scripts/check_asm_text_parity.sh` **整目录枚举**它（`CORPUS` 默认值，并以 `SOURCES=("$CORPUS"/*.c)` 做整目录 glob）；磁盘上逐个 `.c` 不出现在任何字面量里 —— 与 `gcc_tools/` 同一条理由，等价于「整目录被该门禁引用」。此前未登记，代价是 Tier 0（`make test`）长期挂着 30 条 `UNREFERENCED` + 30 条 `DIR-MISMATCH` 的假红（exit=1），把下一个真问题埋进噪声里；现已登记并记录于此。`asm/` 其余文件仍受 第 5 节 `asm_*` 前缀与逐个引用约束 |
+| `gcc_tools/` | libiberty 探测组合，由 `scripts/**/*.sh` 与 GCC 源树用例消费 |
+| `asm/parity/` | 汇编对拍语料：「`-c` 直产 vs `-S --asm-fallback=gas`」专用语料（含 `known_g4_bugs/` 子目录），由 `scripts/checks/asm_text_parity.sh` **整目录枚举**它（`CORPUS` 默认值，并以 `SOURCES=("$CORPUS"/*.c)` 做整目录 glob）；磁盘上逐个 `.c` 不出现在任何字面量里 —— 与 `gcc_tools/` 同一条理由，等价于「整目录被该门禁引用」。此前未登记，代价是 Tier 0（`make test`）长期挂着 30 条 `UNREFERENCED` + 30 条 `DIR-MISMATCH` 的假红（exit=1），把下一个真问题埋进噪声里；现已登记并记录于此。`asm/` 其余文件仍受 第 5 节 `asm_*` 前缀与逐个引用约束 |
 | `probe/` | 后端探针，归 backend 案，不由本体系索引 |
 | `errors/` | `eNNNN.c`/`wNNNN.c` + `*.stderr.snap` 的路径由 `tests/errors.rs` 的 `ErrorCase{name, fixture_ext}` **动态拼接**，逐个文件不出现在字面量中；动态名匹配（Pattern-D）已把它们标进 REFERENCED，白名单只是双保险，避免快照件与负向件被误报 |
 | `cpp_abi_{template,eh,rtti,virtual,overload,lifecycle}/` | GCC 差分 ABI 夹具族，由 `tests/cpp_abi_gcc_cross_check.rs` 按**目录名**动态发现（`cpp_abi_groups_are_all_covered`），等价于「整目录被 `check_group()` 引用」（见 第 3 节）；豁免途径是 `is_whitelisted()` 的 `cpp_abi_*` 前缀匹配 |
@@ -95,7 +95,7 @@
 
 ## 5. 零引用件的处置判定标准
 
-`check_fixtures.sh` 报 `UNREFERENCED: <path>` 时，**逐条判定，不留 TODO**：
+`check.sh` 报 `UNREFERENCED: <path>` 时，**逐条判定，不留 TODO**：
 
 | 判据 | 处置 | 落点 |
 |------|------|------|
@@ -149,8 +149,8 @@ C++ 侧同理：语义属模板等**语言面**的补测进 `cpp_lang.rs`，不�
 
 1. 按 第 1 节 选定**角色目录**，按 第 2 节 命名（`<domain>_<feature>[_<qualifier>]`，无 `m\d+_` / `test_` 前缀）
 2. 在对应主题子文件里用 `include_str!("../fixtures/…")`（或 `.join()`）挂上引用，并写 `#[test]`
-3. `bash scripts/check_fixtures.sh` 绿（五类标签：`MISSING` / `UNREFERENCED` /
+3. `bash scripts/fixtures/check.sh` 绿（五类标签：`MISSING` / `UNREFERENCED` /
    `FORBIDDEN-ARCHIVE-REF` / `FORBIDDEN-NAME` / `DIR-MISMATCH` 全部为空）
-4. `bash scripts/check_fixtures_selftest.sh` 绿（门禁本身仍会红）
-5. 重新生成覆盖索引：`bash scripts/gen_coverage_index.sh`，确认新行进入 `docs/test_coverage.md`
+4. `bash scripts/fixtures/selftest.sh` 绿（门禁本身仍会红）
+5. 重新生成覆盖索引：`bash scripts/fixtures/coverage_index.sh`，确认新行进入 `docs/test_coverage.md`
 6. 跑主题测试绿（如 `cargo test --test integration asm_`）

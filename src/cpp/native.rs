@@ -16245,7 +16245,7 @@ pub fn lower_decls_native(decls: &[CppDecl]) -> Result<NativeLowered, NativeErro
 /// D200: `pub(crate)` 的原因是**布局只有一份**: `Sema` 折叠数组边界/`static_assert`
 /// 里的 `sizeof(类)` / `offsetof(类, 字段)` 时也需要同样的布局表, 而它**必须**走
 /// 与发射端同一个喂入函数 —— 各处自己拼一份字段/基类清单, 就是「常量里算的偏移」
-/// 与「代码里读的偏移」漂移的诞生地 (`scripts/cpp_abi_layout_gcc_diff.sh` 逐条抓的
+/// 与「代码里读的偏移」漂移的诞生地 (`scripts/cpp/abi_layout_gcc_diff.sh` 逐条抓的
 /// 正是这类静默错值)。
 pub(crate) fn collect_class_bases(
     sema: &Sema,
@@ -17644,7 +17644,7 @@ fn weak_static_var(name: &str, ty: ast::Type, init: ast::Expr) -> ast::Decl {
 /// WHY 需要它: 类尺寸与字段偏移只存在于布局层 (`ClassAbi`), 而布局要等
 /// `build_class_abis` 算完才存在 —— parse 期连 `struct S` 有多大都不知道, 所以
 /// `cpp_const_eval` 的 sizeof 表对 class 只能返回 `None`。后果是 libcpp 收敛与
-/// `scripts/cpp_abi_layout_gcc_diff.sh` 整张对拍表都需要的
+/// `scripts/cpp/abi_layout_gcc_diff.sh` 整张对拍表都需要的
 /// `const unsigned long LP[] = { sizeof(cpp_options), offsetof(cpp_options, cplusplus), ... };`
 /// 在 `cpp_static_initializer` 里折不出来, 被调用方按「不可链接期表示」拒收
 /// (`native.rs` 静态对象循环, 见那里的 fail-loud 注释)。
@@ -18135,7 +18135,7 @@ fn cpp_static_initializer(
         // parse 期连 `struct S` 有多大都不知道 (见 `cpp_const_eval::
         // sizeof_mangle_type_with` 的 `complete` 回调)。libcpp 的
         // `const unsigned long LP[] = { sizeof(cpp_options), ... }` 与
-        // `scripts/cpp_abi_layout_gcc_diff.sh` 的整张表都卡在这两个臂上。
+        // `scripts/cpp/abi_layout_gcc_diff.sh` 的整张表都卡在这两个臂上。
         // 折不动的形态 (依赖类型 / 名字有歧义 / 不完整类型) 保持 `None`, 由调用方
         // 报「不可链接期表示」—— 绝不退化成零初始化。
         CppExpr::Sizeof(arg) => Some(ast::Expr::Int {
@@ -20518,7 +20518,7 @@ int f () { X a; a.v = 1; return a.v; }
     /// 缺陷 (D175 本体): `native.rs` 把 `is_inline` 解构出来后就丢弃, 并在
     /// `build_func_decl` 里把 `is_static`/`is_inline` 写死成 `false`、用
     /// 「是不是成员」猜 weak —— 于是头文件里的 `static inline` 与 `inline` 在每个
-    /// TU 各发一份强 `T`, `scripts/dcc_link_gate.sh` 的 G1/G2/G4 全红 (实测 libcpp
+    /// TU 各发一份强 `T`, `scripts/checks/link_gate.sh` 的 G1/G2/G4 全红 (实测 libcpp
     /// 13 只 .o 里 66 个符号如此, 两只真 TU 相链 56 个 multiple definition)。
     /// 修法: 链接性由 sema 的 `CxxSymbol::linkage` 一处定, `build_program` 投影成
     /// 「链接名 => 链接性」表交给 `build_func_decl`, 后者只做一对一映射。
@@ -21413,7 +21413,7 @@ int main() { return add(1, 2); }\n";
     /// 旧行为: parse 期的 sizeof 表只认标量 (类布局那时还不存在), 于是
     /// `unsigned long A[] = { sizeof(S) };` 在 `cpp_static_initializer` 返回 `None`,
     /// 被调用方按「不可链接期表示」**拖死整个 TU** —— libcpp 的
-    /// `scripts/cpp_abi_layout_gcc_diff.sh` 全部输入都是这个形状。
+    /// `scripts/cpp/abi_layout_gcc_diff.sh` 全部输入都是这个形状。
     #[test]
     fn d192_sizeof_class_folds_into_link_time_init() {
         let v = d192_fold(

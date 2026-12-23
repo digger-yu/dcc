@@ -19,7 +19,7 @@ fn temp_path(name: &str) -> std::path::PathBuf {
 /// 跑一次编译, 并在 `limit` 之内**强制**收敛。
 ///
 /// 墙钟闸的必要性 (实测): 这个套件里 `perf_function_param_scaling` 的 100k 形参
-/// 用例是**已知失败项** (基线 `scripts/baseline_test_failures.txt` 里有它), 编译一个
+/// 用例是**已知失败项** (基线 `scripts/baselines/test_failures.txt` 里有它), 编译一个
 /// 100k 形参的函数要 30 分钟以上。原实现用 `Command::output()` —— 它**没有超时**,
 /// 只会一直等到子进程自己退出 ⇒ 断言 `elapsed < limit` 根本没机会跑, 整个
 /// `cargo test` 会被这一个已知失败项拖住半小时以上, 而且每次跑都留下一批

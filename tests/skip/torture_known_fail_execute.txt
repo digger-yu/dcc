@@ -1,8 +1,8 @@
 # GCC C Torture Suite — execute 已知失败基线
 #
-# 消费者: scripts/torture_gate.sh。不在本文件里的 FAIL 一律判门禁红。
+# 消费者: scripts/upstream/torture_gate.sh。不在本文件里的 FAIL 一律判门禁红。
 # 空集是**当前的真实状态**，不是「还没来得及填」：
-#   bash scripts/torture_gate.sh 实测 total=1701 pass=1701 fail=0。
+#   bash scripts/upstream/torture_gate.sh 实测 total=1701 pass=1701 fail=0。
 #
 # 原有 49 条已逐条复测全部 NOW_PASS 后删除，每一条都对应过一处真缺陷或一次
 # 判据对齐（long double 值通道、x87 栈平衡、内联/流水正确性、死分支消除……）。

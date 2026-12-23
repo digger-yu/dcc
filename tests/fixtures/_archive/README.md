@@ -2,7 +2,7 @@
 
 > Historical fixture directory — files with **no test reference at all**, kept
 > only so blame history stays readable. **DO NOT** reference anything here from
-> any test or script: `scripts/check_fixtures.sh` treats every such reference as
+> any test or script: `scripts/fixtures/check.sh` treats every such reference as
 > a hard failure (`FORBIDDEN-ARCHIVE-REF`; the rule lives in
 > [`../README.md`](../README.md) 第 3 节 引用完整性 and 第 5 节 零引用件的处置判定标准).
 > There is no scheduled clean-up and no phase plan behind this
@@ -11,7 +11,7 @@
 ## Rules
 
 * **No** `include_str!`, `Path` join, or shell reference may point into this
-  directory. `scripts/check_fixtures.sh` enforces this as a hard failure.
+  directory. `scripts/fixtures/check.sh` enforces this as a hard failure.
 * New fixtures that you might think belong here should instead be placed in
   the active directory that matches the language and role, per
   `tests/fixtures/README.md` 第 1 节目录=语言/角色.
@@ -34,4 +34,4 @@
 1. Move the file from `_archive/<orig>/<file>` back to `c/`, `cpp/`, `asm/`
    or other active directory via `git mv`.
 2. Add the test that references it (or re-attach the original reference).
-3. Run `bash scripts/check_fixtures.sh` to verify the move is consistent.
+3. Run `bash scripts/fixtures/check.sh` to verify the move is consistent.

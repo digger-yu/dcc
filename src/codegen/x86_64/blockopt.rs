@@ -221,7 +221,7 @@ pub(crate) mod stat {
     }
 }
 
-/// `DCC_FACTS_DUMP=1` 的逐条导出（仅给 `scripts/check_facts_vs_objdump.sh` 对账用）。
+/// `DCC_FACTS_DUMP=1` 的逐条导出（仅给 `scripts/checks/facts_vs_objdump.sh` 对账用）。
 ///
 /// 只写 stderr、只在旋钮开着时跑，且不进任何判据路径 ⇒ 产物逐字节不变。
 mod facts_dump {
@@ -1128,7 +1128,7 @@ pub(crate) fn level_for_opt(opt: u8) -> u8 {
 // 单独变慢而整批净收益为正时，正确的处置是关掉那一条而不是回退整批。
 // `level` 继续存在并且语义不变：它是位图的**默认来源**，因此
 // `DCC_BLOCKOPT=0..3` 的产物字节与本改动之前逐字相同（判据见
-// `scripts/check_reproducible_output.sh` 与本文件的 `rules_for_maps_levels_without_drift`）。
+// `scripts/checks/reproducible_output.sh` 与本文件的 `rules_for_maps_levels_without_drift`）。
 // `DCC_BLOCKOPT_RULES` 一旦给出就是**完整位图**（不与 level 叠加），二分定位时
 // 「全开」与「只关某条」都是可写的表达式；解析失败按未设置处理（宁可得不到新臂，
 // 也不要静默落到一个没人预期的位图上）。
@@ -1990,7 +1990,7 @@ impl BlockState {
         // `OnceLock` 缓存让单测无法切臂。
         self.rules = rules;
         // `DCC_FACTS_DUMP=1`：逐条打出 raw 字节与解码器给的答案。存在的唯一理由是把
-        // `raw_writes` 交给**外部 oracle** 对账（`scripts/check_facts_vs_objdump.sh` 拿
+        // `raw_writes` 交给**外部 oracle** 对账（`scripts/checks/facts_vs_objdump.sh` 拿
         // objdump 对同一串字节反解目的号）——本模块自己的单测只能证明「我写的与我想的
         // 一致」，证明不了「我与真 x86 一致」（不以自证为真）。
         if let X86_64Opcode::Raw { bytes, .. } = &insn.op {
@@ -3011,7 +3011,7 @@ fn raw_writes_0f(bytes: &[u8], prefix: u8, rex: u8, op_at: usize) -> RawWrite {
 
 /// 8 位形里 modrm/opcode 字段号 → 实际被写的 64 位号。
 ///
-/// 为什么必须有它（`check_facts_vs_objdump.sh` 抖出来的真错）：无 REX 前缀时，8 位寄存器
+/// 为什么必须有它（`facts_vs_objdump.sh` 抖出来的真错）：无 REX 前缀时，8 位寄存器
 /// 编号 4..7 指的是 **ah/ch/dh/bh**，它们分属 rax/rcx/rdx/**rbx**；而旧版直接把 4..7 当成
 /// rsp/rbp/rsi/rdi。拿 `mov dh, imm`（B6）来说：报成「只写 rsi」就是漏写 rbx —— 一条
 /// 「某槽 == rbx」的事实会带着已经被改过的 rbx 继续存活，那是静默错值，不是丢优化。

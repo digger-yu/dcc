@@ -105,7 +105,7 @@ fn run_with_opts_inner(
     // 默认已接入：之前的两条实测缺陷（IndexStore kernel 实例越界写、链尾多累加一
     // 轮）同源于「基名塌缩后的反依赖」，已由 `ssa::pipelining` 的发射序重排与
     // `emitted_reads_match` 判定闭掉（接受/拒因可开 `DCC_PIPE_DUMP` 窗口看，
-    // 产物级判据见 scripts/check_pipe_structure.sh）。
+    // 产物级判据见 scripts/checks/pipe_structure.sh）。
     // 二分定位仍可用：`DCC_SSA_OFF=pipe` 关掉本 pass。
     if !ssa_dbg_off("pipe") {
         crate::pass_probe::probe_fn("ssa.pipe", || run_pipelining(func));
@@ -144,7 +144,7 @@ fn run_with_opts_inner(
     // 恢复 `ALL OK`；`DCC_SSA_OFF=jt` 让 `opt/ssa_pipe_chain.c -O2` 的
     // `ch_store=866988831` 恢复 17711；`opt/float_truth_condition.c -O2` 的死循环同源）。
     // 后续轮只跑 `simp`/`sccp`/`gvn`/`die`/`dbe` —— 它们每轮都是「重算事实 + 只删/只缩」，
-    // 重复跑只会收敛。要放新 pass 进后续轮，先拿 `check_opt_equivalence.sh` 全量证实幂等。
+    // 重复跑只会收敛。要放新 pass 进后续轮，先拿 `opt_equivalence.sh` 全量证实幂等。
     // `DCC_SSA_ROUNDS=N` 只读一次：大 TU 里本函数要被调用几千次，逐函数 `getenv`
     // 会变成几千次锁 + 字符串解析。
     static ROUNDS_OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();

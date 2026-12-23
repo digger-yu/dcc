@@ -131,21 +131,21 @@ sed -n '2589,2640p' src/session/cli/                               # -std 映射
 | 步骤 | 状态 |
 |------|------|
 | 步骤 1: 自举基础设施 | ✅ 完成 — `src/session/bootstrap.rs` 三层对比 (byte/struct/semantic)，`--bootstrap-compare=<ref.o>` CLI |
-| 步骤 2: `dcc0 → dcc1` 编译验证 | ✅ 完成 — `bootstrap_selftest.c` (14 组测试) + `scripts/bootstrap.sh` 4 阶段流程 |
+| 步骤 2: `dcc0 → dcc1` 编译验证 | ✅ 完成 — `bootstrap_selftest.c` (14 组测试) + `scripts/build/bootstrap.sh` 4 阶段流程 |
 | 步骤 3: `dcc1 → dcc2` 确定性验证 | ✅ 完成 — 字节级 + 语义级对比通过；多文件编译一致性验证通过 |
 
 ## 本地基线
 
 - 工作区：`~/dcc`
-- 编译流程：`cargo build --release` + `bash scripts/test_all.sh`
+- 编译流程：`cargo build --release` + `bash scripts/ci/test_all.sh`
 - 内核树：`~/linux-7.1`，需已有 `.config`（QEMU 启动需启用
   `CONFIG_SERIAL_8250_CONSOLE`）
 - GCC 子集：`~/gcc-src` + `scripts/libiberty_combined.sh`
   （由 `cargo test --test integration` 驱动）
-- 内核全树：`scripts/kernel_full_check.sh`（默认保留缺产物 SKIP；
+- 内核全树：`scripts/kernel/full_check.sh`（默认保留缺产物 SKIP；
   `STRICT_FULL_BUILD=1` 要求 vmlinux / bzImage / modpost / pahole /
   objtool / QEMU boot 全部硬通过）
-- QEMU：`scripts/qemu_boot_matrix.sh`（需 `qemu-system-x86_64` +
+- QEMU：`scripts/kernel/qemu_boot_matrix.sh`（需 `qemu-system-x86_64` +
   bzImage；2026-08-27 验证通过，串口启动日志正常；16 位 C 自 2026-11-25 起由
   `src/codegen/x86_16/` 后端直编，all-dcc `bzImage` 走真实 setup 路径启动到 `/init`）。
-  PVH `scripts/kernel_pvh_verify.sh --boot` 是并行的第二条验收路线（见 `kernel_build_guide.md` 第 9 节）
+  PVH `scripts/kernel/pvh_verify.sh --boot` 是并行的第二条验收路线（见 `kernel_build_guide.md` 第 9 节）

@@ -1,22 +1,22 @@
 // included from tests/integration.rs — not a standalone cargo target
 
-/// build_static.sh script should exist and be executable
+/// static.sh script should exist and be executable
 #[test]
 #[cfg(unix)]
 fn static_build_script_exists() {
     let script_path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/build_static.sh");
-    assert!(script_path.exists(), "scripts/build_static.sh should exist");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/build/static.sh");
+    assert!(script_path.exists(), "scripts/build/static.sh should exist");
     let metadata = fs::metadata(&script_path).expect("read script metadata");
     let mode = metadata.permissions().mode();
-    assert!(mode & 0o111 != 0, "build_static.sh should be executable");
+    assert!(mode & 0o111 != 0, "static.sh should be executable");
 }
 
 #[test]
 #[cfg(unix)]
 fn host_wrapper_rejects_unknown_wp_option() {
     let script_path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/dcc-host-wrapper.sh");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/kernel/dcc-host-wrapper.sh");
     let output = Command::new("bash")
         .arg(script_path)
         .args(["-c", "-Wp,--silently-lost", "input.c"])
@@ -32,7 +32,7 @@ fn host_wrapper_rejects_unknown_wp_option() {
 #[cfg(unix)]
 fn host_wrapper_accepts_whitelisted_wp_options() {
     let script_path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/dcc-host-wrapper.sh");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/kernel/dcc-host-wrapper.sh");
     let output = Command::new("bash")
         .arg(script_path)
         .args(["-c", "-Wp,-MMD,/tmp/main.d,-MT,main.o,-MP", "input.c"])

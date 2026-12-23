@@ -493,7 +493,7 @@ namespace std {
     // <numeric> ([numeric.ops.accumulate])。两处都定义 ⇒ 同一 TU 里同时 include
     // 这两个头就是**重定义** (g++ 报 `redefinition of 'template<class InputIt,
     // class T> T std::accumulate(InputIt, InputIt, T)'`; 替身头的 ODR 检查
-    // scripts/shim_header_odr_check.sh 抓到这一条)。归约一族里只有 `accumulate`
+    // scripts/cpp/shim_header_odr_check.sh 抓到这一条)。归约一族里只有 `accumulate`
     // 归 <numeric>, `merge` / `adjacent_find` 仍归 <algorithm>。
     // 需要 `accumulate` 的程序请 include <numeric>。
 

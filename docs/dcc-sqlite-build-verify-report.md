@@ -16,8 +16,8 @@ Two gates, two verdicts:
 
 | gate | verdict |
 |---|---|
-| `scripts/check_sqlite_verify.sh` (`-O0` and `-O2`, re-run 2026-12-16) | `RESULT: PASS` — the speedtest1 content hash, all six result families, rtree/json/star and `select1`…`select5` are byte-identical to gcc at both levels; `test/wal3` (which used to SIGSEGV) runs to completion with 490 tests and 0 errors |
-| `scripts/check_sqlite_suite.sh` (per-file, `-O0` and `-O2`; latest snapshot 2026-12-13) | `RESULT: FAIL (2 issue(s))` — the **same six** diffs at `-O0` and at `-O2` (was: six at `-O0`, nine at `-O2`, plus 12 files that crashed at `-O2`); not re-run on 2026-12-16 |
+| `scripts/upstream/check_sqlite_verify.sh` (`-O0` and `-O2`, re-run 2026-12-16) | `RESULT: PASS` — the speedtest1 content hash, all six result families, rtree/json/star and `select1`…`select5` are byte-identical to gcc at both levels; `test/wal3` (which used to SIGSEGV) runs to completion with 490 tests and 0 errors |
+| `scripts/upstream/check_sqlite_suite.sh` (per-file, `-O0` and `-O2`; latest snapshot 2026-12-13) | `RESULT: FAIL (2 issue(s))` — the **same six** diffs at `-O0` and at `-O2` (was: six at `-O0`, nine at `-O2`, plus 12 files that crashed at `-O2`); not re-run on 2026-12-16 |
 
 The six remaining failures are **not** new: the baseline binary (the same tree
 at commit `4530d12b`, i.e. without the SSA fix `486cd49f`) fails the identical
@@ -40,7 +40,7 @@ gate stays red until they are.
 
 SQLite 3.54.1, `speedtest1 --verify --testset main,cte,orm,fp --memdb :memory:`,
 median of 5 interleaved rounds, both compilers rebuilt from clean at every
-level (`scripts/bench_sqlite.sh`, re-run 2026-12-16 at `33484dcb`).
+level (`scripts/upstream/bench_sqlite.sh`, re-run 2026-12-16 at `33484dcb`).
 `1.00×` would be parity.
 
 | level | gcc | dcc | dcc / gcc |
@@ -98,14 +98,14 @@ phase, median of 3 interleaved rounds, one clean build per sample):
 | `-O2` | 21472 | **11976** | 1.79× faster | 374336 KB | 493812 KB |
 | `-O3` | 28346 | **12020** | 2.36× faster | 372612 KB | 497392 KB |
 
-The separate four-level compile gate (`scripts/check_sqlite_compile_perf.sh`,
+The separate four-level compile gate (`scripts/upstream/check_sqlite_compile_perf.sh`,
 median of 3 rounds, `sqlite3.c` alone) passed at the same compiler commit:
 dcc O0/O1/O2/O3 = **2355 / 5399 / 9337 / 9376 ms**, all within the gate
 limits.
 
 ### Correctness gate re-run
 
-`scripts/check_sqlite_verify.sh` with freshly built `testfixture` objects
+`scripts/upstream/check_sqlite_verify.sh` with freshly built `testfixture` objects
 (`LEVELS="0 2"`, current dcc SHA before/after unchanged): **`RESULT: PASS`**.
 - `select1.test`…`select5.test` result lines are byte-identical to gcc at
   `-O0` and `-O2`; all report 0 errors.
@@ -230,7 +230,7 @@ All 12 builds (gcc / baseline dcc / current dcc × `-O0`..`-O3`) produce the
 same verification hash
 `65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`.
 
-`scripts/check_sqlite_verify.sh` at `-O2` on the current binary:
+`scripts/upstream/check_sqlite_verify.sh` at `-O2` on the current binary:
 **`RESULT: PASS`** — `speedtest1 --verify` hash equals gcc, and the
 `select` / family / `session` / `rtree` / `json` / `star` result families
 are byte-identical to the gcc reference (rtree/json/star content hashes
@@ -260,7 +260,7 @@ Cumulative: 9004 → 8667 ms (**−3.74%**), dcc/gcc 2.24× → **2.16×**.
 
 ### What this section does *not* claim
 
-The per-file SQLite suite (`scripts/check_sqlite_suite.sh`) was **not**
+The per-file SQLite suite (`scripts/upstream/check_sqlite_suite.sh`) was **not**
 re-run for this comparison. The nine open per-file defects listed below are
 unchanged by this work and remain open; the numbers here say nothing about
 them either way.
@@ -621,19 +621,19 @@ with **0 errors**, and the test counts match the gcc reference item by item:
 
 ### Gates on the fixed binary
 
-`cargo test --release` green; `scripts/check_fixtures.sh` green (173
-scanned); `scripts/check_opt_equivalence.sh` 0 `OPT-DIFF`;
-`scripts/check_asm_text_parity.sh` no `PARITY-FAIL`;
-`scripts/check_rex_hygiene.sh` `REX-HYGIENE OK`;
-`scripts/check_reproducible_output.sh` green (14 610 combinations, 3 runs
+`cargo test --release` green; `scripts/fixtures/check.sh` green (173
+scanned); `scripts/checks/opt_equivalence.sh` 0 `OPT-DIFF`;
+`scripts/checks/asm_text_parity.sh` no `PARITY-FAIL`;
+`scripts/checks/rex_hygiene.sh` `REX-HYGIENE OK`;
+`scripts/checks/reproducible_output.sh` green (14 610 combinations, 3 runs
 each).
 
 The two SQLite gates on the fixed binary (`sha256 9fe51424…`):
 
 | gate | verdict |
 |---|---|
-| `scripts/check_sqlite_verify.sh` (`-O0` and `-O2`) | **`RESULT: PASS`** — `speedtest1 --verify` hash equals gcc's at both levels; `select1`…`select5`, the twelve family files (mmap1/2/3, wal2/3/9, where2/3, join, join5, index, index2) and the session files are byte-identical to gcc; rtree/json/star content hashes match and `PRAGMA integrity_check` is `ok` |
-| `scripts/check_sqlite_suite.sh` (per-file, `-O0` and `-O2`) | `RESULT: FAIL (2 issue(s))` — the same **six** pre-existing diffs at both levels; `-O2` reaches the summary line (`6 errors out of 601148 tests`, 1432 files) where it previously stopped with 12 files missing one |
+| `scripts/upstream/check_sqlite_verify.sh` (`-O0` and `-O2`) | **`RESULT: PASS`** — `speedtest1 --verify` hash equals gcc's at both levels; `select1`…`select5`, the twelve family files (mmap1/2/3, wal2/3/9, where2/3, join, join5, index, index2) and the session files are byte-identical to gcc; rtree/json/star content hashes match and `PRAGMA integrity_check` is `ok` |
+| `scripts/upstream/check_sqlite_suite.sh` (per-file, `-O0` and `-O2`) | `RESULT: FAIL (2 issue(s))` — the same **six** pre-existing diffs at both levels; `-O2` reaches the summary line (`6 errors out of 601148 tests`, 1432 files) where it previously stopped with 12 files missing one |
 
 ### A third symptom: `vtabH-3.0`…`-3.2`
 
@@ -724,7 +724,7 @@ count is identical.
 
 ### The suite's failure-name extractor missed `vtabH`
 
-`scripts/check_sqlite_suite.sh::extract_fails` only matched the
+`scripts/upstream/check_sqlite_suite.sh::extract_fails` only matched the
 `! name expected: … got: …` lines. A test that *raises* instead of
 mismatching produces no such line — the upstream TCL framework only
 summarises it in a trailing `!Failures on these tests: …` line — so
@@ -733,7 +733,7 @@ reported 6 names instead of 9. The extractor now also parses that
 summary line; replaying the two archived aggregate logs through the
 fixed extractor yields the same nine names on both binaries.
 
-The verification gate (`scripts/check_sqlite_verify.sh`, `-O0` and `-O2`)
+The verification gate (`scripts/upstream/check_sqlite_verify.sh`, `-O0` and `-O2`)
 reports `RESULT: PASS`: `speedtest1 --verify` gives the same content hash as
 gcc (`65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`) at both
 levels, and the `select` / family / `session` / `rtree` / `json` / `star`
@@ -760,7 +760,7 @@ The table at the top of this report is from SQLite 3.54.1 amalgamation +
 `test/speedtest1.c` from the same tree,
 `speedtest1 --verify --testset main,cte,orm,fp --memdb :memory:`,
 median of 5 interleaved rounds (one execution per sample), clean builds,
-gcc 13.3.0 (`scripts/bench_sqlite.sh`). The current table was measured
+gcc 13.3.0 (`scripts/upstream/bench_sqlite.sh`). The current table was measured
 2026-12-16 with dcc
 `a57b1e00bef00cd3822821bb85cd1c586c9101cc9ae10ca9b95ae4be8e7efba3`
 (commit `33484dcb`), source tree `/root/sqlite-src-3540100`. The
@@ -897,7 +897,7 @@ three gates off vs on):
   multi-byte nop is the same "never executed" padding as `90`.
 
 Correctness on the new codegen: `cargo test --release` 4 087 + 1 890 + …
-all green (0 failures), `scripts/check_fixtures.sh` green, and the SQLite
+all green (0 failures), `scripts/fixtures/check.sh` green, and the SQLite
 `--verify` hash above is byte-for-byte the gcc hash.
 
 ### Runtime: what does **not** work (measured 2026-12-05)
@@ -1116,7 +1116,7 @@ byte-identical. `--verify` hash on SQLite stays
 
 Gate status for this slice: `cargo test --release` green (4 149 lib tests
 plus all integration targets), gcc-torture `pass=14868 fail=0` at `-O0..-O3`,
-`check_fixtures.sh` green, `check_reproducible_output.sh` green (14 610
+`check.sh` green, `reproducible_output.sh` green (14 610
 combinations, 3 runs each), `opt-eq` unchanged at the same five pre-existing
 `OPT-DIFF` entries, `rex-hygiene` unchanged at the same two pre-existing
 `d795_tls_local_exec.c` violations. One disassembly snapshot changed:
@@ -1241,7 +1241,7 @@ $DCC -O2 -o sqlite3 shell.c sqlite3.c -lpthread -ldl -lm
 OUT=/tmp/sqlite_suite_final \
 SQLITE_SRC=/root/sqlite-src-3540100 \
 SUITE_USER=dd SUITE_MODE=files LEVELS=2 \
-    bash scripts/check_sqlite_suite.sh
+    bash scripts/upstream/check_sqlite_suite.sh
 
 # correctness gate: speedtest1 --verify + select/family/session/rtree/json/star
 # the script reads the upstream workload from $SQ_RUN/../src-orig/test/speedtest1.c,
@@ -1249,14 +1249,14 @@ SUITE_USER=dd SUITE_MODE=files LEVELS=2 \
 ln -sfn /root/sqlite-src-3540100 /tmp/sqlite_suite_final/src-orig
 SQ_RUN=/tmp/sqlite_suite_final/run \
 WORK=/tmp/sqlite_verify_final2 LEVELS=2 \
-    bash scripts/check_sqlite_verify.sh
+    bash scripts/upstream/check_sqlite_verify.sh
 
 # runtime performance: source of the opening table; Lua numbers are in
 # docs/dcc-lua-build-verify-report.md. This run also feeds the compile-time and
 # peak-RSS data in section 7 of docs/dcc-gcc-bench-report.md.
 RUN_ROUNDS=5 SQLITE_DIR=/root/sqlite-src-3540100 \
-    bash scripts/bench_sqlite.sh
-bash scripts/bench_report.sh
+    bash scripts/upstream/bench_sqlite.sh
+bash scripts/perf/bench_report.sh
 
 cargo test --release
 ```
@@ -1264,7 +1264,7 @@ cargo test --release
 ### Reproducing the 2026-12-13 baseline-vs-current comparison
 
 The section above compares **two dcc binaries in one session**, so it does
-not use `scripts/bench_sqlite.sh` (that script measures the working-tree
+not use `scripts/upstream/bench_sqlite.sh` (that script measures the working-tree
 binary against gcc only). To repeat it, rebuild the baseline commit and
 interleave the two:
 
@@ -1403,7 +1403,7 @@ mechanism stays pinned by a unit test through the new thread-local
 | before | 425 090 | baseline |
 | after | **415 605** (−2.23%) | **−1.74%** |
 
-Gates: `cargo test --release` 6 102 passed / 0 failed, `scripts/check_fixtures.sh`
+Gates: `cargo test --release` 6 102 passed / 0 failed, `scripts/fixtures/check.sh`
 green, SQLite `--verify` hash = gcc, `make opt-eq` shows only the five pre-existing
 `-O2/-O3` diffs (`enum.c`, `nested_loops_run.c` timeout, `uint64_to_double_rounding.c`),
 each verified identical with the old pool default.
@@ -1812,7 +1812,7 @@ and gate results are in `docs/dcc-codegen-quality-gap.md` §2.27.
    gcc. New fixture `switch_fallthrough_homes.c` (12 candidates, 8 bound,
    4 shared) passes at `-O0..-O3` and matches gcc; `testfixture` rebuild
    keeps `temptable2` 257/257 and `walckptnoop` 12/12 with 0 errors;
-   `check_opt_equivalence.sh` reports 0 OPT-DIFF over 619 fixtures.
+   `opt_equivalence.sh` reports 0 OPT-DIFF over 619 fixtures.
 
 5. **P3 chained offset folding**: `fold_addr_add_into_load`,
    `fold_typed_self_load` and `fold_lea_self_load` now accept self-loads that
@@ -1827,5 +1827,5 @@ and gate results are in `docs/dcc-codegen-quality-gap.md` §2.27.
    vs the P4 baseline) and static insns from 350,802 to **348,269**
    (−2,533; cumulative −5,228 / −1.48%), verify hash unchanged and equal to
    gcc; `testfixture` rebuild keeps `temptable2` 257/257 and `walckptnoop`
-   12/12 at 0 errors; `check_opt_equivalence.sh` 0 OPT-DIFF,
-   `check_fixtures.sh` passes.
+   12/12 at 0 errors; `opt_equivalence.sh` 0 OPT-DIFF,
+   `check.sh` passes.
