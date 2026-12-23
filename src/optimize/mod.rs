@@ -1,0 +1,15 @@
+pub mod ast_cmp_fold;
+pub mod ast_dispatch;
+pub mod ast_gvn;
+pub mod bit_ccp;
+pub mod equal_prop;
+pub mod facts;
+pub mod frame_guard;
+pub mod implicit_builtins;
+pub mod ipa;
+pub mod ipa_modref;
+pub mod ipa_sra;
+pub mod loop_opt;
+pub mod opt;
+pub mod printf_fold;
+pub mod static_locals;

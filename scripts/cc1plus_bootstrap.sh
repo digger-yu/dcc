@@ -51,7 +51,7 @@ mkdir -p "$BUILD_DIR"
 # :347-356），8 核机上编一个大 TU 就是 8 个线程。GCC 的 make 又按 -j$JOBS 并行调
 # 编译器，两者**相乘**：-j2 × 8 = 16 个忙线程 → CPU 100% → SSH 掉线。
 # 所以这里默认关掉 dcc 的内部并行，把并行度**唯一地**交给 make 的 -j。
-# 判据是「变量是否存在」而非取值（src/cli.rs:3010 `env::var(..).is_err()`），
+# 判据是「变量是否存在」而非取值（src/session/cli/config.rs:3010 `env::var(..).is_err()`），
 # 因此想恢复内部并行必须 `unset DCC_NO_PARALLEL`，设成 0 是无效的。
 : "${DCC_NO_PARALLEL:=1}"; export DCC_NO_PARALLEL
 echo "cpu-guard: DCC_NO_PARALLEL=$DCC_NO_PARALLEL (并行度只由 make -j$JOBS 决定)"

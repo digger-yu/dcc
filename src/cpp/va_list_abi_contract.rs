@@ -258,7 +258,7 @@ mod tests {
     /// 字段名/结构体名再出现在 `src/parser.rs` 里就说明手写分支复活了。
     #[test]
     fn c_frontend_builds_va_list_from_the_contract() {
-        let c_side = include_str!("../parser.rs");
+        let c_side = crate::parser::PARSER_SOURCE;
         assert!(
             c_side.contains("va_list_abi_contract"),
             "C 前端必须从 va_list_abi_contract 取 va_list 形状 (D3)"
@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn typed_ir_still_identifies_by_struct_name() {
         assert!(
-            include_str!("../ir.rs").contains(VA_LIST_STRUCT_NAME),
+            crate::ir::IR_SOURCE.contains(VA_LIST_STRUCT_NAME),
             "src/ir.rs 的 va_list 判据已改名, 必须同步契约"
         );
     }

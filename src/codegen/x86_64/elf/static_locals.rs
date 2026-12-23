@@ -435,7 +435,7 @@ mod tests {
     /// 事实产地在分析 pass：`StaticLocalInfo` 里只一格，写入点只一处。
     #[test]
     fn d824_fact_is_recorded_once_in_the_analysis_pass() {
-        let pass: String = include_str!("../../../static_locals.rs")
+        let pass: String = include_str!("../../../optimize/static_locals.rs")
             .split("\n#[cfg(test)]")
             .next()
             .unwrap_or("")
@@ -450,7 +450,7 @@ mod tests {
             "D824: 事实只许一处产地"
         );
         // IR 那一圈不许再把这一格写死成 `false`
-        let ir = include_str!("../../../ir.rs")
+        let ir = crate::ir::IR_SOURCE
             .split("\n#[cfg(test)]")
             .next()
             .unwrap_or("");

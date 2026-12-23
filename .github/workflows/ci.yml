@@ -122,6 +122,7 @@ jobs:
         run: |
           bash scripts/check_fixtures.sh
           bash scripts/check_fixtures_selftest.sh
+          bash scripts/check_src_layout.sh
 
   # 可重现构建门禁: 同一二进制、同一输入连跑多次, 产物字节必须全等。
   # 与人工 golden diff 互补: golden 抓不到"顺序置换"(HashMap 迭代序泄漏会产生

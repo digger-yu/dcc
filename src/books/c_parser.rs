@@ -11,7 +11,7 @@ use super::kit::{has, has_any, read, tier_arm4, tier_c23, tier_std, Tier};
 /// 形状本：一座判据 + 三位名字位读者；四枚拼法精确匹配，不按前缀拦。
 #[test]
 fn d777_one_seat_three_readers_and_shape_intact() {
-    let src = include_str!("../parser.rs");
+    let src = crate::parser::PARSER_SOURCE;
     let prod = src.split("\n#[cfg(test)]").next().unwrap_or("");
     let code: String = prod
         .lines()
@@ -76,7 +76,7 @@ fn d777_legal_names_are_not_blocked() {
 /// 上游绿座连坐本：串首两个入口与 🟢 `D812` 的判据座一枚不少、绿件不改。
 #[test]
 fn d777_upstream_green_seats_are_untouched() {
-    let src = include_str!("../parser.rs");
+    let src = crate::parser::PARSER_SOURCE;
     assert!(src.contains("fn d783_alignas_ahead("), "D777 不许摘掉 🟢 `D783` 的对齐入口");
     assert!(
         src.contains("fn d796_static_assert_ahead("),
@@ -160,7 +160,7 @@ fn d777_residual_and_external_owners_are_pinned() {
 /// Shape test: the alignment table must be scoped, not flat.
 #[test]
 fn d789_alignment_table_is_a_layer_stack() {
-    let s = include_str!("../parser.rs");
+    let s = crate::parser::PARSER_SOURCE;
     let code = s.split("\n#[cfg(test)]").next().unwrap_or("");
     assert!(
         code.contains("var_alignments: HashMap<String, Vec<(usize, usize)>>"),
@@ -182,7 +182,7 @@ fn d789_alignment_table_is_a_layer_stack() {
 /// predicate must come from the existing scope chain (no second scope book).
 #[test]
 fn d789_read_skips_exited_blocks() {
-    let s = include_str!("../parser.rs");
+    let s = crate::parser::PARSER_SOURCE;
     assert!(
         s.contains("fn has_scope(&self, id: usize) -> bool")
             && s.contains("self.ids.contains(&id)"),
@@ -207,7 +207,7 @@ fn d789_read_skips_exited_blocks() {
 /// must survive the change (the readers still sit in the two declarator loops).
 #[test]
 fn d789_d785_green_seats_untouched() {
-    let code = include_str!("../parser.rs")
+    let code = crate::parser::PARSER_SOURCE
         .split("\n#[cfg(test)]")
         .next()
         .unwrap_or("");
@@ -249,7 +249,7 @@ fn d789_d785_green_seats_untouched() {
 /// on a typedef). D765 (global layout) was re-measured as already matching gcc.
 #[test]
 fn d789_residual_alignas_households_are_documented() {
-    let s = include_str!("../parser.rs");
+    let s = crate::parser::PARSER_SOURCE;
     assert!(s.contains("D789"), "D789 residual: the fix must record its scope in the parser");
     assert!(
         !s.contains("self.var_alignments.insert(v.name.name.to_string(), eff);"),
@@ -265,7 +265,7 @@ fn d789_residual_alignas_households_are_documented() {
 /// 🟢 `D796` 钉的「`parser.rs` 生产半里 `static_assert` 字面量只许一份」也保持 1。
 #[test]
 fn d806_one_table_one_predicate_six_readers() {
-    let parser = include_str!("../parser.rs");
+    let parser = crate::parser::PARSER_SOURCE;
     let prod = parser
         .split("\n#[cfg(test)]\nmod tests")
         .next()
@@ -292,7 +292,7 @@ fn d806_one_table_one_predicate_six_readers() {
         1,
         "D806 不许在 `parser.rs` 再抄一份 C23 拼法（🟢 `D796` 形状本钉 1）"
     );
-    let table = include_str!("../c23_keywords.rs");
+    let table = include_str!("../frontend/c23_keywords.rs");
     assert_eq!(table.matches("\"static_assert\"").count(), 1, "D806 表只许一份");
     assert_eq!(table.matches("\"typeof_unqual\"").count(), 1, "D806 表按实数只装 typeof_unqual");
     assert!(!table.contains("\"typeof\""), "D806 表不许把 typeof 并进来（别户读数会动）");
@@ -329,7 +329,7 @@ fn d806_mode_gate_and_legal_names_are_not_blocked() {
 /// 上游绿座连坐本：🟢 `D777` / `D796` / `D783` / `D812` / `D943` 的座位一枚不少。
 #[test]
 fn d806_upstream_green_seats_are_untouched() {
-    let src = include_str!("../parser.rs");
+    let src = crate::parser::PARSER_SOURCE;
     assert!(
         src.contains("fn d777_reserved_declarator_name("),
         "D806 不许摘掉 🟢 `D777` 的判据座"
@@ -526,7 +526,7 @@ fn d809_residual_readings_are_pinned_as_measured_with_owners() {
 /// `;` / 数字那一格 recovery 只一处。
 #[test]
 fn d809_one_seat_one_reader_and_shared_wording() {
-    let src = include_str!("../parser.rs");
+    let src = crate::parser::PARSER_SOURCE;
     let prod = src.split("\n#[cfg(test)]").next().unwrap_or("");
     let lines: Vec<&str> = prod
         .lines()
@@ -560,7 +560,7 @@ fn d809_one_seat_one_reader_and_shared_wording() {
 /// （🟢 `D800` 的尺寸表不许被本户顺手摘掉）。
 #[test]
 fn d812_one_seat_six_readers_and_d800_arms_intact() {
-    let src = include_str!("../parser.rs");
+    let src = crate::parser::PARSER_SOURCE;
     let prod = src.split("\n#[cfg(test)]").next().unwrap_or("");
     let code: String = prod
         .lines()
@@ -624,7 +624,7 @@ fn d812_legal_combinations_are_not_blocked() {
 /// 🟢 `D800` 连坐本：本户只改说明符循环，尺寸册与绿件一字不动。
 #[test]
 fn d812_d800_size_books_and_fixture_are_untouched() {
-    let src = include_str!("../parser.rs");
+    let src = crate::parser::PARSER_SOURCE;
     assert!(
         src.contains("d800_char8_t_reads_the_one_size_table"),
         "D812 不许摘掉 🟢 `D800` 的尺寸册"
@@ -689,7 +689,7 @@ fn d812_residual_and_external_owners_are_pinned() {
 /// `U8` 是 dcc 诊断系统里本就空壳的码，本户实现它（复用既有那一句）。
 #[test]
 fn d867_one_seat_one_wording_one_reader() {
-    let parser = include_str!("../parser.rs");
+    let parser = crate::parser::PARSER_SOURCE;
     let prod = parser.split("\n#[cfg(test)]").next().unwrap_or("");
     let code: String = prod
         .lines()
@@ -746,7 +746,7 @@ fn d867_nonstatic_fam_init_is_rejected_static_is_ok() {
 /// 一枚不少（本户只在 `d879_walk` 里**复用** `is_zero_sized_array`，不另立柔性判定）。
 #[test]
 fn d867_upstream_green_seats_are_untouched() {
-    let src = include_str!("../parser.rs");
+    let src = crate::parser::PARSER_SOURCE;
     assert!(src.contains("fn d879_walk("), "D867 不许摘掉 🟢 `D879` 的 walker");
     assert!(src.contains("fn d879_check_designated("), "D867 不许摘掉 🟢 `D879` 的入口");
     assert!(src.contains("fn flexible_array_field("), "D867 不许改写 🔴 `D693` 的柔性判定");
@@ -788,7 +788,7 @@ fn d867_residual_and_external_owners_are_pinned() {
 /// ⇒ 本座不误伤。码复用 `incomplete_tag_code()`，不新立码。
 #[test]
 fn d872_one_seat_one_wording_one_reader() {
-    let parser = include_str!("../parser.rs");
+    let parser = crate::parser::PARSER_SOURCE;
     let prod = parser
         .split("\n#[cfg(test)]\nmod tests")
         .next()
@@ -842,7 +842,7 @@ fn d872_incomplete_pointee_deref_subscript_rejected() {
 /// （本户只在解指/下标臂**复用** `incomplete_tag_type` 与 `incomplete_tag_code`，不摘任何绿座）。
 #[test]
 fn d872_upstream_green_seats_are_untouched() {
-    let src = include_str!("../parser.rs");
+    let src = crate::parser::PARSER_SOURCE;
     assert!(src.contains("fn d865_missing_member("), "D872 不许摘掉 🟢 `D865` 的成员查找");
     assert!(
         src.contains("fn d745_member_on_non_record("),
@@ -874,7 +874,7 @@ fn d872_residual_and_external_owners_are_pinned() {
 
 // 🔴 `D899` 册（`src/books/c_parser.rs`）—— 由 `.work_tmp/st_d899/gen_d899.py`
 // 从本轮 `q_post_*.jsonl` 四档机读尺生成，勿手抄。独立模块 ⇒ 不进 `parser.rs`
-// 的座位计数册（`include_str!("../parser.rs")` 那几本只钉生产半）。
+// 的座位计数册（`crate::parser::PARSER_SOURCE` 那几本只钉生产半）。
 
 /// 🔴 `D899` 正面本：18 枚 `SAME` —— 5 枚零句、9 枚 `E1172` 顶层限定符那一对、
 /// 4 枚 `E0007` 类型那一对。本轮新修的两枚（`Q4` `_Atomic` 前缀 / `Q7` 内联 tag 定义）
@@ -1026,7 +1026,7 @@ fn d899_residual_readings_are_pinned_as_measured_with_owners() {
 /// 非指针那一格；struct/union 定义体进出各一枚 qual 快照；发射位仍只一座。
 #[test]
 fn d899_one_written_qual_seat_four_readers_and_one_outer_snapshot() {
-    let src = include_str!("../parser.rs");
+    let src = crate::parser::PARSER_SOURCE;
     let prod = src.split("\n#[cfg(test)]").next().unwrap_or("");
     let lines: Vec<&str> = prod
         .lines()
@@ -1058,7 +1058,7 @@ fn d899_one_written_qual_seat_four_readers_and_one_outer_snapshot() {
 
 // 🔴 `D922` 册（`src/books/c_parser.rs`）—— 由 `.work_tmp/st_d922/gen_d922.py`
 // 从本轮 `g_post_*.jsonl`（26 形 × 四档）生成，勿手抄。独立模块 ⇒ 不进 `parser.rs`
-// 的座位计数册（`include_str!("../parser.rs")` 那几本只钉生产半）。
+// 的座位计数册（`crate::parser::PARSER_SOURCE` 那几本只钉生产半）。
 
 /// 🔴 `D922` 正面本：24 枚四档 `SAME` 形，逐枚钉 C23 / C17 及以前两档的句数与首句
 /// （读数取本轮 26 形机读尺的 dcc 侧）。`G4`/`G5`/`H3` 另把本户那一对句子逐字钉住。
@@ -1320,7 +1320,7 @@ fn d922_residual_readings_are_pinned_as_measured_with_owners() {
 /// 名册写在 🟢 `D902` 发射 `redefinition` 的同一格。
 #[test]
 fn d922_one_seat_two_readers_and_one_roster() {
-    let src = include_str!("../parser.rs");
+    let src = crate::parser::PARSER_SOURCE;
     let prod = src.split("\n#[cfg(test)]").next().unwrap_or("");
     let lines: Vec<&str> = prod
         .lines()
@@ -1366,7 +1366,7 @@ fn d922_one_seat_two_readers_and_one_roster() {
 
 // 🔴 `D1005` 册（`src/books/c_parser.rs`）—— 由 `.work_tmp/st_d1005/gen_v2.py`
 // 从本轮 `y_arm4_*.jsonl` 四档机读尺生成，勿手抄。独立模块 ⇒ 不进 `parser.rs`
-// 的座位计数册（`include_str!("../parser.rs")` 那几本只钉生产半）。
+// 的座位计数册（`crate::parser::PARSER_SOURCE` 那几本只钉生产半）。
 
 /// 🔴 `D1005` 正面本（硬档）：三族的种类/行/列/文字逐枚钉宿主
 /// （机读 `y_arm4_gnu23.jsonl`；本轮 `SAME` 8 形，四档同判）。
@@ -1566,7 +1566,7 @@ fn d1005_deferred_faces_are_pinned_by_behaviour() {
 /// 一枚闸门与五格让位各一枚（钉生产半，不许立第二户）。
 #[test]
 fn d1005_one_predicate_three_copies_one_soft_flag_and_one_reader() {
-    let src = include_str!("../parser.rs");
+    let src = crate::parser::PARSER_SOURCE;
     let prod = src.split("\n#[cfg(test)]").next().unwrap_or("");
     let lines: Vec<&str> = prod
         .lines()
@@ -1618,7 +1618,7 @@ fn d1005_one_predicate_three_copies_one_soft_flag_and_one_reader() {
 
 // 🔴 `D1007` 册（`src/books/c_parser.rs`）—— 由 `.work_tmp/st_d1007/gen_v2.py`
 // 从本轮 `c_arm4_*.jsonl` 四档机读尺生成，勿手抄。独立模块 ⇒ 不进 `parser.rs`
-// 的座位计数册（`include_str!("../parser.rs")` 那几本只钉生产半）。
+// 的座位计数册（`crate::parser::PARSER_SOURCE` 那几本只钉生产半）。
 
 /// 🔴 `D1007` 正面本（硬档 + gnu89）：10 枚 `SAME` 里 9 枚零句（合法的定义/声明/
 /// typedef/双星形），`C8` 一枚逐字钉 🟢 `D1020` 的句子与落点。四档同判。
@@ -1732,7 +1732,7 @@ fn d1007_residual_readings_are_pinned_as_measured_with_owners() {
 /// 定义收尾助手一座、基类型/变参旗各一处（钉生产半，不许立第二户）。
 #[test]
 fn d1007_one_helper_three_arms_and_one_base_snapshot() {
-    let src = include_str!("../parser.rs");
+    let src = crate::parser::PARSER_SOURCE;
     let prod = src.split("\n#[cfg(test)]").next().unwrap_or("");
     let lines: Vec<&str> = prod
         .lines()
@@ -1797,7 +1797,7 @@ fn d1007_one_helper_three_arms_and_one_base_snapshot() {
 /// and folded back at the typedef-reference arm.
 #[test]
 fn d790_typedef_alignment_has_one_writer_and_one_reader() {
-    let s = include_str!("../parser.rs");
+    let s = crate::parser::PARSER_SOURCE;
     assert!(
         s.contains("typedef_alignments: HashMap<String, usize>"),
         "D790: typedef names need their own alignment side table"
@@ -1822,7 +1822,7 @@ fn d790_typedef_alignment_has_one_writer_and_one_reader() {
 /// existing "not an integer constant" diagnostic, not a new one.
 #[test]
 fn d781_oversized_shift_is_a_shape_check_on_the_alignas_path_only() {
-    let s = include_str!("../parser.rs");
+    let s = crate::parser::PARSER_SOURCE;
     assert!(
         s.contains("fn d781_shift_is_not_an_ice(e: &Expr) -> bool"),
         "D781: needs a shape predicate for [expr.const]/4"
@@ -1844,7 +1844,7 @@ fn d781_oversized_shift_is_a_shape_check_on_the_alignas_path_only() {
 /// Shape test: the outer object alignment must be isolated from the record type.
 #[test]
 fn d787_outer_alignas_is_isolated_from_the_record_type() {
-    let s = include_str!("../parser.rs");
+    let s = crate::parser::PARSER_SOURCE;
     assert!(
         s.contains("let d787_outer_alignment = self.decl_attrs.alignment.take();")
             && s.contains("self.decl_attrs.alignment = d787_outer_alignment;"),
@@ -1862,7 +1862,7 @@ fn d787_outer_alignas_is_isolated_from_the_record_type() {
 /// still answer the type's natural alignment.
 #[test]
 fn alignas_residual_scope_is_documented() {
-    let s = include_str!("../parser.rs");
+    let s = crate::parser::PARSER_SOURCE;
     assert!(!s.contains("DBG_D790"), "no debug instrumentation may survive");
     assert!(
         s.contains("D786") || s.contains("D790"),

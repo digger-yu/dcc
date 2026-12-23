@@ -518,7 +518,7 @@ fn d740_residual_aggregate_elements_fail_loudly() {
 /// **elements**, using each element's target type (array element / struct field).
 #[test]
 fn d740_c_initializer_elements_reuse_the_d730_verdict() {
-    let s = include_str!("../parser.rs");
+    let s = crate::parser::PARSER_SOURCE;
     assert!(
         s.contains("if let Expr::InitList { inits, span, ty } = init {"),
         "D740: the verdict must visit initializer-list element positions"
@@ -546,7 +546,7 @@ fn d740_c_initializer_elements_reuse_the_d730_verdict() {
 /// survive the descent (no new `Self::d730_unwrap_direct_compound_lit(` call sites).
 #[test]
 fn d740_d730_one_seat_three_readers_untouched() {
-    let code = include_str!("../parser.rs")
+    let code = crate::parser::PARSER_SOURCE
         .split("\n#[cfg(test)]")
         .next()
         .unwrap_or("");

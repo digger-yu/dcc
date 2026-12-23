@@ -20,9 +20,9 @@ other half of the target tuple. Changing ABI or bitness mode alone is not a new 
 
 | Location | Action | If missed |
 |----------|--------|-----------|
-| `crate::cli::Arch` (`src/cli.rs`) | add the variant | — |
-| `Arch::ALL` (`src/cli.rs`) | append it | `registry_backend_list_is_consistent` fails |
-| `Arch::has_backend()` (`src/cli.rs`) | return `true` for it | backend silently unreachable |
+| `crate::cli::Arch` (`src/session/cli/`) | add the variant | — |
+| `Arch::ALL` (`src/session/cli/`) | append it | `registry_backend_list_is_consistent` fails |
+| `Arch::has_backend()` (`src/session/cli/`) | return `true` for it | backend silently unreachable |
 | `crate::cli::Os` / `Abi` | only if the triple needs a new combination | triple parse rejects the target |
 | `crate::codegen::shared::asm_source::AsmIsa` | add variant + fill every `match` arm (line-comment tokens, immediate prefixes, `mini_asm_key`, `uses_mini_asm`, and the `Arch -> AsmIsa` mapping) | compile error (exhaustive match) |
 | `AsmIsa::degrade_granularity()` | pick a granularity (§3) | wrong PC offsets, not a compile error |

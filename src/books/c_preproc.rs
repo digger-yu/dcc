@@ -9,7 +9,7 @@
 /// 宏表本：`<stdalign.h>` / `<stdnoreturn.h>` 的内容**不住**在内建宏表里。
 #[test]
 fn d801_header_macros_are_not_mode_defaults() {
-    let src = include_str!("../preproc.rs");
+    let src = crate::preproc::PREPROC_SOURCE;
     let prod = src.split("\n#[cfg(test)]").next().unwrap_or("");
     for name in ["alignas", "alignof", "noreturn"] {
         let seat = format!("pp.macros.insert(\"{}\"", name);

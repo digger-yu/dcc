@@ -12,7 +12,7 @@ export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # 叫「改善」（同二进制跨轮 min 能漂 11%，本脚本给的是同一时刻交替测出的更严格版本）。
 #
 # 为什么必须自己造扰动源：现成可调的布局旋钮只有一个 —— `-falign-loops`
-# （`src/cli.rs:2718-2722` → `emit/stmt.rs:808/835/865` → `instructions.rs:2922`，
+# （`src/session/cli/config.rs:2718-2722` → `emit/stmt.rs:808/835/865` → `instructions.rs:2922`，
 # 填充发在 loop 标签**之前**，永不执行）；`-falign-jumps`/`-falign-functions`/
 # `-falign-labels` 在 x86_64 是死旋钮（`maybe_align_jump` 零调用者），
 # `-fpatchable-function-entry` 的 nop 在序言里**每次调用都执行**，只能当干扰对照组。

@@ -56,7 +56,7 @@ mkdir -p "$WORK"
 CXX=${CXX:-g++}
 CXXSTD=${CXXSTD:-c++17}
 
-# dcc 的非 -c 驱动 (src/driver.rs) 会把 C++ 运行时源一并交给宿主链接器; 本脚本走
+# dcc 的非 -c 驱动 (src/session/driver/) 会把 C++ 运行时源一并交给宿主链接器; 本脚本走
 # `dcc -c` + 宿主链接, 绕过了驱动, 所以必须自己补上 —— 否则任何引用 stdlib 替身头里
 # inline runtime 符号 (`dccpp_*`, 如 `<utility>` 的 `std::swap_bytes`) 的夹具都会在
 # 链接期假红, 把基建短板误报成前端缺陷。

@@ -37,11 +37,17 @@ files=("$@")
 }
 [ -x "$DCC" ] || { echo "DCC 不可执行: $DCC" >&2; exit 2; }
 
-# pass 名必须与 `src/opt.rs` 里 `opt_skipped("…")` 的调用一一对应；这里不硬编码清单，
+# pass 名必须与 optimizer 里 `opt_skipped("…")` 的调用一一对应；这里不硬编码清单，
 # 直接从源码抽，免得两处漂移（抽不出来就是名字改了/换了出处，宁可不跑也不要量错对象）。
-mapfile -t passes < <(grep -rhoE 'opt_skipped\("[a-z0-9_]+"\)' "$(dirname "$0")/../src/opt.rs" \
-    | sed 's/opt_skipped("//;s/")//' | sort -u)
-[ ${#passes[@]} -gt 0 ] || { echo "从 src/opt.rs 没抽到 pass 名" >&2; exit 2; }
+OPT_SRC_DIR="$(dirname "$0")/../src/optimize/opt"
+if [ -d "$OPT_SRC_DIR" ]; then
+    mapfile -t passes < <(grep -rhoE 'opt_skipped\("[a-z0-9_]+"\)' "$OPT_SRC_DIR" \
+        | sed 's/opt_skipped("//;s/")//' | sort -u)
+else
+    mapfile -t passes < <(grep -rhoE 'opt_skipped\("[a-z0-9_]+"\)' "${OPT_SRC_DIR}.rs" \
+        | sed 's/opt_skipped("//;s/")//' | sort -u)
+fi
+[ ${#passes[@]} -gt 0 ] || { echo "从 src/optimize/opt* 没抽到 pass 名" >&2; exit 2; }
 
 work=$(mktemp -d /tmp/optaudit.XXXXXX)
 trap 'rm -rf "$work"' EXIT

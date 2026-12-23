@@ -54,7 +54,7 @@
 
 ## 2. 后端清单
 
-取自 `src/cli.rs` 与 `src/codegen/shared/registry.rs`。
+取自 `src/session/cli/` 与 `src/codegen/shared/registry.rs`。
 
 | 后端 | `Arch` | 状态 |
 |---|---|---|
@@ -118,7 +118,7 @@ COFF/PE 在平级的 `src/codegen/coff.rs`。没有 `instruction_encoding.rs` /
 
 单一真源：准入与降级政策只在 `structure.rs` / `build.rs`；出口边归属只在 `loop_exit.rs`
 （`rebuild.rs` 有 7 个调用点）；表达式类型推导只在 `expr_rebuild.rs`。
-`src/ast_gvn.rs` 名字曾带 `ssa_` 前缀，但它在 AST 上做 GVN/CSE，从不碰 SSA IR。
+`src/optimize/ast_gvn.rs` 名字曾带 `ssa_` 前缀，但它在 AST 上做 GVN/CSE，从不碰 SSA IR。
 
 已知两条反向边：`ir::inst_unremovable` / `inst_written_bases` 调
 `rebuild::inst_has_side_effect`，`loop_exit` 调 `rebuild::{is_pass_hint_inst,

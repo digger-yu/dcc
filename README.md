@@ -77,7 +77,7 @@ sources through `zstd-sys`. Host `cc` / `ld` / `objcopy` are used when dcc deleg
 
 ## Usage
 
-`dcc [options] file…` — the authoritative list is `src/cli.rs`; `--help` prints the summary.
+`dcc [options] file…` — the authoritative list is `src/session/cli/`; `--help` prints the summary.
 
 | Group | Flags |
 |---|---|
@@ -142,26 +142,26 @@ source → preproc → parser/semantics → typed IR (the AST stays the single s
 Caches beside the pipeline: preprocessed-header cache `~/.dcc/cache`, PCH files, and the
 incremental build cache `.dcc-cache/` (source + flag hash → skip unchanged files).
 
-≈478 k lines of Rust code in one crate (cloc on `src/`, inline unit-test modules included),
+≈698 k lines of Rust code in one crate (cloc on `src/`, inline unit-test modules included),
 two binaries (`dcc`, `fixdep` — the Kbuild dependency tool).
 
 | Path | Responsibility |
 |---|---|
-| `src/driver.rs` | phase orchestration, host-tool delegation, verbose reports |
-| `src/cli.rs` | options, target triples, sanitizer/profile flags |
-| `src/preproc.rs` | macros, includes, `#pragma`, `#embed`, header cache, PCH |
-| `src/parser.rs` `src/pratt.rs` `src/semantics.rs` `src/ir.rs` | C front end and typed IR |
-| `src/opt.rs` `src/ssa/` `src/loop_opt.rs` `src/ast_gvn.rs` `src/ipa_sra.rs` | AST + SSA optimizer |
+| `src/session/driver/` | phase orchestration, host-tool delegation, verbose reports |
+| `src/session/cli/` | options, target triples, sanitizer/profile flags |
+| `src/frontend/preproc/` | macros, includes, `#pragma`, `#embed`, header cache, PCH |
+| `src/frontend/parser/` `src/frontend/semantics/` `src/ir/mod.rs` | C front end and typed IR |
+| `src/optimize/opt/` `src/ssa/` `src/optimize/loop_opt/` `src/optimize/ast_gvn.rs` `src/optimize/ipa_sra.rs` | AST + SSA optimizer |
 | `src/codegen/<arch>/` | lowering, mini-assembler, ABI, per-arch ELF/COFF emission |
 | `src/codegen/shared/` | back-end registry, capability `FeatureSet`, ELF writer, asm engine |
 | `src/link/` | resolution, layout, relocation, PLT/GOT, `.gnu.hash`, symver, IFUNC, eh_frame, build-id, ar/DSO/vDSO, linker scripts, PE |
 | `src/cpp/` | C++ lexer/parser/sema, mangling, templates, modules (BMF), coroutines; lowers to C text or to IR |
-| `src/debug.rs` | DWARF 4/5, BTF/BTF.ext, `.eh_frame`/CFI, ORC, `.gdb_index`, split DWARF |
-| `src/sanitizer.rs` | KASAN/HWASAN(MTE)/UBSAN/KCSAN/MSAN/DFSAN/CFI/KCOV instrumentation |
+| `src/session/debug/` | DWARF 4/5, BTF/BTF.ext, `.eh_frame`/CFI, ORC, `.gdb_index`, split DWARF |
+| `src/session/sanitizer/` | KASAN/HWASAN(MTE)/UBSAN/KCSAN/MSAN/DFSAN/CFI/KCOV instrumentation |
 | `src/profile/` | PGO, GCOV, AutoFDO, LBR, MemProf, Topdown, perf events, offload |
-| `src/lto.rs` `src/link/lto_bitcode.rs` | `.llvm.lto` text summary + `.dcc.lto` (`DBC\0`) cross-TU passes |
-| `src/bootstrap.rs` | three-level (byte/struct/semantic) self-compile comparison |
-| `src/mmap_io.rs` `src/node_pool.rs` `src/timing.rs` | I/O and allocation fast paths |
+| `src/session/lto.rs` `src/link/lto_bitcode.rs` | `.llvm.lto` text summary + `.dcc.lto` (`DBC\0`) cross-TU passes |
+| `src/session/bootstrap.rs` | three-level (byte/struct/semantic) self-compile comparison |
+| `src/common/mmap_io.rs` `src/common/node_pool.rs` `src/common/timing.rs` | I/O and allocation fast paths |
 
 Two structural rules: the AST is the IR (each pass rewrites and re-reads the same source of
 truth, `Module::type_info()` gives structured type queries), and capability claims are derived
@@ -221,7 +221,7 @@ behind each entry) and [`docs/backend_feature_matrix.md`](./docs/backend_feature
   (`-fbuiltin-linker`), but there is no DLL import table and no Windows CRT, so linking against
   real libraries is unverified locally.
 - **`--output-format=binary|hex|ihex` is parsed, not wired**: the converters in
-  `src/output_format.rs` have no link-step caller, so linked output is still ELF.
+  `src/embedded/output_format.rs` have no link-step caller, so linked output is still ELF.
 - **No `ld.so`** — dynamic loading is delegated to the host by design.
 - Address-taking nested functions use a stack trampoline, which needs an executable stack.
 - `mips64` ELF64 symtab misplaces the first null symbol by 25 bytes, so UND-based probes there

@@ -71,18 +71,18 @@ SARIF 输出经 `render_sarif` 统一序列化，消息体走 JSON 转义（`"` 
 
 | 前缀 | 范围 | 子系统 | 源文件 |
 |------|------|--------|--------|
-| `E00xx` | 0001–0015 | Parser（语法/声明） | `src/parser.rs` |
-| `W00xx` | 0001–0007 | Parser 警告 | `src/parser.rs`, `src/format_check.rs` |
-| `E01xx` | 0100–0102 | Driver（I/O、汇编） | `src/driver.rs` |
-| `E01xx` | 0103–0104 | C++20 Modules（ODR / 接口缺失） | `src/driver.rs`, `src/cpp/modules.rs` |
-| `E02xx` | 0200–0209 | Preprocessor（`#` 指令） | `src/preproc.rs` |
-| `W02xx` | 0200–0201 | Preprocessor 警告 | `src/preproc.rs` |
-| `E03xx` | 0300–0312 | 目标/代码生成/链接 | `src/driver.rs`, `src/codegen/x86_64.rs`, `src/link/mod.rs` |
-| `E10xx` | 1001–1010 | Typed IR（语义/降级） | `src/ir.rs` |
-| `W03xx` | 0301–0313 | 类型转换/OpenMP 警告 | `src/parser.rs`, `src/driver.rs` |
-| `W04xx` | 0400–0403 | PCH 警告 | `src/preproc.rs` |
-| `W10xx` | 1000–1015 | IR/Parser 降级警告 | `src/ir.rs`, `src/parser.rs` |
-| `E11xx`/`E12xx`/`W1211` | 1130–1212 | Parser 语义诊断（按宿主 gcc 实测逐条对齐） | `src/parser.rs` |
+| `E00xx` | 0001–0015 | Parser（语法/声明） | `src/frontend/parser/` |
+| `W00xx` | 0001–0007 | Parser 警告 | `src/frontend/parser/`, `src/frontend/format_check.rs` |
+| `E01xx` | 0100–0102 | Driver（I/O、汇编） | `src/session/driver/` |
+| `E01xx` | 0103–0104 | C++20 Modules（ODR / 接口缺失） | `src/session/driver/`, `src/cpp/modules.rs` |
+| `E02xx` | 0200–0209 | Preprocessor（`#` 指令） | `src/frontend/preproc/` |
+| `W02xx` | 0200–0201 | Preprocessor 警告 | `src/frontend/preproc/` |
+| `E03xx` | 0300–0312 | 目标/代码生成/链接 | `src/session/driver/`, `src/codegen/x86_64.rs`, `src/link/mod.rs` |
+| `E10xx` | 1001–1010 | Typed IR（语义/降级） | `src/ir/mod.rs` |
+| `W03xx` | 0301–0313 | 类型转换/OpenMP 警告 | `src/frontend/parser/`, `src/session/driver/` |
+| `W04xx` | 0400–0403 | PCH 警告 | `src/frontend/preproc/` |
+| `W10xx` | 1000–1015 | IR/Parser 降级警告 | `src/ir/mod.rs`, `src/frontend/parser/` |
+| `E11xx`/`E12xx`/`W1211` | 1130–1212 | Parser 语义诊断（按宿主 gcc 实测逐条对齐） | `src/frontend/parser/` |
 
 **严重性**：
 
@@ -263,7 +263,7 @@ AST 降级到 Typed IR 及验证阶段的语义错误（通常需 `-c` 或完整
 | **E1158** | `invalid application of ‘sizeof’/‘__alignof__’ to incomplete type ‘X’` | 尺寸位吃不完整类型 | 一座判据（tag 没定义／数组写下的是空括号 `[]`，**不是** GNU 的 `[0]`／写成 typedef 名时点那一名），三位读者：`sizeof` 的类型臂、`sizeof` 的表达式臂、`_Alignof` 的**类型**臂（实测 `_Alignof (q)` 与 `__alignof__ q` gcc 都收 ⇒ 对齐那一臂不吃完整性）；抄本一份、`op` 只递一个词 | `tests/fixtures/` 无，判据走 lib `d861_sizeof_and_alignof_ask_incomplete_types_like_the_host_gcc` + `d861_one_seat_one_code_and_the_written_flag_recorded_everywhere` + integration `d861_sizeof_incomplete_types_match_the_host_gcc_two_modes`（66 形 × 两档） |
 | **E1159** | `expected expression before ‘X’` | 类型名／`asm` 写在表达式位 | 值位（含 `sizeof T`、`&T`、`T[0]`、以及紧跟 `(` 的调用位）上写下的是**一枚 typedef 名** ⇒ 本站的名字查找那一句（`E1156`）不许替它答，因为那一枚问「没声明过的名字」；两枚豁免按实测划：块作用域同名对象/形参的遮蔽、以及 `_Generic` 的**控制表达式位**（gcc 在那里按「类型或表达式」解析，一枚 typedef 名合法）；🔴 `D1017` 的第二枚读者：`X` 也可以是 `asm`／`__asm__`／`__asm` —— C 那一侧 `asm` **从来不是表达式**（GNU 的内联汇编在**语句位**：实测 `G9`–`G11`/`G22`/`G23`/`G27` 宿主零句、`rc=0` 落产物 ⇒ 反面锚），写在表达式位就吃这一句、落 `asm` 自己那枚 token、`rc=1` 不落产物 ⇒ **抄本与 🟢 `D862` 同一枚座** `d1017_say_expected_expr`（一句一抄本、不立第二户）。两枚旗各守一格：`d1017_asm_stmt`（语句开头的 `asm` 让位，旗只吃一枚 token ⇒ `G21` 语句 asm 之后那一枚、`G28` asm 操作数里那一枚都照问）、`d1017_mute`（表达式位那一路把构造吃干净但不答 `validate_asm_semantics` 那一问 ⇒ 宿主实测就一句；实测被摘掉时 `G28` 多一句 «impossible constraint: … does not match expression type ‘void’»）。严格档（`c11`/`c99`）里裸 `asm` 不是关键字 ⇒ 宿主按标识符读，那一格归 ⚪ `D1041` | `tests/fixtures/` 无，判据走 lib `d862_typedef_name_in_a_value_position_asks_the_expression_question` + `d862_one_seat_one_code_and_the_generic_boundary_flag` + integration `d862_typedef_name_in_value_position_matches_the_host_gcc_two_modes`（28 形 × 两档） + lib `d1017_asm_in_expression_position_matches_gcc_reading`（18 形）／`d1017_asm_statement_at_head_of_statement_is_never_asked`（6 形）／`d1017_residual_landings_are_pinned_as_measured`（4 形）／`d1017_one_seat_two_callers_and_statement_flag_pair` + integration `d1017_asm_in_expression_position_matches_gcc_side_by_side`（28 形 × 四档） |
 | **E1140** | `request for member ‘X’ in something not a structure or union` | 🟢 `D745` 的那一句（**一枚抄本、一枚码**）：`.`／`->` 吃的那一格**明确不是记录** （标量／数组／函数／复数／枚举／`_Bool`／指针用点） | 座位 `Parser::d745_member_on_non_record` 一枚，两位读者（`TokKind::Dot`／`TokKind::Arrow` 各一次），落点 = 运算符自己那枚 token；🔴 `D1010` 把**基数是一枚 `void` 值**那一格从「不问」挪进「问」（`void_via_ptr || d1010_void_value || Self::d745_definitely_not_record(&agg)`，实测 `M1` 1:59／`M23` 1:46 与宿主同句同位）；`->` 那一臂**不答本句** —— 宿主先要值 ⇒ 改走 `E1198` |
-| **E1160** | `‘struct S’/‘union U’/‘struct <anonymous>’ has no member named ‘X’` | 完整聚合体里没有那一枚成员 | **两位读者、一处发射位**：表达式位（`.`/`->`，成员名之前那枚运算符）与初值**指定位**（`{ .b = 1 }`，点在名子上）各答一次，句子与码都由 `d865_emit_missing_member` 这一处发（🔴 `D879`）。表达式位那一问：**记录完整**（含从 `struct_defs` 回填的那一形）而 `find_field` 查不到 ⇒ 硬错、`rc=1`、不落产物。修前这一问只由 `src/ir.rs` 的降级警告（`W1009`）答 ⇒ 假收非法程序 + 读不存在的字段按偏移 0 算。落点是**运算符 token**（`.` 退一格、`->` 退两格，实测 `A1` 1:49 / `A3` 1:50 / `A17` 1:58），不是成员名。不答的两侧：类型明确不是记录 ⇒ `E1140`/`E1142`（🟢 `D745`/🟢 `D753`）；成员在名册上 ⇒ 一句不交（过拒那一面 30 形量过） | `tests/fixtures/errors/e1009.c`（旧「降级成警告」那一格按实测撤掉）+ lib `d865_missing_member_of_a_complete_record_is_a_hard_error_at_the_operator` / `d865_record_side_and_neighbors_do_not_ask_this_question` / `d865_one_seat_one_code_and_one_copy_of_the_sentence` + integration `d865_missing_member_of_a_complete_record_matches_the_host_gcc_two_modes`（70 形 × 两档：35 问 / 6 邻居 / 29 反面） |
+| **E1160** | `‘struct S’/‘union U’/‘struct <anonymous>’ has no member named ‘X’` | 完整聚合体里没有那一枚成员 | **两位读者、一处发射位**：表达式位（`.`/`->`，成员名之前那枚运算符）与初值**指定位**（`{ .b = 1 }`，点在名子上）各答一次，句子与码都由 `d865_emit_missing_member` 这一处发（🔴 `D879`）。表达式位那一问：**记录完整**（含从 `struct_defs` 回填的那一形）而 `find_field` 查不到 ⇒ 硬错、`rc=1`、不落产物。修前这一问只由 `src/ir/mod.rs` 的降级警告（`W1009`）答 ⇒ 假收非法程序 + 读不存在的字段按偏移 0 算。落点是**运算符 token**（`.` 退一格、`->` 退两格，实测 `A1` 1:49 / `A3` 1:50 / `A17` 1:58），不是成员名。不答的两侧：类型明确不是记录 ⇒ `E1140`/`E1142`（🟢 `D745`/🟢 `D753`）；成员在名册上 ⇒ 一句不交（过拒那一面 30 形量过） | `tests/fixtures/errors/e1009.c`（旧「降级成警告」那一格按实测撤掉）+ lib `d865_missing_member_of_a_complete_record_is_a_hard_error_at_the_operator` / `d865_record_side_and_neighbors_do_not_ask_this_question` / `d865_one_seat_one_code_and_one_copy_of_the_sentence` + integration `d865_missing_member_of_a_complete_record_matches_the_host_gcc_two_modes`（70 形 × 两档：35 问 / 6 邻居 / 29 反面） |
 | （同一枚 `E1160` 的第二位读者）| 初值指定位那一问：座位在**声明完成之后**（`parse_decl` 一枚外壳读者 + 复合字面量两臂各一枚），按目标类型把 designator 链走下去 ⇒ 记录有名册而名子不在其上 ⇒ 硬错、点在**名子**上（实测 `E1` 1:38、`E4` 1:66、`E31` 1:48）。匿名成员逐层摊平（`E24`/`E32` 收）、`[n] = { … }` 照走、链只问最后一枚、同一枚名子去重。不答的两侧：名册查不了（只有 tag）⇒ 🔴 `D872` | lib `d879_missing_member_at_a_designated_initializer_is_a_hard_error_at_the_name`（14 形）/ `d879_legit_designators_and_neighbor_questions_do_not_ask_this_question`（14 形本座零句）/ `d879_one_seat_one_emitter_and_the_roster_is_read_from_the_declaration_itself` + integration `d879_missing_member_at_a_designator_matches_the_host_gcc_two_modes`（18 形 × 两档） |
 | **E1162** | `array index in non-array initializer` | 下标指定位（`[n]`/`[a ... b]`）打在**不是数组**的那一格上（记录、union、标量、指针都是） | 与 🟢 `D879`/🔴 `D884` 同一座位（初值指定位那一条走查）、**另一枚判据、另一枚码、另一句抄本**。落点是**出错那一步的下标表达式自己**那一枚 token（实测 `F1` `[0]`⇒1:38 是 `0` 而非那枚 `[` 的 1:37、`F24` `[0 ... 1]`⇒1:38 是左端点、`F25` `.a[0]`⇒1:40 不是整枚指定位起手的 `.`）；一枚初值项只一句、逐枚各一句（`F22` 1:38 + 1:47）；链第一步错即停（`F8` `[0].a` 只交这一句）。走错之后值那一侧的花括号照旧走，改用 `d879_fall` 那一格（实测 `F29`/`F34`）。伴句 `(near initialization for …)`（⚪ `D856`）与 `excess elements`（⚪ `D776`）不在本座 | lib `d883_array_index_designator_on_a_non_array_slot_asks_at_the_index_expression`（16 形整串钉）/ `d883_d884_the_fall_walks_the_value_side_and_legit_designators_stay_silent`（正七形 + 反十形按码零句 + `F44` 按码两句）/ `d883_d884_one_emitter_two_codes_and_the_fall_has_one_reader_per_arm` + integration `d883_d884_designator_mismatch_sentences_match_the_host_gcc_two_modes`（50 形 × 两档） |
 | **E1163** | `field name not in record or union initializer` | 名子指定位（`.x`）一路点下去吃的那一格**不是记录** | 同一座位第三问：与 🟢 `D745`（表达式位 `request for member ‘b’ in something not a structure or union`）**同判据不同位**，与 🟢 `D879`（名册里没有那一枚）也不同句。落点是**整枚指定位的起手 token**（`F9` `.a.b`⇒1:37 第一个 `.`、`F11` `.s.a.b`⇒1:63、`F19` `[0].x`⇒1:19 是那枚 `[`、里侧花括号那一枚落在里侧自己的 `.`：`F10`⇒1:44）⇒ 起手 = 链上第一枚成分的首 token 往前退**一**格（退两格就全体偏左，实测过）。走错之后同样按 `d879_fall` 往值那一侧走（`F32`/`F38`/`F42`）；名册是空的（只有 tag）⇒ 不走（`F39` 的里侧 `[0]` 不问，那一族是 ⚪ `D889` 的 `extra brace group`） | 与 `E1162` 同一本 `d884_field_designator_on_a_non_record_slot_asks_at_the_designator_start`（九形整串钉）+ 同上一条的正反面两本 + integration 同一百次比对 |
@@ -370,7 +370,7 @@ IR/Parser 降级警告 `W1000`–`W1015` 详见 第 3 节 末尾表格。
 
 ## 9. CLI 非编号错误
 
-`src/cli.rs` 中 `CliError`，格式固定为：
+`src/session/cli/` 中 `CliError`，格式固定为：
 
 ```text
 dcc: error: <message>

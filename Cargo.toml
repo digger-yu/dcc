@@ -46,7 +46,7 @@ path = "src/main.rs"
 
 [[bin]]
 name = "fixdep"
-path = "src/fixdep.rs"
+path = "src/tools/fixdep.rs"
 
 [workspace]
 default-members = ["."]

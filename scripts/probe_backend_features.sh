@@ -85,7 +85,7 @@ cleanup() { [ "$KEEP_WORK" = 1 ] || rm -rf "$WORK"; }
 trap cleanup EXIT
 [ "$KEEP_WORK" = 1 ] && echo "workdir=$WORK" >&2
 
-# 1. 架构清单：从 src/cli.rs 单一来源推导，不再抄第二份表
+# 1. 架构清单：从 src/session/cli/config.rs 单一来源推导，不再抄第二份表
 # Arch::ALL 是枚举全集，Arch::has_backend() 是开关，二者都在 cli.rs。
 # 以前脚本自己写死一份 triple 表，新增后端时探针不会覆盖它却仍然 exit 0。
 arch_all_variants() {
@@ -93,7 +93,7 @@ arch_all_variants() {
         /pub const ALL: \[Arch;/ { inall = 1; next }
         inall && /\];/ { exit }
         inall { gsub(/[^A-Za-z0-9_]/, "", $0); sub(/^Arch/, "", $0); if ($0 != "") print $0 }
-    ' src/cli.rs
+    ' "$REPO_ROOT/src/session/cli/config.rs"
 }
 # has_backend() 里返回 false 的变体 = 未注册后端
 arch_disabled_variants() {
@@ -101,7 +101,7 @@ arch_disabled_variants() {
         /pub fn has_backend\(self\) -> bool \{/ { inf = 1; next }
         inf && /^    \}/ { exit }
         inf && /=> false/ { for (i = 1; i <= NF; i++) if ($i ~ /^Arch::/) { t = $i; gsub(/[^A-Za-z0-9_]/, "", t); sub(/^Arch/, "", t); print t } }
-    ' src/cli.rs
+    ' "$REPO_ROOT/src/session/cli/config.rs"
 }
 
 map_triple() {
@@ -121,7 +121,7 @@ map_triple() {
 
 ALL_VARIANTS="$(arch_all_variants)"
 DISABLED_VARIANTS="$(arch_disabled_variants | sort -u)"
-[ -n "$ALL_VARIANTS" ] || die2 "无法从 src/cli.rs 解析 Arch::ALL"
+[ -n "$ALL_VARIANTS" ] || die2 "无法从 src/session/cli/config.rs 解析 Arch::ALL"
 
 ENABLED_LIST=""
 for v in $ALL_VARIANTS; do

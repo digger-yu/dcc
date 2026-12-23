@@ -27,7 +27,7 @@ export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 #   因此默认覆盖 `-c|-S`(= -O0) 与 `-O2 -c`；需要 -O3 时用 --with-o3 显式加。
 #
 # ✅ 链接模式（不带 -c）由 --with-link 显式覆盖，默认不跑：
-#   这条性质曾不可复现的根因是 `src/driver.rs::run_with_host_link` 把临时 .o 命名为
+#   这条性质曾不可复现的根因是 `src/session/driver/::run_with_host_link` 把临时 .o 命名为
 #   `dcc-hostlink-<pid>-<src>.o`，宿主 ld 会按 basename 登记一个 STT_FILE 符号送进
 #   .symtab/.strtab ⇒ 每次编译 PID 不同 ⇒ 字节不同（-O0 也一样抖，与优化档无关）。
 #   现在 PID 只留在**目录**部分（实测 `readelf -sW` 里 ld 只登 basename），产物确定。

@@ -1128,7 +1128,7 @@ mod tests {
         assert!(const_fold("__builtin_va_start").is_none(), "D3: 变参/非折叠条目不许有折叠种类");
         assert!(const_fold("__builtin_strlen").is_none(), "D3: 表里没有的名字不许折叠");
 
-        let cfe = include_str!("../const_eval.rs");
+        let cfe = crate::const_eval::CONST_EVAL_SOURCE;
         let code = cfe.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(cfe);
         assert_eq!(
             code.matches(concat!("\"", "__builtin_")).count(),
@@ -1149,7 +1149,7 @@ mod tests {
         // C **前端**同样不再按名字列算术: 旧这里有 abs / bswap / popcount 三段字面量名单，
         // 其中 `__builtin_bswap16` 把 16 位的量交给 `u64::swap_bytes` ⇒ 实测交出
         // `0x3412_0000_0000_0000` 而 g++ 是 `13330`（静默错值）。
-        let parser = include_str!("../parser.rs");
+        let parser = crate::parser::PARSER_SOURCE;
         let pcode = parser.split("\n#[cfg(test)]").next().unwrap_or(parser);
         // 前端不许留任何折叠**算术** —— 宽度算错就是静默错值，实测 `__builtin_bswap16 (0x1234)`
         // 交出 `0x3412_0000_0000_0000` 而 g++ 是 `13330`。

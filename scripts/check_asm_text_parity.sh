@@ -75,7 +75,7 @@ fi
 shopt -u nullglob
 
 # triple → <triple>-as 命令名; host 归一成 "as".
-# 与 src/driver.rs::assembler_cmd_name 保持一致 —— 若二者漂移, 本门禁就
+# 与 src/session/driver/::assembler_cmd_name 保持一致 —— 若二者漂移, 本门禁就
 # 守不住这条串接.
 assembler_for() { # $1=triple
     case "$1" in
