@@ -26,7 +26,7 @@ git diff --stat docs/reference/test_coverage.md       # 只有生成区出现在
 > **生成器当前红灯（2026-12-02）**：`STRUCT-HELPER` —— `tests/integration/opt_inline_matrix.rs`
 > 定义了 `m37_nm` / `m37_disasm` / `m37_defined` / `m37_calls` / `m37_check` / `m37_admission` /
 > `m37_runs_like` 七个非测试 `fn`，违反「主题子文件只放 `#[test] fn`」的契约，脚本因此
-> `exit 1` 且不重写文档。修复方向：把这些助手移进 `tests/common/harness/`，再重跑生成器；
+> `exit 1` 且不重写文档。修复方向：把这些助手移进 `tests/harness/`，再重跑生成器；
 > 在此之前生成区是**旧快照**，已手工删除一条指向不存在测试的 `m16_c_input_hard_errors_*` 行。
 
 ## 索引的维护契约
@@ -37,7 +37,7 @@ git diff --stat docs/reference/test_coverage.md       # 只有生成区出现在
 
 | 标签 | 断言 | 破了会怎样 |
 |------|------|------------|
-| `STRUCT-INCLUDE` | `grep -c 'include!("' tests/integration.rs` == `ls tests/integration/*.rs \| wc -l` | 新主题子文件没挂进壳 → 它的用例根本不参与编译，索引却可能照抄旧行数 |
+| `STRUCT-INCLUDE` | `grep -c 'include!("' tests/integration/main.rs` == `ls tests/integration/*.rs \| wc -l` | 新主题子文件没挂进壳 → 它的用例根本不参与编译，索引却可能照抄旧行数 |
 | `STRUCT-USE` | 主题子文件内不出现 `^use ` / `^mod `；壳内 `#[test]` 数为 0 | 子文件各写一遍导入 → glob 重名歧义（第 5.2 节 规则 2） |
 | `STRUCT-HELPER` | 主题子文件的 `^fn` 数 == `#[test]` 数 | 助手函数滞留在主题文件里（第 6.2 节 要求进 harness） |
 | `STRUCT-DANGLE` | 每个 `#[test]` 之后紧跟的是 `^fn` | 属性还在、函数没了 → 用例被静默吃掉 |
@@ -45,7 +45,7 @@ git diff --stat docs/reference/test_coverage.md       # 只有生成区出现在
 | `FIXTURE-MISSING` | 静态可解析的 `include_str!` / `.join` / 字面量引用在 `tests/fixtures/` 下真的存在 | 夹具改名或删目录后索引继续声称覆盖 |
 | `JAC-UNMAPPED` | harness 的每个 `pub(crate) fn`、顶层 target 的每个本地助手都在脚本头部的判据表里登记 | 新助手没人定义它算哪类验收，就会被默认算成"已覆盖" |
 | `JAC-UNINFERABLE` | 每个测试函数体至少能推出一个判据（有已登记助手，或有 `Command::new` / `assert*` / `.expect(` 痕迹） | 空壳测试（`#[test] fn x() {}`）永远绿，是典型的假绿 |
-| `ABI-CITE-STALE` / `ABI-GROUP-DRIFT` | 本文「C++ ABI 五主题」小节引用的行号与 `tests/fixtures/cpp_abi_*` 目录集合，与 `tests/cpp_abi_gcc_cross_check.rs` 的代码真值逐条一致 | 手工小节的行号/组名过时 |
+| `ABI-CITE-STALE` / `ABI-GROUP-DRIFT` | 本文「C++ ABI 五主题」小节引用的行号与 `tests/fixtures/cpp_abi_*` 目录集合，与 `tests/targets/cpp_abi_gcc_cross_check.rs` 的代码真值逐条一致 | 手工小节的行号/组名过时 |
 | `WRITE-MISMATCH` | 待落盘文档的生成区行数 == 本次抽取行数，且标记之外的人工校订内容逐字节不变 | 生成器越界改写人工内容 |
 
 新增一个测试函数不需要改本文任何表格：它会在下一次生成时自动出现在生成区。
@@ -55,7 +55,7 @@ git diff --stat docs/reference/test_coverage.md       # 只有生成区出现在
 
 ## 主题划分口径
 
-`tests/integration.rs` 是唯一承载 1376 个语言/后端用例的 cargo target，它本身
+`tests/integration/main.rs` 是唯一承载 1376 个语言/后端用例的 cargo target，它本身
 只有壳声明（`use` + `#[path] mod harness;` + 24 行 `include!`），用例按主题
 位于 `tests/integration/*.rs`。主题文件**不是**独立 target，它们是文本级粘贴，
 所以同一个 crate 里共享 `harness::*`。文件顺序与职责以壳里的 `include!` 列表为准：
@@ -87,30 +87,30 @@ git diff --stat docs/reference/test_coverage.md       # 只有生成区出现在
 | `parallel_rodata.rs` | 并行发射下的 `.rodata` 内部化：与串行发射产出逐字节相同的 `.o` |
 | `dwarf_gdb.rs` | `-g` 产物的调试器实读：`DW_OP_regN` 与 `DW_OP_fbreg` 两条路线的反向对照 |
 
-顶层 target 另有 8 个（`tests/*.rs`）：`integration.rs`（壳，0 个测试）、
-`errors.rs`（诊断快照，夹具在 `fixtures/errors/`，含 `eNNNN.c` 与 `*.stderr.snap`）、
-`disasm_snapshot.rs`（x86_64 反汇编文本快照，独立 oracle，只依赖 dcc 二进制与主机 objdump）、
-`g10_snapshot_baseline.rs`（`.text` 逐字节 sha256 基线，夹具在 `fixtures/g10_*.sha256`）、
-`profile.rs`（PGO / AutoFDO / LBR / MemProf / offload 的 CLI 与模块行为）、
-`perf_regression.rs`（复杂度与挂起护栏）、`reproducibility.rs`（逐字节可重现）、
-`cpp_abi_gcc_cross_check.rs`（目录发现型 GCC 差分，见下一节，需要独立 CLI 过滤所以保持独立 target）。
+顶层 target 另有 8 个（`tests/targets/*.rs` + `tests/integration/main.rs`）：`tests/integration/main.rs`（壳，0 个测试）、
+`tests/targets/errors.rs`（诊断快照，夹具在 `fixtures/errors/`，含 `eNNNN.c` 与 `*.stderr.snap`）、
+`tests/targets/disasm_snapshot.rs`（x86_64 反汇编文本快照，独立 oracle，只依赖 dcc 二进制与主机 objdump）、
+`tests/targets/g10_snapshot_baseline.rs`（`.text` 逐字节 sha256 基线，夹具在 `fixtures/g10_*.sha256`）、
+`tests/targets/profile.rs`（PGO / AutoFDO / LBR / MemProf / offload 的 CLI 与模块行为）、
+`tests/targets/perf_regression.rs`（复杂度与挂起护栏）、`tests/targets/reproducibility.rs`（逐字节可重现）、
+`tests/targets/cpp_abi_gcc_cross_check.rs`（目录发现型 GCC 差分，见下一节，需要独立 CLI 过滤所以保持独立 target）。
 生成区把它们和主题文件放在同一张表里，第一列写全路径以便区分。
 
-`tests/common/harness.rs` 与其子模块 `harness/{elf,cpp_frontend,driver_cli,probe}.rs`
+`tests/harness/mod.rs` 与其子模块 `harness/{elf,cpp_frontend,driver_cli,probe}.rs`
 是判据的唯一真值来源：生成器从这些文件里读出助手名单，再按脚本头部的
 映射表把每个测试函数体里出现的助手折算成判据。
 
 ## C++ ABI 五主题（GCC 差分夹具族）
 
 这一族不由 `tests/integration/*.rs` 承载，而是独立 target
-`tests/cpp_abi_gcc_cross_check.rs`：夹具自己把观察值 `printf` 出来，
+`tests/targets/cpp_abi_gcc_cross_check.rs`：夹具自己把观察值 `printf` 出来，
 g++ 原生构建运行得到的**退出码 + stdout** 与 dcc 产物（`dcc -c` → 宿主 `g++` 链接）
 逐行相等才算通过；只看退出码会放过"算错了但没触发断言"的情况。
 主机没有 g++ 时整组打印跳过说明后 `return`（不误报失败）。
 
 > 小节标题沿用历史的「五主题」叫法，实际主题族已增到 7 个目录（下表逐项列出）；
 > 「判据」列只点出该族代表性形态，逐条清单以 `tests/fixtures/` 磁盘为准。
-下表全部行号为 `tests/cpp_abi_gcc_cross_check.rs` 的实测位置（生成器会用
+下表全部行号为 `tests/targets/cpp_abi_gcc_cross_check.rs` 的实测位置（生成器会用
 `ABI-CITE-STALE` 校验这些引用是否仍然指到对应的 `fn` 定义行与 `check_group()` 调用行）：
 
 | 主题 | fixture 目录 | 驱动函数（定义行）→ `check_group()` 调用点 | 夹具数 | 判据 |
@@ -145,7 +145,7 @@ g++ 原生构建运行得到的**退出码 + stdout** 与 dcc 产物（`dcc -c` 
 
 1. 建目录 `tests/fixtures/cpp_abi_<主题>/` 并放入至少一条自报观察值的 `.cpp` 夹具
    （`check_group()` 对空目录断言失败，见 `:171`）。
-2. 在 `tests/cpp_abi_gcc_cross_check.rs` 里写 `#[test] fn cpp_abi_<主题>_group()`
+2. 在 `tests/targets/cpp_abi_gcc_cross_check.rs` 里写 `#[test] fn cpp_abi_<主题>_group()`
    并让它调用 `check_group("cpp_abi_<主题>")`，同时把同一个组名加进
    `cpp_abi_groups_are_all_covered` 的 `COVERED` 常量。两步缺一不可：
    少了 ① 组不会被交叉验证，少了 ② 元测试红。
@@ -204,7 +204,7 @@ fixture 列的记录约定：`(inline)` = 源码在函数体内联构造、没�
 | `fixtures/cpp/g11_template_templates.cpp` 被模板主题驱动 | 文件在磁盘上，但 `tests/` 全树没有任何引用 | 未引用夹具；`check.sh` 的 `UNREFERENCED` 会红，需按 第 7.4 节-A 判定（补 test 或归档） |
 | 同上，`fixtures/cpp/enhanced_sfinae.cpp` | 同样零引用 | 同上 |
 | `fixtures/c_xfail/` 有 2 件 | 只有 `ld_global_read.c` 一条夹具（外加 `README.md`）；`flag_clobber_frame.c` 只在 `c_asm.rs:1534` 的注释里被当作历史提及 | xfail 面比声称的小一半 |
-| 10 个 C++ 专项顶层 target 文件（`cpp_hir_legacy_correspondence.rs`、`driver_cxx_native_cli_contract.rs`、`legacy_strip_not_in_main_path.rs`、`test_g12_variadic_templates.rs`） | 顶层 `tests/*.rs` 只有 8 个；那 4 个文件的 22 个用例已并入主题文件：8 个 G12 + 4 个 `cpp_cxx_native_*` + 1 个 `cpp_strip_keywords_all_removed` → `cpp_lang.rs`，6 个 HIR/legacy 对应关系 + `help_documents_the_cxx_native_switch` + `off_forces_legacy_with_visible_decision_and_summary` + `strip_cpp_keywords_is_not_exported_in_default_build` → `cpp_runtime.rs` | 索引按真值给出落点；按主题文件过滤即可定位 |
+| 10 个 C++ 专项顶层 target 文件（`cpp_hir_legacy_correspondence.rs`、`driver_cxx_native_cli_contract.rs`、`legacy_strip_not_in_main_path.rs`、`test_g12_variadic_templates.rs`） | 顶层独立 target（`tests/targets/*.rs` + 集成壳）只有 8 个；那 4 个文件的 22 个用例已并入主题文件：8 个 G12 + 4 个 `cpp_cxx_native_*` + 1 个 `cpp_strip_keywords_all_removed` → `cpp_lang.rs`，6 个 HIR/legacy 对应关系 + `help_documents_the_cxx_native_switch` + `off_forces_legacy_with_visible_decision_and_summary` + `strip_cpp_keywords_is_not_exported_in_default_build` → `cpp_runtime.rs` | 索引按真值给出落点；按主题文件过滤即可定位 |
 | `tests/integration/{asm_lang,c_lang,cpp_lang}.rs` 里的骨架文件曾长期不被 `include!` | 24 个主题文件全部挂在壳上，`^fn` 数与 `#[test]` 数逐文件相等（生成区"逐文件用例数"表就是证据） | 结构守恒由 `STRUCT-*` / `COUNT-*` 校验持续把关 |
 
 <!-- BEGIN GENERATED -->
@@ -217,7 +217,7 @@ fixture 列的记录约定：`(inline)` = 源码在函数体内联构造、没�
 |------|--------|
 | 主题子文件（`tests/integration/*.rs`） | 34 |
 | 主题子文件里的 `#[test]` | 1971 |
-| 顶层 target（`tests/*.rs`，含壳） | 8 |
+| 顶层 target（`tests/targets/*.rs` + 壳） | 8 |
 | 顶层 target 里的 `#[test]`（不含主题） | 103 |
 | 索引数据行合计 | 2074 |
 
@@ -294,13 +294,13 @@ fixture 列的记录约定：`(inline)` = 源码在函数体内联构造、没�
 | integration/public_api.rs | 1 | yes |
 | integration/cpp_symbols.rs | 2 | yes |
 | integration/tool_contracts.rs | 5 | yes |
-| cpp_abi_gcc_cross_check.rs | 9 | yes |
-| disasm_snapshot.rs | 1 | yes |
-| errors.rs | 26 | yes |
-| g10_snapshot_baseline.rs | 1 | yes |
-| perf_regression.rs | 4 | yes |
-| profile.rs | 53 | yes |
-| reproducibility.rs | 9 | yes |
+| targets/cpp_abi_gcc_cross_check.rs | 9 | yes |
+| targets/disasm_snapshot.rs | 1 | yes |
+| targets/errors.rs | 26 | yes |
+| targets/g10_snapshot_baseline.rs | 1 | yes |
+| targets/perf_regression.rs | 4 | yes |
+| targets/profile.rs | 53 | yes |
+| targets/reproducibility.rs | 9 | yes |
 
 ## 全量索引
 
@@ -2286,107 +2286,107 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/tool_contracts.rs` | `stale_binary_with_skip_build_hard_errors` | (inline) | run | T0 · cfg(unix) |
 | `tests/integration/tool_contracts.rs` | `fresh_binary_with_skip_build_does_not_error` | (inline) | run | T0 · cfg(unix) |
 | `tests/integration/tool_contracts.rs` | `components_can_be_narrowed` | (inline) | run | T0 · cfg(unix) |
-| `tests/cpp_abi_gcc_cross_check.rs` | `cpp_abi_virtual_group` | \`fixtures/cpp_abi_virtual\` | cross-check | T0 · file-cfg(unix) |
-| `tests/cpp_abi_gcc_cross_check.rs` | `cpp_abi_lifecycle_group` | \`fixtures/cpp_abi_lifecycle\` | cross-check | T0 · file-cfg(unix) |
-| `tests/cpp_abi_gcc_cross_check.rs` | `cpp_abi_overload_group` | \`fixtures/cpp_abi_overload\` | cross-check | T0 · file-cfg(unix) |
-| `tests/cpp_abi_gcc_cross_check.rs` | `cpp_abi_rtti_group` | \`fixtures/cpp_abi_rtti\` | cross-check | T0 · file-cfg(unix) |
-| `tests/cpp_abi_gcc_cross_check.rs` | `cpp_abi_eh_group` | \`fixtures/cpp_abi_eh\` | cross-check | T0 · file-cfg(unix) |
-| `tests/cpp_abi_gcc_cross_check.rs` | `cpp_abi_template_group` | \`fixtures/cpp_abi_template\` | cross-check | T0 · file-cfg(unix) |
-| `tests/cpp_abi_gcc_cross_check.rs` | `cpp_abi_c_style_decls_group` | \`fixtures/cpp_abi_c_style_decls\` | cross-check | T0 · file-cfg(unix) |
-| `tests/cpp_abi_gcc_cross_check.rs` | `cpp_abi_groups_are_all_covered` | \`fixtures/cpp_abi_virtual\` \`fixtures/cpp_abi_lifecycle\` \`fixtures/cpp_abi_overload\` `+4 more` | compile | T0 · file-cfg(unix) |
-| `tests/cpp_abi_gcc_cross_check.rs` | `cpp_abi_fixtures_are_standard_cxx` | (inline) | cross-check | T0 · file-cfg(unix) |
-| `tests/disasm_snapshot.rs` | `snapshot_cases_all_pass` | (inline) | compile | T0 |
-| `tests/errors.rs` | `diagnostic_error_snapshots` | (inline) | compile | T0 |
-| `tests/errors.rs` | `e0100_no_input_file_cli` | (inline) | compile | T0 |
-| `tests/errors.rs` | `e0100_cannot_read_file` | (inline) | compile | T0 |
-| `tests/errors.rs` | `w0001_implicit_int_error_snapshot` | \`fixtures/errors/w0001.c\` | compile | T0 |
-| `tests/errors.rs` | `w0004_asm_goto_missing_label_warning_snapshot` | \`fixtures/errors/w0004.c\` | compile | T0 |
-| `tests/errors.rs` | `w0501_implicit_fallthrough_warning_snapshot` | \`fixtures/errors/w0501.c\` | compile | T0 |
-| `tests/errors.rs` | `w0501_cpp_implicit_fallthrough_warning_snapshot` | \`fixtures/errors/w0501_cpp.cpp\` | compile | T0 |
-| `tests/errors.rs` | `e0205_unreadable_include_snapshot` | \`fixtures/errors/e0205.c\` | compile | T0 · cfg(unix) |
-| `tests/errors.rs` | `e0209_force_include_unreadable_snapshot` | \`fixtures/errors/e0209.c\` | compile | T0 · cfg(unix) |
-| `tests/errors.rs` | `e0208_invalid_utf8_snapshot` | (inline) | compile | T0 |
-| `tests/errors.rs` | `diagnostic_format_locked_snapshot` | \`fixtures/errors/e0004.c\` | compile | T0 |
-| `tests/errors.rs` | `diagnostic_format_version_is_current` | (inline) | compile | T0 |
-| `tests/errors.rs` | `all_snapshots_match_locked_schema` | (inline) | compile | T0 |
-| `tests/errors.rs` | `cases_have_matching_fixtures_and_snapshots` | (inline) | compile | T0 |
-| `tests/errors.rs` | `cli_multiple_sources_error` | (inline) | compile | T0 |
-| `tests/errors.rs` | `cli_relocatable_accepts_source_inputs` | \`fixtures/errors/e0004.c\` | compile | T0 |
-| `tests/errors.rs` | `diagnostic_format_has_location_and_caret` | \`fixtures/errors/e0004.c\` | compile | T0 |
-| `tests/errors.rs` | `diag_color_never_strips_ansi` | \`fixtures/errors/e0004.c\` | compile | T0 |
-| `tests/errors.rs` | `diag_color_always_emits_ansi` | \`fixtures/errors/e0004.c\` | compile | T0 |
-| `tests/errors.rs` | `diag_color_rejects_unknown_value` | \`fixtures/errors/e0004.c\` | compile | T0 |
-| `tests/errors.rs` | `diag_format_clang_strips_brackets` | \`fixtures/errors/e0004.c\` | compile | T0 |
-| `tests/errors.rs` | `diag_format_msvc_uses_file_line_col` | \`fixtures/errors/e0004.c\` | compile | T0 |
-| `tests/errors.rs` | `diag_format_vi_is_single_line` | \`fixtures/errors/e0004.c\` | compile | T0 |
-| `tests/errors.rs` | `diag_format_sarif_emits_json` | \`fixtures/errors/e0004.c\` | compile | T0 |
-| `tests/errors.rs` | `diag_format_rejects_unknown_value` | \`fixtures/errors/e0004.c\` | compile | T0 |
-| `tests/errors.rs` | `diag_template_tree_runs_without_panic` | \`fixtures/errors/e0004.c\` | compile | T0 |
-| `tests/g10_snapshot_baseline.rs` | `g10_snapshot_text_sha256` | (inline) | compile | T0 |
-| `tests/perf_regression.rs` | `perf_extern_decl_scaling` | (inline) | compile | T0 |
-| `tests/perf_regression.rs` | `perf_function_param_scaling` | (inline) | compile | T0 |
-| `tests/perf_regression.rs` | `perf_large_frame_compiles` | (inline) | compile | T0 |
-| `tests/perf_regression.rs` | `perf_deep_declaration_no_stack_overflow` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_profile_generate_is_accepted` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_profile_use_missing_path_rejects` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_emit_asm_still_works_with_profile` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_test_coverage_accepted` | (inline) | compile | T0 |
-| `tests/profile.rs` | `gcov_end_to_end_counter_gate` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_autofdo_text_profile_accepted` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_autofdo_binary_profile_accepted` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_autofdo_missing_path_rejects` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_lbr_profile_text_accepted` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_lbr_profile_missing_path_rejects` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_memprof_use_binary_accepted` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_memprof_use_missing_path_rejects` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_topdown_with_pgo_accepted` | (inline) | compile | T0 |
-| `tests/profile.rs` | `autofdo_weight_influences_section_layout` | (inline) | compile | T0 |
-| `tests/profile.rs` | `lbr_weight_influences_section_layout` | (inline) | compile | T0 |
-| `tests/profile.rs` | `memprof_weight_influences_section_layout` | (inline) | compile | T0 |
-| `tests/profile.rs` | `topdown_metrics_with_optimization` | (inline) | compile | T0 |
-| `tests/profile.rs` | `offload_driver_link_nvcc_missing_generates_host_flags` | (inline) | compile | T0 |
-| `tests/profile.rs` | `offload_driver_link_rocm_search_dirs` | (inline) | compile | T0 |
-| `tests/profile.rs` | `offload_driver_link_host_flags_include_rpath` | (inline) | compile | T0 |
-| `tests/profile.rs` | `offload_driver_link_device_link_commands` | (inline) | compile | T0 |
-| `tests/profile.rs` | `offload_driver_link_diagnostics_on_missing_runtime` | (inline) | compile | T0 |
-| `tests/profile.rs` | `offload_driver_link_render_script` | (inline) | compile | T0 |
-| `tests/profile.rs` | `offload_compile_without_nvcc_succeeds` | (inline) | compile | T0 |
-| `tests/profile.rs` | `offload_runtime_kernel_launch_returns_not_available_without_driver` | (inline) | compile | T0 |
-| `tests/profile.rs` | `offload_runtime_rocm_probe_returns_not_available_without_driver` | (inline) | compile | T0 |
-| `tests/profile.rs` | `offload_cuda_probe_returns_not_available_without_driver` | (inline) | compile | T0 |
-| `tests/profile.rs` | `offload_runtime_launch_without_device_code_fails_fast` | (inline) | compile | T0 |
-| `tests/profile.rs` | `offload_runtime_kernel_not_found_returns_correct_error` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_record_profile_rejects_missing_path` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_fopenmp_accepted` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_fopenmp_targets_accepted` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_fcuda_and_fhip_accepted` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_fmemprof_accepted` | (inline) | compile | T0 |
-| `tests/profile.rs` | `memprof_runtime_end_to_end_gate` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_topdownmetrics_accepted` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_lbr_profile_rejects_missing` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_fopenmp_eq_variants_parsed` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_fopenmp_targets_forms_parsed` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_fopenmp_targets_bad_triple_rejects_with_value` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_offload_arch_forms_parsed` | (inline) | compile | T0 |
-| `tests/profile.rs` | `cli_offload_arch_bad_value_rejects_with_value` | (inline) | compile | T0 |
-| `tests/profile.rs` | `offload_openmp_emits_section_with_pragma_locations` | \`fixtures/c/offload_omp.c\` | compile | T0 |
-| `tests/profile.rs` | `offload_cuda_emits_section_with_func_locations` | \`fixtures/c/offload_cuda.c\` | compile | T0 |
-| `tests/profile.rs` | `offload_arch_recorded_in_entry` | \`fixtures/c/offload_cuda.c\` | compile | T0 |
-| `tests/profile.rs` | `offload_cuda_requires_flag_with_precise_location` | \`fixtures/c/offload_cuda.c\` | compile | T0 |
-| `tests/profile.rs` | `offload_global_host_mixed_rejects_with_location` | (inline) | compile | T0 |
-| `tests/profile.rs` | `offload_hip_emits_section_with_amd_triple` | \`fixtures/c/offload_cuda.c\` | compile | T0 |
-| `tests/profile.rs` | `pgo_profile_values_generates_runtime_histogram_gate` | (inline) | compile | T0 |
-| `tests/profile.rs` | `pgo_end_to_end_profraw_merge_profdata_use_gate` | (inline) | compile | T0 |
-| `tests/profile.rs` | `offload_device_codegen_pipeline_verbose_output` | \`fixtures/c/offload_cuda.c\` | compile | T0 |
-| `tests/profile.rs` | `offload_device_codegen_unsupported_triple_error` | (inline) | compile | T0 |
-| `tests/profile.rs` | `profile_values_standalone_compilation` | (inline) | compile | T0 |
-| `tests/reproducibility.rs` | `o2_object_is_byte_reproducible` | (inline) | compile | T0 |
-| `tests/reproducibility.rs` | `o3_object_is_byte_reproducible` | (inline) | compile | T0 |
-| `tests/reproducibility.rs` | `o2_assembly_is_byte_reproducible` | (inline) | compile | T0 |
-| `tests/reproducibility.rs` | `o2_with_debuginfo_is_byte_reproducible` | (inline) | compile | T0 |
-| `tests/reproducibility.rs` | `o0_and_o1_stay_byte_reproducible` | (inline) | compile | T0 |
-| `tests/reproducibility.rs` | `mir_inline_object_is_byte_reproducible` | (inline) | compile | T0 |
-| `tests/reproducibility.rs` | `linked_executable_is_byte_reproducible` | (inline) | compile | T0 |
-| `tests/reproducibility.rs` | `rebuild_block_uses_source_declaration_order` | (inline) | compile | T0 |
-| `tests/reproducibility.rs` | `parallel_codegen_preserves_program_level_facts` | \`fixtures/c/parallel_global_facts.c\` | compile | T0 |
+| `tests/targets/cpp_abi_gcc_cross_check.rs` | `cpp_abi_virtual_group` | \`fixtures/cpp_abi_virtual\` | cross-check | T0 · file-cfg(unix) |
+| `tests/targets/cpp_abi_gcc_cross_check.rs` | `cpp_abi_lifecycle_group` | \`fixtures/cpp_abi_lifecycle\` | cross-check | T0 · file-cfg(unix) |
+| `tests/targets/cpp_abi_gcc_cross_check.rs` | `cpp_abi_overload_group` | \`fixtures/cpp_abi_overload\` | cross-check | T0 · file-cfg(unix) |
+| `tests/targets/cpp_abi_gcc_cross_check.rs` | `cpp_abi_rtti_group` | \`fixtures/cpp_abi_rtti\` | cross-check | T0 · file-cfg(unix) |
+| `tests/targets/cpp_abi_gcc_cross_check.rs` | `cpp_abi_eh_group` | \`fixtures/cpp_abi_eh\` | cross-check | T0 · file-cfg(unix) |
+| `tests/targets/cpp_abi_gcc_cross_check.rs` | `cpp_abi_template_group` | \`fixtures/cpp_abi_template\` | cross-check | T0 · file-cfg(unix) |
+| `tests/targets/cpp_abi_gcc_cross_check.rs` | `cpp_abi_c_style_decls_group` | \`fixtures/cpp_abi_c_style_decls\` | cross-check | T0 · file-cfg(unix) |
+| `tests/targets/cpp_abi_gcc_cross_check.rs` | `cpp_abi_groups_are_all_covered` | \`fixtures/cpp_abi_virtual\` \`fixtures/cpp_abi_lifecycle\` \`fixtures/cpp_abi_overload\` `+4 more` | compile | T0 · file-cfg(unix) |
+| `tests/targets/cpp_abi_gcc_cross_check.rs` | `cpp_abi_fixtures_are_standard_cxx` | (inline) | cross-check | T0 · file-cfg(unix) |
+| `tests/targets/disasm_snapshot.rs` | `snapshot_cases_all_pass` | (inline) | compile | T0 |
+| `tests/targets/errors.rs` | `diagnostic_error_snapshots` | (inline) | compile | T0 |
+| `tests/targets/errors.rs` | `e0100_no_input_file_cli` | (inline) | compile | T0 |
+| `tests/targets/errors.rs` | `e0100_cannot_read_file` | (inline) | compile | T0 |
+| `tests/targets/errors.rs` | `w0001_implicit_int_error_snapshot` | \`fixtures/errors/w0001.c\` | compile | T0 |
+| `tests/targets/errors.rs` | `w0004_asm_goto_missing_label_warning_snapshot` | \`fixtures/errors/w0004.c\` | compile | T0 |
+| `tests/targets/errors.rs` | `w0501_implicit_fallthrough_warning_snapshot` | \`fixtures/errors/w0501.c\` | compile | T0 |
+| `tests/targets/errors.rs` | `w0501_cpp_implicit_fallthrough_warning_snapshot` | \`fixtures/errors/w0501_cpp.cpp\` | compile | T0 |
+| `tests/targets/errors.rs` | `e0205_unreadable_include_snapshot` | \`fixtures/errors/e0205.c\` | compile | T0 · cfg(unix) |
+| `tests/targets/errors.rs` | `e0209_force_include_unreadable_snapshot` | \`fixtures/errors/e0209.c\` | compile | T0 · cfg(unix) |
+| `tests/targets/errors.rs` | `e0208_invalid_utf8_snapshot` | (inline) | compile | T0 |
+| `tests/targets/errors.rs` | `diagnostic_format_locked_snapshot` | \`fixtures/errors/e0004.c\` | compile | T0 |
+| `tests/targets/errors.rs` | `diagnostic_format_version_is_current` | (inline) | compile | T0 |
+| `tests/targets/errors.rs` | `all_snapshots_match_locked_schema` | (inline) | compile | T0 |
+| `tests/targets/errors.rs` | `cases_have_matching_fixtures_and_snapshots` | (inline) | compile | T0 |
+| `tests/targets/errors.rs` | `cli_multiple_sources_error` | (inline) | compile | T0 |
+| `tests/targets/errors.rs` | `cli_relocatable_accepts_source_inputs` | \`fixtures/errors/e0004.c\` | compile | T0 |
+| `tests/targets/errors.rs` | `diagnostic_format_has_location_and_caret` | \`fixtures/errors/e0004.c\` | compile | T0 |
+| `tests/targets/errors.rs` | `diag_color_never_strips_ansi` | \`fixtures/errors/e0004.c\` | compile | T0 |
+| `tests/targets/errors.rs` | `diag_color_always_emits_ansi` | \`fixtures/errors/e0004.c\` | compile | T0 |
+| `tests/targets/errors.rs` | `diag_color_rejects_unknown_value` | \`fixtures/errors/e0004.c\` | compile | T0 |
+| `tests/targets/errors.rs` | `diag_format_clang_strips_brackets` | \`fixtures/errors/e0004.c\` | compile | T0 |
+| `tests/targets/errors.rs` | `diag_format_msvc_uses_file_line_col` | \`fixtures/errors/e0004.c\` | compile | T0 |
+| `tests/targets/errors.rs` | `diag_format_vi_is_single_line` | \`fixtures/errors/e0004.c\` | compile | T0 |
+| `tests/targets/errors.rs` | `diag_format_sarif_emits_json` | \`fixtures/errors/e0004.c\` | compile | T0 |
+| `tests/targets/errors.rs` | `diag_format_rejects_unknown_value` | \`fixtures/errors/e0004.c\` | compile | T0 |
+| `tests/targets/errors.rs` | `diag_template_tree_runs_without_panic` | \`fixtures/errors/e0004.c\` | compile | T0 |
+| `tests/targets/g10_snapshot_baseline.rs` | `g10_snapshot_text_sha256` | (inline) | compile | T0 |
+| `tests/targets/perf_regression.rs` | `perf_extern_decl_scaling` | (inline) | compile | T0 |
+| `tests/targets/perf_regression.rs` | `perf_function_param_scaling` | (inline) | compile | T0 |
+| `tests/targets/perf_regression.rs` | `perf_large_frame_compiles` | (inline) | compile | T0 |
+| `tests/targets/perf_regression.rs` | `perf_deep_declaration_no_stack_overflow` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_profile_generate_is_accepted` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_profile_use_missing_path_rejects` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_emit_asm_still_works_with_profile` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_test_coverage_accepted` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `gcov_end_to_end_counter_gate` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_autofdo_text_profile_accepted` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_autofdo_binary_profile_accepted` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_autofdo_missing_path_rejects` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_lbr_profile_text_accepted` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_lbr_profile_missing_path_rejects` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_memprof_use_binary_accepted` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_memprof_use_missing_path_rejects` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_topdown_with_pgo_accepted` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `autofdo_weight_influences_section_layout` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `lbr_weight_influences_section_layout` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `memprof_weight_influences_section_layout` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `topdown_metrics_with_optimization` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `offload_driver_link_nvcc_missing_generates_host_flags` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `offload_driver_link_rocm_search_dirs` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `offload_driver_link_host_flags_include_rpath` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `offload_driver_link_device_link_commands` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `offload_driver_link_diagnostics_on_missing_runtime` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `offload_driver_link_render_script` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `offload_compile_without_nvcc_succeeds` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `offload_runtime_kernel_launch_returns_not_available_without_driver` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `offload_runtime_rocm_probe_returns_not_available_without_driver` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `offload_cuda_probe_returns_not_available_without_driver` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `offload_runtime_launch_without_device_code_fails_fast` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `offload_runtime_kernel_not_found_returns_correct_error` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_record_profile_rejects_missing_path` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_fopenmp_accepted` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_fopenmp_targets_accepted` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_fcuda_and_fhip_accepted` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_fmemprof_accepted` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `memprof_runtime_end_to_end_gate` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_topdownmetrics_accepted` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_lbr_profile_rejects_missing` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_fopenmp_eq_variants_parsed` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_fopenmp_targets_forms_parsed` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_fopenmp_targets_bad_triple_rejects_with_value` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_offload_arch_forms_parsed` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `cli_offload_arch_bad_value_rejects_with_value` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `offload_openmp_emits_section_with_pragma_locations` | \`fixtures/c/offload_omp.c\` | compile | T0 |
+| `tests/targets/profile.rs` | `offload_cuda_emits_section_with_func_locations` | \`fixtures/c/offload_cuda.c\` | compile | T0 |
+| `tests/targets/profile.rs` | `offload_arch_recorded_in_entry` | \`fixtures/c/offload_cuda.c\` | compile | T0 |
+| `tests/targets/profile.rs` | `offload_cuda_requires_flag_with_precise_location` | \`fixtures/c/offload_cuda.c\` | compile | T0 |
+| `tests/targets/profile.rs` | `offload_global_host_mixed_rejects_with_location` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `offload_hip_emits_section_with_amd_triple` | \`fixtures/c/offload_cuda.c\` | compile | T0 |
+| `tests/targets/profile.rs` | `pgo_profile_values_generates_runtime_histogram_gate` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `pgo_end_to_end_profraw_merge_profdata_use_gate` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `offload_device_codegen_pipeline_verbose_output` | \`fixtures/c/offload_cuda.c\` | compile | T0 |
+| `tests/targets/profile.rs` | `offload_device_codegen_unsupported_triple_error` | (inline) | compile | T0 |
+| `tests/targets/profile.rs` | `profile_values_standalone_compilation` | (inline) | compile | T0 |
+| `tests/targets/reproducibility.rs` | `o2_object_is_byte_reproducible` | (inline) | compile | T0 |
+| `tests/targets/reproducibility.rs` | `o3_object_is_byte_reproducible` | (inline) | compile | T0 |
+| `tests/targets/reproducibility.rs` | `o2_assembly_is_byte_reproducible` | (inline) | compile | T0 |
+| `tests/targets/reproducibility.rs` | `o2_with_debuginfo_is_byte_reproducible` | (inline) | compile | T0 |
+| `tests/targets/reproducibility.rs` | `o0_and_o1_stay_byte_reproducible` | (inline) | compile | T0 |
+| `tests/targets/reproducibility.rs` | `mir_inline_object_is_byte_reproducible` | (inline) | compile | T0 |
+| `tests/targets/reproducibility.rs` | `linked_executable_is_byte_reproducible` | (inline) | compile | T0 |
+| `tests/targets/reproducibility.rs` | `rebuild_block_uses_source_declaration_order` | (inline) | compile | T0 |
+| `tests/targets/reproducibility.rs` | `parallel_codegen_preserves_program_level_facts` | \`fixtures/c/parallel_global_facts.c\` | compile | T0 |
 <!-- END GENERATED -->

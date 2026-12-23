@@ -37,7 +37,7 @@ extern void  _ZdlPv(void*);
  * D1088: 这一枚必须是**弱符号** (weak)。两处链接场景对它的要求相反:
  *   * dcc 自己链 xgcc: 走 `ld ... crt1.o crti.o ... crtn.o`, **不带** crtbegin.o
  *     ⇒ 这一枚是唯一的定义 ⇒ 必须是**真符号** (且有地址, 见上)。
- *   * 宿主 g++ 链 dcc 产物 (替身头交叉对照夹具 `tests/cpp_abi_gcc_cross_check.rs`
+ *   * 宿主 g++ 链 dcc 产物 (替身头交叉对照夹具 `tests/targets/cpp_abi_gcc_cross_check.rs`
  *     的链接行): g++ 的 crtbegin.o **自带**一枚强定义 ⇒ 两枚强定义撞车 ⇒
  *     `multiple definition of '__dso_handle'` ⇒ 整组 EH 夹具链接期假红
  *     (实测 `cpp_abi_eh_group` 六枚夹具全红, 与前端无关)。

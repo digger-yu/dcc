@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 
 /// x86_64 va_arg GP 寄存器路径 (1-5 变参全部在 GP 寄存器).
 /// 修复前 overflow 偏移多 8 字节, 5+ 变参会读到错误参数.

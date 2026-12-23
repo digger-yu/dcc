@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 //
 // Stage E: selective MIR-level inlining (opt-in: DCC_MIR=1 DCC_MIR_INLINE=1).
 //

@@ -1885,7 +1885,7 @@ impl<'a> Parser<'a> {
         // 修前每一轮循环都把**已解析的全部形参**重建成一张新表
         // (`ps.iter().filter_map(...).collect()`): n 枚形参 ⇒ n 次整表重建 ⇒
         // Θ(n²) 次 `String` 克隆。实测 10 万形参的函数 (`int f(int a0, …, int a99999)`)
-        // 编译 **30 分钟以上仍未结束** —— `tests/perf_regression.rs` 的
+        // 编译 **30 分钟以上仍未结束** —— `tests/targets/perf_regression.rs` 的
         // `perf_function_param_scaling` 因此长期红 (墙钟上限 60s, 缩放比上限 40)。
         // 对照组 `perf_extern_decl_scaling` (10 万个 `extern int gN;`) 绿 —— 那是
         // 10 万次**独立**声明, 每次 O(1), 不走本函数 ⇒ 退化只在这条路上。

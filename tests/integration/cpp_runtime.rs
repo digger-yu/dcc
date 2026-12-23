@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 
 /// C++ 前端: 简单 class + 构造函数 + 虚析构链路能 lowered, 且产物里 ctor 符号与
 /// **调用**真实存在；native 产物经宿主链接后的退出码与 g++ 原生一致。
@@ -1449,7 +1449,7 @@ fn cpp_global_agg_static_init_dtable_run() {
 //
 // 原 `tests/cpp_hir_legacy_correspondence.rs` 独立 target 并入本主题文件。
 // 人工比对 dump 挡不住回归, 所以这里是可复跑的三向断言; 对照键、样本语料
-// 与两路径降级助手均在 `tests/common/harness/cpp_frontend.rs`。
+// 与两路径降级助手均在 `tests/harness/cpp_frontend.rs`。
 
 #[test]
 fn dump_correspondence_report() {

@@ -57,16 +57,14 @@ cargo test --lib
 ```text
 tests/
 ├── README.md                      # 本文件
-├── common/
-│   ├── harness.rs                 # 公共 harness 总入口（条目全部 pub(crate)；以 #[path] 挂载
-│   │                              #  下列子模块并 pub(crate) use …::* 重导出，契约见本文 第 5 节）
-│   └── harness/
-│       ├── elf.rs                 # ELF64 节/符号/动态段解析（elf64_*、readelf_relocations…）
-│       ├── driver_cli.rs          # 驱动 CLI 面（dcc_cmd、fixtures_dir、write_src、temp_dir）
-│       ├── cpp_frontend.rs        # C++ native/legacy 对照助手（callable_key、lower_both…）
-│       └── probe.rs               # 编译探针与读数（compile_only、cg_wrap、frame_loads_in_asm…）
-├── integration.rs                 # 壳：< 300 行，只有 use + #[path] mod harness + include!
+├── harness/
+│   ├── mod.rs                     # 公共 harness 总入口（条目全部 pub(crate)；挂载下列子模块并重导出）
+│   ├── elf.rs                     # ELF64 节/符号/动态段解析（elf64_*、readelf_relocations…）
+│   ├── driver_cli.rs              # 驱动 CLI 面（dcc_cmd、fixtures_dir、write_src、temp_dir）
+│   ├── cpp_frontend.rs            # C++ native/legacy 对照助手（callable_key、lower_both…）
+│   └── probe.rs                   # 编译探针与读数（compile_only、cg_wrap、frame_loads_in_asm…）
 ├── integration/                   # 主题子文件（被 include!，不是独立 cargo target）
+│   ├── main.rs                    # 壳：< 300 行，只有 use + #[path] mod harness + include!
 │   ├── c_lang.rs                  # 通用 C 语义
 │   ├── c_asm.rs                   # inline asm / mini-asm（关联 fixtures/asm/）
 │   ├── c_kernel.rs                # 内核构造（percpu/static_key/objtool/…）
@@ -101,11 +99,14 @@ tests/
 │   ├── glue_misc.rs               # 兜底，硬上限 60 test / 1200 行（防新杂物堆）
 │   ├── parallel_rodata.rs         # 并行发射下 .rodata 内部化的产物一致性
 │   └── dwarf_gdb.rs               # DWARF 信息 + gdb 批处理验证
-├── errors.rs                      # 错误快照测试（独立 target，写法范本）
-├── profile.rs                     # PGO/profile CLI 面（独立 target）
-├── perf_regression.rs             # 性能回归（独立 target）
-├── reproducibility.rs             # 确定性/可复现（独立 target）
-├── cpp_abi_gcc_cross_check.rs     # C++ ABI GCC 差分（独立 target：按目录发现夹具）
+├── targets/                       # 独立 target（Cargo.toml [[test]] 显式 path）
+│   ├── errors.rs                  # 错误快照测试（写法范本）
+│   ├── profile.rs                 # PGO/profile CLI 面
+│   ├── perf_regression.rs         # 性能回归
+│   ├── reproducibility.rs         # 确定性/可复现
+│   ├── cpp_abi_gcc_cross_check.rs # C++ ABI GCC 差分（按目录发现夹具）
+│   ├── disasm_snapshot.rs         # x86_64 反汇编文本快照
+│   └── g10_snapshot_baseline.rs   # x86_64 .text 字节基线
 ├── skip/
 │   ├── README.md
 │   ├── gcc_dg_skip.txt
@@ -113,8 +114,8 @@ tests/
 │   ├── torture_known_fail_compile.txt
 │   └── torture_known_fail_execute.txt
 ├── bench/                         # 基准源（scan_dense.c）
-├── diff_test/                     # int128/float 参数差分脚本与夹具
-├── runtime/                       # runtime initramfs 模板与 init.sh
+├── diff/                          # 差分测试工具（run.sh + fixtures/lib/reports）
+├── initramfs/                     # runtime initramfs 启动脚本与测试程序
 ├── cpp_conformance/               # C++ 一致性用例生成与运行脚本
 ├── arm_mips_golden/               # ARM/MIPS 字节基线快照
 ├── disasm_snapshots_x86_64/       # x86_64 反汇编文本快照夹具
@@ -134,27 +135,28 @@ tests/
     ├── cpp_abi_lifecycle/         # ┘
     ├── gcc_tools/                 # libiberty 探测组合（白名单目录）
     ├── corpus/                    # 真实 .o 二进制样本（白名单目录）
-    ├── probe/                     # 后端能力探针（归 backend 案，白名单目录）
+    ├── probes/                    # 后端能力探针（归 backend 案，白名单目录）
     └── _archive/                  # 无引用的历史件：禁止被任何 include_str!/.join() 引用
 ```
 
-**顶层 `tests/*.rs` cargo target = 8 个**：`integration`、`errors`、`profile`、
-`perf_regression`、`reproducibility`、`cpp_abi_gcc_cross_check`、`disasm_snapshot`、
-`g10_snapshot_baseline`。
-新增顶层 target 不是默认动作：先把测试挂进合适的主题子文件。
+**cargo test target = 8 个**：`tests/integration/main.rs`（壳）+ `tests/targets/*.rs`
+7 个独立 target（`errors`、`profile`、`perf_regression`、`reproducibility`、
+`cpp_abi_gcc_cross_check`、`disasm_snapshot`、`g10_snapshot_baseline`）。
+`tests/` 顶层只允许 `README.md` 与目录；独立 target 集中放 `tests/targets/`，不再为单文件建目录。
+新增独立 target 不是默认动作：先把测试挂进合适的主题子文件；确需独立时放 `tests/targets/<name>.rs` 并在 `Cargo.toml` 的 `[[test]]` 登记。
 
 `tests/gcc-dg/`、`tests/gcc-torture/` 是 GCC 官方套件的本地副本（`.gitignore` 排除，
 由 `scripts/upstream/setup_torture.sh` 与 `scripts/upstream/gcc_dg_test.sh` 等驱动），**不是** `fixtures/` 成员。
 
 ### 2.1 主题子文件的硬性规则
 
-1. 首行注释固定为 `// included from tests/integration.rs — not a standalone cargo target`。
+1. 首行注释固定为 `// included from tests/integration/main.rs — not a standalone cargo target`。
 2. 子文件内**禁止**出现 `use` / `mod` / `fn main`（导入权与 harness 挂载权只属于壳）。
 3. 夹具路径一律 `include_str!("../fixtures/…")`（冒烟语料同在 `../fixtures/smoke/…`）。
 4. 运行时路径继续用 `env!("CARGO_MANIFEST_DIR")`，**不得**改成相对路径。
 5. 单文件 ≤ 4000 行，超限按二级主题再切并同样走 `include!`。
-6. 主题子文件顶层只允许 `#[test] fn`；任何非测试 helper 进 `tests/common/harness.rs`
-   （体量自成一体的可落它的 `harness/` 子模块再由 harness.rs 重导出），不得在子文件里定义或重复定义
+6. 主题子文件顶层只允许 `#[test] fn`；任何非测试 helper 进 `tests/harness/mod.rs`
+   （同目录独立文件再由 `mod.rs` 重导出），不得在子文件里定义或重复定义
    （分流表见本文 第 5 节）。唯一例外是显式标注 `#[expect(dead_code)]` 的停用例，它们不进入覆盖索引。
 
 主题归属规则见本文 第 2.1 节；test 总数守恒与引用面的机器判据见
@@ -215,7 +217,7 @@ tests/
 | `cpp_abi_{template,eh,rtti,virtual,overload,lifecycle}/` | GCC 差分 ABI 夹具，按目录名被动态发现 | 手工在 `.rs` 里加**夹具文件**硬编码清单（主题组名仍需登记，见 第 3.2 节） |
 | `gcc_tools/` | libiberty 探测组合 | 未登记进白名单 |
 | `corpus/` | 真实 `.o` 二进制样本 | 源码 |
-| `probe/` | 后端能力探针（归 backend 案） | 语言/行为面主题化改动 |
+| `probes/` | 后端能力探针（归 backend 案） | 语言/行为面主题化改动 |
 | `_archive/` | 无测试引用的历史件 | **任何 `include_str!` / `.join()` 引用** |
 
 命名：`<domain>_<feature>[_<qualifier>].c`，例如 `attr_alias_var.c`、`builtin_trap.c`、
@@ -240,9 +242,9 @@ tests/
 
 ## 5. harness 用法
 
-`tests/common/harness.rs` 由壳以 `#[path = "common/harness.rs"] mod harness; use harness::*;`
-挂载，条目全部 `pub(crate)`；`harness/elf.rs`、`harness/driver_cli.rs`、`harness/cpp_frontend.rs`、
-`harness/probe.rs` 四个子模块由 harness.rs 自己以 `#[path]` 挂载并 `pub(crate) use …::*` 重导出，所以主题子文件
+`tests/harness/mod.rs` 由壳以 `#[path = "../harness/mod.rs"] mod harness; use harness::*;`
+挂载，条目全部 `pub(crate)`；同目录的 `elf.rs`、`driver_cli.rs`、`cpp_frontend.rs`、
+`probe.rs` 四个子模块由 `mod.rs` 以普通 `mod` 挂载并 `pub(crate) use …::*` 重导出，所以主题子文件
 看到的仍是 `harness::*` 单一入口（主题子文件内部不得出现 `mod` / `use`，见 第 2.1 节 规则 2）。
 按用途分组（完整契约与分流表见本文 第 5 节）：
 

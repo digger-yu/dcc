@@ -1,7 +1,7 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 // D5 符号名差距的**持续度量**（Step 7 的交叉验证口径之一）。
 //
-// 为什么单独一个文件: `tests/cpp_abi_gcc_cross_check.rs` 的判据是 stdout + 退出码,
+// 为什么单独一个文件: `tests/targets/cpp_abi_gcc_cross_check.rs` 的判据是 stdout + 退出码,
 // 它看不见链接名。而 Step 7 的交叉验证明确要求「不只比 stdout, 还要比符号集合」——
 // 与 libstdc++/g++ 产物能否互链, 完全由这张表决定。
 //

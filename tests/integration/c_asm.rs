@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 
 #[test]
 fn s_output_disassembles_function_body() {
@@ -3957,7 +3957,7 @@ fn asm_empty_template_minimal_stays_transparent_across_tu() {
 // 判据链: 后端只**记录**"这行编不出来"这个事实 (CommonImage.asm_passthrough),
 // 报错还是降级由 codegen::emit() 按 --asm-fallback 单点决定, 产物形态由 Emitted
 // 类型带到 driver。下面 7 条用例分别钉住这条链的每一个环节。
-// （共用的编链动作 `asm_fallback_compile` 住在 `tests/common/harness.rs`。）
+// （共用的编链动作 `asm_fallback_compile` 住在 `tests/harness/mod.rs`。）
 
 /// 默认策略必须是硬错误 —— 向后兼容, 老脚本不会因为新选项而静默改行为。
 #[test]

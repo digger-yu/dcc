@@ -1,6 +1,6 @@
-// tests/reproducibility.rs - 编译产物可复现性回归锁
+// tests/targets/reproducibility.rs - 编译产物可复现性回归锁
 //
-// 为什么单独成文件 (而不是塞进 tests/integration.rs):
+// 为什么单独成文件 (而不是塞进 tests/integration/main.rs):
 //   integration.rs 已 23k 行, 且它的关注点是"编出来的语义对不对"。本文件守的是
 //   另一条独立性质 —— "同一输入连跑多次, 字节是否全等"。这条性质在 -O2 上失守过
 //   (「构建不可复现」): SSA 管线把 `original_locals: HashSet<String>` 的

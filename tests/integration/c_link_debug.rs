@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 
 #[test]
 fn debug_sections_emitted_with_g_flag() {
@@ -3771,7 +3771,7 @@ fn wcs_libc_call_passes_through() {
 // **动态**可执行文件。下面两条因此从「断静态/断失败」翻成「断动态/断链得上」，同时
 // 保留底线：仍走内置链接器（用户显式 `-fbuiltin-linker`）的路径必须继续自报链接方式。
 // 共用的编链助手 `dcc_link_capture_flags` 与取数助手 `elf64_all_rela` /
-// `assert_dynamically_linked` 住在 `tests/common/harness.rs`。
+// `assert_dynamically_linked` 住在 `tests/harness/mod.rs`。
 
 /// 契约 1 翻版：两条链路的**链接方式**都必须真实且自报。
 ///

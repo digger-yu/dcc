@@ -277,7 +277,7 @@ allows that set to shrink.
 | Diagnostic snapshots | `cargo test --test errors` (`DCC_UPDATE_SNAPSHOTS=1` to refresh) |
 | Back-end capability probe | `scripts/checks/backend_features.sh` · `consistency.yml` (matrix job) |
 | `-c` vs `-S` byte parity | `scripts/checks/asm_text_parity.sh` · `consistency.yml` (parity job) |
-| Disassembly + reproducibility | `tests/disasm_snapshot.rs`, `tests/reproducibility.rs` |
+| Disassembly + reproducibility | `tests/targets/disasm_snapshot.rs`, `tests/targets/reproducibility.rs` |
 | Kernel build + QEMU boot | `scripts/kernel/pvh_verify.sh`, `scripts/kernel/full_check.sh`, `scripts/kernel/qemu_boot_matrix.sh` · `kernel-bench.yml` |
 | Self-hosting | `make bootstrap` |
 

@@ -47,7 +47,7 @@ fi
 say "[2] cargo test --release (与基线逐条比对)"
 tlog="$(mktemp)"
 # `--no-fail-fast`: 缺了它, cargo 在**第一个**失败的测试二进制后就停 ⇒ 基线只覆盖
-# 排在它前面的那些二进制 (实测漏掉了整个 tests/cpp_abi_gcc_cross_check.rs 组:
+# 排在它前面的那些二进制 (实测漏掉了整个 tests/targets/cpp_abi_gcc_cross_check.rs 组:
 # 3 个 group 测试失败)。基线不完整 ⇒ 门禁会漏报。
 cargo test --release --no-fail-fast 2>&1 | tee "$tlog" | grep -E '^test result:' | tail -5
 # 测试目标**编译不过**时一行 `test result` 都没有, 旧解析只能得到空清单, 于是

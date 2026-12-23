@@ -20,7 +20,7 @@
 #              抓不到「静默 no-op」→ 与声明冲突时**只告警**，不作门禁依据
 #   none     : 该能力在单个 -c 产物里根本没有可观测指纹 → 输出 NA，探针**弃权**
 #
-# 能力探针输入一律用 tests/fixtures/probe/*.c（能力隔离的专用 fixture）。
+# 能力探针输入一律用 tests/fixtures/probes/*.c（能力隔离的专用 fixture）。
 # 不复用 tests/fixtures/c/ 里同名主题的文件，因为它们常掺入别的能力：
 # 例 `bitfield.c` 在 aarch64/riscv64 上因 `sizeof(struct)` 报 E0312
 # (SizeAlignOffset)，用它探 Bitfield 会得出**假阴性**。
@@ -29,7 +29,7 @@
 #   scripts/checks/backend_features.sh [选项]
 #     -o FMT | --output FMT   输出格式: tsv | md | json | none  (默认 tsv)
 #     --dcc PATH              被测 dcc (默认 target/release/dcc)
-#     --fixtures DIR          探针 fixture 目录 (默认 tests/fixtures/probe)
+#     --fixtures DIR          探针 fixture 目录 (默认 tests/fixtures/probes)
 #     --check DOC             把生成的 md 块与 DOC 比对 + 与 features.rs 声明比对
 #                             (CI 门禁入口; 真不一致 → 非零退出)
 #     --keep-work             保留临时目录并打印路径 (调试用)
@@ -49,7 +49,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$REPO_ROOT"
 
 DCC="target/release/dcc"
-FIXTURES="tests/fixtures/probe"
+FIXTURES="tests/fixtures/probes"
 OUTPUT_FMT="tsv"
 CHECK_DOC=""
 KEEP_WORK=0

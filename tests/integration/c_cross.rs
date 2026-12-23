@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 
 #[test]
 fn int128_mul_div_mod_reach_machine_codegen() {

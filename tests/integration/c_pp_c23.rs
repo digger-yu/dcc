@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 
 /// GCC 把「const 局部 + 常量初值」当 ICE 用只在优化档位下成立（`-O2` 过、`-O0` 报
 /// “expression in static assertion is not constant”）。内核

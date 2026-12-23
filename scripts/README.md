@@ -59,7 +59,7 @@
 | `scripts/checks/disasm_coverage.sh` | 自家 `-S` 反汇编逐字命中率；`make disasm-cov` 传 `LEVELS="0 2" CEILING=0`，CEILING 必须是显式数字，否则上限=本次实测值、永不红 |
 | `scripts/checks/facts_vs_objdump.sh` | S1 指令事实层的**外部 oracle**：拿 objdump 对同一串 raw 字节反解目的号，与 `raw_writes` 的答对账（`DCC_FACTS_DUMP=1`）；只对账强主张那一侧。`sext` 形除了查目的号还查**助记符必须属于 `movsxd`/`movsx*`/`mov r64,imm32` 那三族**（只查号抽不出「号对但扩展错」这一类错） |
 | `scripts/checks/gcc_diff.sh` | 同一份 C 源 gcc / dcc 差分执行比对；被 `tests/integration/c_abi_vararg.rs` 与若干夹具 README 引用 |
-| `scripts/checks/int128_float_args.sh` | 生成 `tests/diff_test/fixtures/int128_float_args.c`（`__int128` 与 float 混排形参），分别用 gcc 与 dcc 编译运行并比对退出码 |
+| `scripts/checks/int128_float_args.sh` | 生成 `tests/diff/fixtures/int128_float_args.c`（`__int128` 与 float 混排形参），分别用 gcc 与 dcc 编译运行并比对退出码 |
 | `scripts/checks/link_gate.sh` | dcc 多 TU 链接门禁 (D175 / D181 / D182 的验收面) |
 | `scripts/checks/opt_equivalence.sh` | 优化档位执行等价：全语料 × `-O0/-O2/-O3` 与 gcc 差分 |
 | `scripts/checks/orphan_check.sh` | 检测从未参与编译的孤立源文件 |
@@ -178,7 +178,7 @@
 
 | 文件 | 用途 |
 |------|------|
-| `scripts/cpp/abi_gcc_cross_check.sh` | 逐夹具分别用 g++（真值）与 dcc 编译链接并比对；被 `tests/cpp_abi_gcc_cross_check.rs` 调用 |
+| `scripts/cpp/abi_gcc_cross_check.sh` | 逐夹具分别用 g++（真值）与 dcc 编译链接并比对；被 `tests/targets/cpp_abi_gcc_cross_check.rs` 调用 |
 | `scripts/cpp/abi_layout_gcc_diff.sh` | C++ ABI 布局**对真实 GCC/libcpp 类型**的差分仪器（**免链接**实现） |
 | `scripts/cpp/native_feature_gap_report.sh` | Step 0 — 把"现状"变成可重跑的事实 (C++ native 缺口报告的第一步； |
 | `scripts/cpp/probe1.sh` | 单文件探针: dcc -c + 宿主链接 + 跑值, 并与 g++ 逐行对照。 |

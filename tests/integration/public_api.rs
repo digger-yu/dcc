@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 // 公共模块路径兼容守卫：目录归位后旧路径继续可用。
 
 #[test]

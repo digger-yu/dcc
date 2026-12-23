@@ -2,7 +2,7 @@
 //! 文本侧的取数包装。产物结构断言（自定义节、ORC、`.note`、符号尺寸）都走这里，
 //! 不依赖完整 ELF 解析库。
 //!
-//! 由 `tests/common/harness.rs` 以 `#[path]` 挂载并 `pub(crate) use` 重导出。
+//! 由 `tests/harness/mod.rs` 以 `#[path]` 挂载并 `pub(crate) use` 重导出。
 
 use std::process::Command;
 

@@ -2,7 +2,7 @@
 //!
 //! 测试 C++ 头文件能否被 dcc++ 解析器接受.
 //! 完整端到端 (parse → lower → dcc compile → run) 测试在
-//! 远程 Linux 跑 (tests/integration.rs).
+//! 远程 Linux 跑 (tests/integration/main.rs).
 
 use crate::cpp::parser::CppParser;
 

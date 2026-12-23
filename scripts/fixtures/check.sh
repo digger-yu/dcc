@@ -49,10 +49,10 @@ trap 'rm -rf "$WORK"' EXIT
 #                Tier 0 常年挂着 30 条 UNREFERENCED + 30 条 DIR-MISMATCH 的**假红** ——
 #                而假红比假绿更贵：它让下一个真问题混进噪声里没人看。
 #   probe      : 后端能力探针（归 backend 案），由 backend 矩阵按目录发现，不主题化
-#   cpp_abi_*  : GCC 差分 ABI 夹具族，由 tests/cpp_abi_gcc_cross_check.rs 按 *目录名*
+#   cpp_abi_*  : GCC 差分 ABI 夹具族，由 tests/targets/cpp_abi_gcc_cross_check.rs 按 *目录名*
 #                动态发现（cpp_abi_groups_are_all_covered），磁盘上逐个 .cpp 不出现在
 #                任何字面量中 —— 等价于「整目录被 check_group() 引用」（明示豁免）
-#   errors     : eNNNN.c/wNNNN.c + *.stderr.snap，路径由 tests/errors.rs 的
+#   errors     : eNNNN.c/wNNNN.c + *.stderr.snap，路径由 tests/targets/errors.rs 的
 #                ErrorCase{name, fixture_ext} 动态拼接；动态名匹配（Pattern-D）已把
 #                这些件标进 REFERENCED，白名单只是双保险，避免快照件与负向件被误报
 # 注：c/ cpp/ asm/（`asm/parity/` 除外）/ opt/ c_xfail/ 不豁免 —— 它们必须逐个被引用。
@@ -60,7 +60,7 @@ WHITELIST_DIRS=(
     tests/fixtures/corpus
     tests/fixtures/gcc_tools
     tests/fixtures/asm/parity
-    tests/fixtures/probe
+    tests/fixtures/probes
     tests/fixtures/errors
 )
 
@@ -126,7 +126,7 @@ handle_path_ref() { # $1=loc(file:line) $2=引用 token $3=匹配前一个字符
 
 # 只接受本测试用例脚本管辖的唯一树: tests/fixtures/**（含 smoke/ 子树）。
 # 前缀合法形式: `fixtures/…`、`../fixtures/…`（任意个 ..）、`tests/fixtures/…`。
-# 若 `fixtures/` 前还有其它目录成分（如 tests/diff_test/fixtures/x.c —— 另一个测试
+# 若 `fixtures/` 前还有其它目录成分（如 tests/diff/fixtures/x.c —— 另一个测试
 # 树自己的运行时夹具），必须当作「域外」丢弃，否则会把它强行当成 tests/fixtures/x.c
 # 而报假 MISSING。判断依据：token 裸起头于 fixtures/ 且匹配前一个字符是 '/'。
 resolve_scope() { # $1=tok $2=prevc → 设置 RESOLVED; 返回 0/1/2
@@ -156,7 +156,7 @@ extract_line_refs() { # $1=loc $2=整行 $3=ERE 字符串
     return 0
 }
 
-# 扫描面: tests/*.rs、tests/integration/*.rs、tests/common/*.rs、
+# 扫描面: tests/targets/*.rs、tests/integration/*.rs、tests/harness/*.rs、
 #   scripts/**/*.sh、.github/workflows/*.yml|yaml
 # 门禁脚本自身不入面：check_fixtures*.sh 内含白名单字面量 "tests/fixtures/…"，
 # 若当作引用命中会造成假绿（自引用豁免，不是规则放宽）。
@@ -175,9 +175,11 @@ add_surface() { # $1=dir $2=maxdepth(0=无限) $3..=-name patterns
 }
 
 : >"$WORK/surface"
-add_surface tests 1 '*.rs'
 add_surface tests/integration 1 '*.rs'
-add_surface tests/common 1 '*.rs'
+add_surface tests/harness 1 '*.rs'
+for m in tests/targets/*.rs; do
+    [[ -f "$m" ]] && echo "$m" >>"$WORK/surface"
+done
 add_surface scripts 0 '*.sh'
 add_surface .github/workflows 1 '*.yml'
 add_surface .github/workflows 1 '*.yaml'
@@ -375,7 +377,7 @@ done <"$WORK/live.txt"
 
 # 退出语义：任何提前失败路径都不会走到这里，也不会打印成功文案
 echo "---"
-echo "scanned=$scanned source files (tests/*.rs, tests/integration/*.rs, tests/common/*.rs, scripts/**/*.sh, .github/workflows/*.yml)"
+echo "scanned=$scanned source files (tests/targets/*.rs, tests/integration/*.rs, tests/harness/*.rs, scripts/**/*.sh, .github/workflows/*.yml)"
 echo "fixtures=$(wc -l <"$WORK/live.txt" | tr -d ' ') candidate files under tests/fixtures (excluding _archive/)"
 echo "whitelist: ${WHITELIST_DIRS[*]} + tests/fixtures/cpp_abi_*"
 if [[ $errors -gt 0 ]]; then

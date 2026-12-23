@@ -1,20 +1,16 @@
 //! 集成测试公共 harness：编译/运行/ELF 解析/C++ 交叉对照等跨主题复用助手。
 //!
-//! 由壳 `tests/integration.rs` 以 `#[path = "common/harness.rs"] mod harness;` 挂载，
-//! 再 `use harness::*;` 注入各主题子文件（子文件自身不得写 `use`/`mod`）。条目一律
-//! `pub(crate)`：integration target 是独立 crate，`pub(crate)` 与 `pub` 效果相同，但
-//! 显式收敛可见面不对外承诺 API。体量自成一体的几组助手分入子模块后重导出：
-//! `harness/elf.rs`（ELF64 解析）、`harness/{driver_cli,cpp_frontend}.rs`（驱动 CLI 与 C++ 前端）、
-//! `harness/probe.rs`（编译探针与 `.s`/`readelf` 读数）。
-//! 因本文件由 `#[path]` 挂载（子模块默认解析落到 `tests/common/`），需显式写前缀。
+//! 由 `tests/integration/main.rs` / `tests/targets/profile.rs` 以
+//! `#[path = "../harness/mod.rs"] mod harness;` 挂载，再 `use harness::*;` 注入各主题
+//! 子文件（子文件自身不得写 `use`/`mod`）。条目一律 `pub(crate)`：integration target
+//! 是独立 crate，`pub(crate)` 与 `pub` 效果相同，但显式收敛可见面不对外承诺 API。
+//! 体量自成一体的几组助手分入同目录子模块后重导出：`elf.rs`（ELF64 解析）、
+//! `driver_cli.rs` / `cpp_frontend.rs`（驱动 CLI 与 C++ 前端）、`probe.rs`
+//! （编译探针与 `.s`/`readelf` 读数）。
 
-#[path = "harness/cpp_frontend.rs"]
 mod cpp_frontend;
-#[path = "harness/driver_cli.rs"]
 mod driver_cli;
-#[path = "harness/elf.rs"]
 mod elf;
-#[path = "harness/probe.rs"]
 mod probe;
 // 单入口重导出：同一 harness 被多个 target 共用（`integration` 与 `profile`），
 // 每个 target 只消费其中一部分属预期设计，所以在此声明点放宽 unused_imports；
@@ -175,7 +171,7 @@ pub(crate) fn gcc_source_compiles(compiler: &str, source: &str, flags: &[&str]) 
 
 /// 每个临时文件都必须带一个**每次调用都不同**的序号。
 ///
-/// 只用 pid 不够：`tests/integration.rs` 是**一个进程里的多线程测试**，而路径里的
+/// 只用 pid 不够：`tests/integration/main.rs` 是**一个进程里的多线程测试**，而路径里的
 /// `name` 会重复——实测两条用例都用 `"cta-block-proto"`（一条钉「死臂不留重定位」、
 /// 一条钉「与 gcc 逐档对齐」），两条并发时其中一条 `remove_file` 把另一条刚写下的
 /// 源文件删了，症状是随机一条红：
@@ -1091,7 +1087,7 @@ pub(crate) fn host_link_cpp_object_and_run_capture(
 /// `dccpp_string_*`, 只经宿主 g++ 链接会留 undefined reference.
 /// 运行时必须用 **C 编译器** 预编: 把 `.c` 直接丢给 g++ 会按 C++ mangling
 /// `dccpp_*`, 反而自造 undefined reference (与
-/// `tests/cpp_abi_gcc_cross_check.rs` / `scripts/cpp/abi_gcc_cross_check.sh` 同一理由).
+/// `tests/targets/cpp_abi_gcc_cross_check.rs` / `scripts/cpp/abi_gcc_cross_check.sh` 同一理由).
 #[allow(dead_code)]
 pub(crate) fn host_link_cpp_object_and_run_capture_with_runtime(
     name: &str,

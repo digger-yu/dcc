@@ -1,4 +1,4 @@
-// tests/disasm_snapshot.rs - x86_64 反汇编文本快照
+// tests/targets/disasm_snapshot.rs - x86_64 反汇编文本快照
 //
 // 为什么单独成 target (而不是挂在 integration.rs):
 //   本 target 的定位是「独立 oracle」: A/B 批次全部建立在编码器自证闭环上,
@@ -9,7 +9,7 @@
 //
 // 用例布局: tests/disasm_snapshots_x86_64/<case>/
 //   input.c     被测 C 源
-//   config.toml 编译参数 (目前只解析 flags 一行, 如 `flags = "-O2 -std=gnu11"`)
+//   config.toml 可选：只写非默认的 flags/env 覆盖项（默认见 read_config）
 //   expected.s  首次人工 review 后冻结的归一化反汇编文本
 //
 // 归一化规则:
@@ -168,15 +168,17 @@ pub(crate) fn normalize_objdump(raw: &str) -> String {
     out.join("\n")
 }
 
-/// 读取一个用例目录的 config.toml, 返回 flags 字符串 (默认 `-O2 -std=gnu11`)。
+/// 读取一个用例目录的可选 config.toml，返回 (flags, envs)。
+/// 默认值集中在这里：`-O2 -std=gnu11` 且强制 `DCC_MIR=1`（保证 O2 默认档与
+/// MIR 快照口径一致，不依赖运行者环境）；用例只在需要偏离默认时保留覆盖行。
 fn read_config(case_dir: &Path) -> (String, Vec<(String, String)>) {
     let cfg = case_dir.join("config.toml");
     let default_flags = "-O2 -std=gnu11".to_string();
+    let mut envs: Vec<(String, String)> = vec![("DCC_MIR".to_string(), "1".to_string())];
     let Ok(text) = fs::read_to_string(&cfg) else {
-        return (default_flags, Vec::new());
+        return (default_flags, envs);
     };
     let mut flags = default_flags;
-    let mut envs: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         // `env = "DCC_LEA_MUL=1,DCC_ALU_IDENT=1"`：逐个开关的 A/B 用例需要把
@@ -194,15 +196,18 @@ fn read_config(case_dir: &Path) -> (String, Vec<(String, String)>) {
                         Some((k, v)) => (k.trim(), v.trim()),
                         None => (pair, "1"),
                     };
-                    envs.push((k.to_string(), v.to_string()));
+                    if let Some(slot) = envs.iter_mut().find(|(ek, _)| ek == k) {
+                        slot.1 = v.to_string();
+                    } else {
+                        envs.push((k.to_string(), v.to_string()));
+                    }
                 }
             }
             continue;
         }
         if let Some(rest) = line.strip_prefix("flags") {
-            // `flags = "..."` 的 `=` 前允许有空格（本目录所有 config.toml 都这么写）；
-            // 不 trim 就永远匹配不上 `=`，会静默回落到缺省旗标 —— 新增用例的
-            // `-fstack-protector-strong` 之类旗标就全被吞掉了。
+            // `flags = "..."` 的 `=` 前允许有空格；不 trim 就匹配不上 `=`，
+            // 会静默回落到缺省旗标，新增用例的额外旗标会被吞掉。
             if let Some(eq) = rest.trim_start().strip_prefix('=').map(|s| s.trim()) {
                 let unquoted = eq.trim_matches('"').trim_matches('\'');
                 flags = unquoted.to_string();
@@ -353,7 +358,7 @@ fn unified_diff(want: &str, got: &str) -> String {
 
 /// 用例清单: 与 tests/disasm_snapshots_x86_64/<name>/ 一一对应。
 ///
-/// 新增用例时: (1) 建目录 + input.c + config.toml;
+/// 新增用例时: (1) 建目录 + input.c (+ 可选 config.toml 覆盖非默认 flags/env);
 ///             (2) 用当前 HEAD 的 dcc 编译, 归一化后写入 expected.s;
 ///             (3) 人工 review 后把名字加进下面列表。
 const CASES: &[&str] = &[

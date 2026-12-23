@@ -3,10 +3,10 @@
 # 比较 dcc 和 gcc 编译输出的符号表和重定位表
 #
 # 用法：
-#   ./diff_test.sh                    # 运行所有测试
-#   ./diff_test.sh simple_add         # 运行指定测试
-#   ./diff_test.sh --verbose          # 详细输出
-#   ./diff_test.sh --list             # 列出所有测试
+#   ./run.sh                    # 运行所有测试
+#   ./run.sh simple_add         # 运行指定测试
+#   ./run.sh --verbose          # 详细输出
+#   ./run.sh --list             # 列出所有测试
 
 set -e
 

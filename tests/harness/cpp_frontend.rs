@@ -1,6 +1,6 @@
 //! C++ 前端侧助手：native（sema/HIR）与 legacy C 文本降级的**对照键**定义。
 //!
-//! 由 `tests/common/harness.rs` 挂载，经 `pub(crate) use` 注入 integration crate root，
+//! 由 `tests/harness/mod.rs` 挂载，经 `pub(crate) use` 注入 integration crate root，
 //! 供 `tests/integration/cpp_runtime.rs`（三向对照）与
 //! `tests/integration/cpp_lang.rs`（变参模板 AST 构造）复用。
 //!

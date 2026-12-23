@@ -1,4 +1,4 @@
-// tests/profile.rs - 性能分析子系统的 CLI 接受 + 模块行为回归
+// tests/targets/profile.rs - 性能分析子系统的 CLI 接受 + 模块行为回归
 //
 // 覆盖:
 //   * -fprofile-generate / -fprofile-use / -ftest-coverage / -fprofile-arcs
@@ -15,8 +15,8 @@ use std::process::Command;
 // （`integration` 与本 `profile`）共用的真源，而每个 target 只用到其中一部分助手
 // 属预期设计 —— ELF64 解析、C++ 前端对照键等条目不属于 profile 的覆盖面（本文实测
 // 为 63 条 `is never used/constructed`）。unused_imports 已在声明点
-// `tests/common/harness.rs` 就地放宽，此处不再重复压制。
-#[path = "common/harness.rs"]
+// `tests/harness/mod.rs` 就地放宽，此处不再重复压制。
+#[path = "../harness/mod.rs"]
 #[allow(dead_code)]
 mod harness;
 

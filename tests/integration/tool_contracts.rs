@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 // Step 0 缺口报告脚本 (`scripts/cpp/native_feature_gap_report.sh`) 的行为测试。
 //
 // 覆盖该步骤「测试」栏的两条硬要求：

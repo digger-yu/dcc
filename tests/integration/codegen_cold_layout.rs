@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 
 // 冷格外置（`DCC_COLD_OUTLINE`）的执行级与结构级判据
 //

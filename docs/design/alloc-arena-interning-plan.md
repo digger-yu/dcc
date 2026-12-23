@@ -616,7 +616,7 @@ P0(0.5) ──► P1a-1(2)+P1a-2(2) ──► P1b(0.5) ──┬─► P2(5) ─
 条目与 P3 基线**完全相同**。
 
 另修：5 个"按源码形态计数"的守卫测试（`D740`/`D785`/`D790`/`D937`/`D990`）与
-`tests/reproducibility.rs` 的 1 处 `Vec<String>` 收集点，都是随迁移必须同步的文本基准。
+`tests/targets/reproducibility.rs` 的 1 处 `Vec<String>` 收集点，都是随迁移必须同步的文本基准。
 
 ### 8.5 P4 落地明细（2026-12-01）
 
@@ -1005,7 +1005,7 @@ clone+drop **7.86%**——离 ≤18% / ≤5% 差得很远。同时，同一个 T
 |---|---|---|
 | 每次改动 | `cargo test --lib` | 4069 通过，17–28 s |
 | 定向 | `cargo test --test integration -- <子串>` | `kernel` 29 / `init` 93 / `designat` 10 / `aggregate` 20，全绿；重链约 1 min，跑 1–3 s |
-| 收工前 | `cargo test --tests` | 全套 21 min，其中 `tests/integration.rs` 独占 20.6 min（单二进制，已吃满 8 核） |
+| 收工前 | `cargo test --tests` | 全套 21 min，其中 `tests/integration/main.rs` 独占 20.6 min（单二进制，已吃满 8 核） |
 
 ### 8.11 退化分诊（2026-12-02，进行中）
 

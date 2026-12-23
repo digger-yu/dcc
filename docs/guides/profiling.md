@@ -101,7 +101,7 @@ v2 增强操作:
 实现：`src/profile/pgo.rs::Profraw::write/read/write_profdata/read_profdata`。
 测试：`Profraw::profraw_roundtrip` + `PgoWeights::weights_aggregate_by_func` +
 `pgo_runtime_generates_value_histogram_writer`，以及
-`tests/profile.rs::pgo_profile_values_generates_runtime_histogram_gate` /
+`tests/targets/profile.rs::pgo_profile_values_generates_runtime_histogram_gate` /
 `pgo_end_to_end_profraw_merge_profdata_use_gate`。
 
 ### 1.3 配置项 (`ProfileConfig`)
@@ -192,7 +192,7 @@ function_data[] : N × {
 测试：`gcov_unit_magic_roundtrip` + `gcov_read_notes_roundtrip` +
 `gcov_read_data_populates_line_counts` + `gcov_report_text_format` +
 `gcov_read_notes_rejects_bad_magic`，
-以及 `tests/profile.rs::cli_test_coverage_accepted`。
+以及 `tests/targets/profile.rs::cli_test_coverage_accepted`。
 
 ### 2.4 插桩与运行时（端到端硬门禁）
 
@@ -221,7 +221,7 @@ cc foo.o foo.gcovrt.c -o foo
 ./foo                    # 运行时写 foo.gcda (真实 counter)
 ```
 
-硬门禁测试 `tests/profile.rs::gcov_end_to_end_counter_gate`：
+硬门禁测试 `tests/targets/profile.rs::gcov_end_to_end_counter_gate`：
 编译 -> 校验 `.gcno`/`.gcovrt.c` 落盘 -> 链接 -> 运行 ->
 解析 `.gcda` 并断言 counter 值（循环 10 次 → 被调函数 entry
 counter == 10），任何一环断裂即失败。
@@ -301,7 +301,7 @@ pub fn bucketize(&self) -> HashMap<String, Hotness> {
 `autofdo_binary_roundtrip` + `autofdo_parse_discriminator_records` +
 `autofdo_discriminators_for_line` + `autofdo_binary_rejects_bad_magic` +
 `autofdo_merge_with_discriminators` + `autofdo_text_roundtrip_with_discriminators`，
-以及 `tests/profile.rs::cli_auto_profile`。
+以及 `tests/targets/profile.rs::cli_auto_profile`。
 
 ---
 
@@ -354,7 +354,7 @@ pub struct LbrProfile {
 `parse_brstack` + `lbr_perf_data_binary_parsing` +
 `lbr_read_auto_detects_format` + `lbr_serialize_roundtrip` +
 `lbr_perf_data_rejects_bad_magic`，
-以及 `tests/profile.rs::cli_lbr_profile_rejects_missing`。
+以及 `tests/targets/profile.rs::cli_lbr_profile_rejects_missing`。
 
 ---
 
@@ -421,7 +421,7 @@ dealloc[]: ../n_frames(u32) frames(...) count(u64)
 driver 接线：`-fmemory-profile` 编译时落盘 `<src-stem>.memprofc.c`
 （运行时 C 源码），`-fsyntax-only` 不产出。
 
-端到端门禁 `tests/profile.rs::memprof_runtime_end_to_end_gate`：
+端到端门禁 `tests/targets/profile.rs::memprof_runtime_end_to_end_gate`：
 编译 -> 校验 `.memprofc.c` -> 链接 -> 运行 -> 解析 `.memprofdata`
 断言 count/bytes/lifetime 值。
 
@@ -438,7 +438,7 @@ pub fn is_cold(&self, stack: &[String], threshold: u64) -> bool {
 
 ### 5.6 测试
 
-`parse_minimal_memprofdata`，以及 `tests/profile.rs::cli_fmemprof_accepted`。
+`parse_minimal_memprofdata`，以及 `tests/targets/profile.rs::cli_fmemprof_accepted`。
 
 ---
 
@@ -496,7 +496,7 @@ pub struct PerfRecord {
 `reject_bad_magic`，
 `reject_too_short`，
 以及
-`tests/profile.rs::cli_topdownmetrics_accepted`。
+`tests/targets/profile.rs::cli_topdownmetrics_accepted`。
 
 ---
 
@@ -641,7 +641,7 @@ validate_reports_bad_value）。
 resolve_runtimes / host_link_flags / device_link_command_cuda/rocm /
 fat_binary / render_link_script / search_paths / extra_search_paths /
 diagnostics / default_arch / omp_target_nvptx）。
-集成：`tests/profile.rs` 11 个 offload
+集成：`tests/targets/profile.rs` 11 个 offload
 用例（CLI 全形式解析与非法值拒绝、`.dcc.offload` 节内容与位置断言、
 E0310 / W0311-13 位置、HIP arch 映射），fixtures 为
 `tests/fixtures/c/offload_{omp,cuda}.c`。

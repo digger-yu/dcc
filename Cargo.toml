@@ -48,6 +48,36 @@ path = "src/main.rs"
 name = "fixdep"
 path = "src/tools/fixdep.rs"
 
+# 独立测试 target 集中放 tests/targets/，避免 tests/ 顶层散落 .rs 或为单文件
+# 建目录；integration 壳仍由 tests/integration/main.rs 自动发现。
+[[test]]
+name = "cpp_abi_gcc_cross_check"
+path = "tests/targets/cpp_abi_gcc_cross_check.rs"
+
+[[test]]
+name = "disasm_snapshot"
+path = "tests/targets/disasm_snapshot.rs"
+
+[[test]]
+name = "errors"
+path = "tests/targets/errors.rs"
+
+[[test]]
+name = "g10_snapshot_baseline"
+path = "tests/targets/g10_snapshot_baseline.rs"
+
+[[test]]
+name = "perf_regression"
+path = "tests/targets/perf_regression.rs"
+
+[[test]]
+name = "profile"
+path = "tests/targets/profile.rs"
+
+[[test]]
+name = "reproducibility"
+path = "tests/targets/reproducibility.rs"
+
 [workspace]
 default-members = ["."]
 members         = []

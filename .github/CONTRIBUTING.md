@@ -36,12 +36,12 @@ A capability may only be claimed if something can see it in the build output.
 ## 3. Tests
 
 - Language and back-end cases live in `tests/integration/<theme>.rs`, pasted into the single
-  `tests/integration.rs` target by `include!`; shared helpers go in `tests/common/harness.rs`,
+  `tests/integration/main.rs` target by `include!`; shared helpers go in `tests/harness/mod.rs`,
   not in theme files.
 - Every fix gets a fixture under `tests/fixtures/` plus an integration test that uses it.
 - Diagnostics are snapshot-tested: `tests/fixtures/errors/<name>.{c,stderr.snap}`, refreshed
   with `DCC_UPDATE_SNAPSHOTS=1 cargo test --test errors --release`. Changing the output layout
-  means bumping `DIAGNOSTIC_FORMAT_VERSION` in `tests/errors.rs`.
+  means bumping `DIAGNOSTIC_FORMAT_VERSION` in `tests/targets/errors.rs`.
 - After touching `tests/`, regenerate the index: `bash scripts/fixtures/coverage_index.sh`.
   `docs/reference/test_coverage.md` is machine-generated; hand edits there get overwritten.
 - Structure contracts (why each of the above is shaped that way): `tests/README.md`.

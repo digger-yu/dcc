@@ -1,2 +1,1 @@
 flags = "-O2 -std=gnu11 -fstack-protector-strong"
-env = "DCC_MIR=1"

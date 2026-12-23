@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 
 #[test]
 fn md_dependency_file_lists_includes() {
@@ -1872,7 +1872,7 @@ fn m_flag_with_mf_writes_to_file() {
 ///    `square -> [1, 1]`、`main` 入口块计数 1 ——
 ///    counter 与 `.gcno` 里的函数集合不一致就在这里报错。
 ///
-/// 写法上沿用 `tests/profile.rs::gcov_end_to_end_counter_gate` 的范式: 编译+产物
+/// 写法上沿用 `tests/targets/profile.rs::gcov_end_to_end_counter_gate` 的范式: 编译+产物
 /// 断言无条件跑; 链接段需要 host `cc`, 缺失时真实短路 (仅跳过链接段)。
 #[test]
 #[cfg(unix)]

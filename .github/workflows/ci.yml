@@ -26,7 +26,7 @@
 # 而 binutils-mips-linux-gnu 只有 amd64 构建, 装不上 -> test job 以及 consistency.yml
 # 的 apt 步骤从 2026-11 起全部 exit 100, 整条链路常年全红。此外 disasm
 # snapshot 的 expected.s 是按 24.04 的 binutils 2.42 生成的, 锁定发行版也让 objdump
-# 口径不随 runner 漂移（tests/disasm_snapshot.rs 里对 2.46 的差异有专门归一化逻辑）。
+# 口径不随 runner 漂移（tests/targets/disasm_snapshot.rs 里对 2.46 的差异有专门归一化逻辑）。
 # 需要升级镜像时, 先确认 amd64v3 索引里有这四个交叉 binutils。
 
 name: dcc-ci

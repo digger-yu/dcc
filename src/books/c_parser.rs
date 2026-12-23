@@ -858,13 +858,13 @@ fn d872_upstream_green_seats_are_untouched() {
 /// 残面本：三枚非全档 `SAME` 的形逐枚点户主（都归 🔴 `D872` 的 DIFF-sent 残面）：
 /// `B2` 下标 gcc 在 `1:49` 与 `1:48` 各发一枚同句、本站只发一枚；
 /// `B3`/`B4` 的 `->`/`.` 成员位 gcc 交 `invalid use of undefined type`、本站交 `no member named`
-/// （由 `tests/errors.rs` 的 `M18`/`M19` 钉住现状、本户不改）。
+/// （由 `tests/targets/errors.rs` 的 `M18`/`M19` 钉住现状、本户不改）。
 #[test]
 fn d872_residual_and_external_owners_are_pinned() {
     let residual: &[(&str, &str)] = &[
-        ("B2", "🔴 `D872`：解指/下标落在不完整指针基类、求值语境下才问；`->`/`.` 成员位那一侧（`B3`/`B4`）gcc 交 `invalid use of undefined type`、本站仍交 `no member named`（`E1160`），归本户残面、由 `.work_tmp/st_d872/...` 与 `tests/errors.rs` 的 `M18`/`M19` 钉住现状、本户不改；`B2` 的下标 gcc 在 `1:49` 与 `1:48` 各发一枚同句、本站只发一枚 ⇒ 也归残面（DIFF-sent）。"),
-        ("B3", "🔴 `D872`：解指/下标落在不完整指针基类、求值语境下才问；`->`/`.` 成员位那一侧（`B3`/`B4`）gcc 交 `invalid use of undefined type`、本站仍交 `no member named`（`E1160`），归本户残面、由 `.work_tmp/st_d872/...` 与 `tests/errors.rs` 的 `M18`/`M19` 钉住现状、本户不改；`B2` 的下标 gcc 在 `1:49` 与 `1:48` 各发一枚同句、本站只发一枚 ⇒ 也归残面（DIFF-sent）。"),
-        ("B4", "🔴 `D872`：解指/下标落在不完整指针基类、求值语境下才问；`->`/`.` 成员位那一侧（`B3`/`B4`）gcc 交 `invalid use of undefined type`、本站仍交 `no member named`（`E1160`），归本户残面、由 `.work_tmp/st_d872/...` 与 `tests/errors.rs` 的 `M18`/`M19` 钉住现状、本户不改；`B2` 的下标 gcc 在 `1:49` 与 `1:48` 各发一枚同句、本站只发一枚 ⇒ 也归残面（DIFF-sent）。"),
+        ("B2", "🔴 `D872`：解指/下标落在不完整指针基类、求值语境下才问；`->`/`.` 成员位那一侧（`B3`/`B4`）gcc 交 `invalid use of undefined type`、本站仍交 `no member named`（`E1160`），归本户残面、由 `.work_tmp/st_d872/...` 与 `tests/targets/errors.rs` 的 `M18`/`M19` 钉住现状、本户不改；`B2` 的下标 gcc 在 `1:49` 与 `1:48` 各发一枚同句、本站只发一枚 ⇒ 也归残面（DIFF-sent）。"),
+        ("B3", "🔴 `D872`：解指/下标落在不完整指针基类、求值语境下才问；`->`/`.` 成员位那一侧（`B3`/`B4`）gcc 交 `invalid use of undefined type`、本站仍交 `no member named`（`E1160`），归本户残面、由 `.work_tmp/st_d872/...` 与 `tests/targets/errors.rs` 的 `M18`/`M19` 钉住现状、本户不改；`B2` 的下标 gcc 在 `1:49` 与 `1:48` 各发一枚同句、本站只发一枚 ⇒ 也归残面（DIFF-sent）。"),
+        ("B4", "🔴 `D872`：解指/下标落在不完整指针基类、求值语境下才问；`->`/`.` 成员位那一侧（`B3`/`B4`）gcc 交 `invalid use of undefined type`、本站仍交 `no member named`（`E1160`），归本户残面、由 `.work_tmp/st_d872/...` 与 `tests/targets/errors.rs` 的 `M18`/`M19` 钉住现状、本户不改；`B2` 的下标 gcc 在 `1:49` 与 `1:48` 各发一枚同句、本站只发一枚 ⇒ 也归残面（DIFF-sent）。"),
     ];
     assert_eq!(residual.len(), 3, "残面枚数与尺不符");
     for (tag, owner) in residual {

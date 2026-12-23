@@ -754,7 +754,7 @@ fn bmf_search_dirs(cfg: &Config, input: &std::path::Path) -> Vec<PathBuf> {
 /// - 宿主 cc 调用、临时 `.c` 落地、`E0504`/`E0503`/`E0202` 那套代码整体删除,
 ///   仓库里不再存在"C++ 产物由宿主 cc 生成"的代码路径;
 /// - `cpp::legacy` 保留**纯文本**入口 `lower_to_c`, 只服务
-///   `tests/common/harness/cpp_frontend.rs` 的 native/legacy 实体对照测试 ——
+///   `tests/harness/cpp_frontend.rs` 的 native/legacy 实体对照测试 ——
 ///   它不产出 `.o`, 与 D1 无关 (物理删除 legacy 子模块属后续清理项);
 /// - `--cxx-native=off` → `E0505` (请求的后端已删除);
 ///   Auto 下 native 拒绝 → `E0500` (native 自己的缺口), 不再回落。

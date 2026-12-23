@@ -1,6 +1,6 @@
-// tests/integration.rs — 唯一 cargo integration target 壳。
+// tests/integration/main.rs — 唯一 cargo integration target 壳。
 // 全部测试按主题位于 tests/integration/*.rs，由本壳以下方的 include 指令文本级粘贴聚合，
-// 公共助手位于 tests/common/harness.rs。子文件内不得再写 use/mod/fn main，
+// 公共助手位于 tests/harness/mod.rs。子文件内不得再写 use/mod/fn main，
 // 导入权归本壳（规则 2）。
 use dcc::ast::{
     Block, BlockItem, Case, Decl, EnumDef, Expr, Field, FuncDecl, Ident, InitItem, Param, QualType,
@@ -33,72 +33,72 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-#[path = "common/harness.rs"]
+#[path = "../harness/mod.rs"]
 mod harness;
 use harness::*;
 
-include!("integration/c_lang.rs");
+include!("c_lang.rs");
 
-include!("integration/c_asm.rs");
+include!("c_asm.rs");
 
-include!("integration/c_kernel.rs");
+include!("c_kernel.rs");
 
-include!("integration/c_attr_builtin.rs");
+include!("c_attr_builtin.rs");
 
-include!("integration/c_pp_c23.rs");
+include!("c_pp_c23.rs");
 
-include!("integration/c_pp_cache.rs");
+include!("c_pp_cache.rs");
 
-include!("integration/c_abi_vararg.rs");
+include!("c_abi_vararg.rs");
 
-include!("integration/c_link_debug.rs");
+include!("c_link_debug.rs");
 
-include!("integration/c_cross.rs");
+include!("c_cross.rs");
 
-include!("integration/c_sanitizer.rs");
+include!("c_sanitizer.rs");
 
-include!("integration/cpp_lang.rs");
+include!("cpp_lang.rs");
 
-include!("integration/cpp_stdlib.rs");
+include!("cpp_stdlib.rs");
 
-include!("integration/cpp_runtime.rs");
+include!("cpp_runtime.rs");
 
-include!("integration/opt.rs");
+include!("opt.rs");
 
-include!("integration/opt_licm.rs");
+include!("opt_licm.rs");
 
-include!("integration/opt_ssa_gate.rs");
+include!("opt_ssa_gate.rs");
 
-include!("integration/opt_inline_matrix.rs");
+include!("opt_inline_matrix.rs");
 
-include!("integration/stage_c_ipa.rs");
+include!("stage_c_ipa.rs");
 
-include!("integration/p16_rotation.rs");
+include!("p16_rotation.rs");
 
-include!("integration/p16_dump.rs");
+include!("p16_dump.rs");
 
-include!("integration/codegen_cold_layout.rs");
+include!("codegen_cold_layout.rs");
 
-include!("integration/codegen_param_home.rs");
+include!("codegen_param_home.rs");
 
-include!("integration/codegen_frame_facts.rs");
+include!("codegen_frame_facts.rs");
 
-include!("integration/xfail.rs");
+include!("xfail.rs");
 
-include!("integration/glue_misc.rs");
+include!("glue_misc.rs");
 
-include!("integration/parallel_rodata.rs");
+include!("parallel_rodata.rs");
 
-include!("integration/dwarf_gdb.rs");
+include!("dwarf_gdb.rs");
 
-include!("integration/stage_d_mir.rs");
-include!("integration/stage_e_mir_inline.rs");
-include!("integration/x86_shared_mir.rs");
+include!("stage_d_mir.rs");
+include!("stage_e_mir_inline.rs");
+include!("x86_shared_mir.rs");
 
-include!("integration/ast_layout.rs");
+include!("ast_layout.rs");
 
-include!("integration/public_api.rs");
+include!("public_api.rs");
 
-include!("integration/cpp_symbols.rs");
+include!("cpp_symbols.rs");
 
-include!("integration/tool_contracts.rs");
+include!("tool_contracts.rs");

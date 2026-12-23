@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 
 // 帧槽事实 / 屏障重划 / 非局部控制流护栏的「能变红」判据
 //

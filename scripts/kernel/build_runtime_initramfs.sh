@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # 构建运行时/模块闭环用的 initramfs：
-#   busybox(static) + /init(tests/runtime/init.sh) + /t /t2(gcc -static)
+#   busybox(static) + /init(tests/initramfs/init.sh) + /t /t2(gcc -static)
 #   + hello.ko(dcc, out-of-tree) + configs.ko(树内 CONFIG_IKCONFIG=m)
 # 产物：$DCC_REPO/initramfs/runtime.cpio.gz
 #
@@ -27,9 +27,9 @@ echo "configs: $CONFIGS_KO"
 echo "output:  $OUTPUT"
 
 for f in "$BUSYBOX" "$HELLO_KO" "$CONFIGS_KO" \
-         "$DCC_REPO/tests/runtime/init.sh" \
-         "$DCC_REPO/tests/runtime/init.c" \
-         "$DCC_REPO/tests/runtime/t2.c"; do
+         "$DCC_REPO/tests/initramfs/init.sh" \
+         "$DCC_REPO/tests/initramfs/init.c" \
+         "$DCC_REPO/tests/initramfs/t2.c"; do
     [[ -f "$f" ]] || { echo "FAIL: missing $f"; exit 1; }
 done
 for tool in cpio gzip gcc file; do
@@ -40,15 +40,15 @@ rm -rf "$ROOTFS"
 mkdir -p "$ROOTFS"/{bin,dev,proc,sys,mnt}
 
 # 用户态测试程序（宿主 gcc，静态链接）
-gcc -static -O2 -pthread -o "$ROOTFS/t" "$DCC_REPO/tests/runtime/init.c"
-gcc -static -O2 -o "$ROOTFS/t2" "$DCC_REPO/tests/runtime/t2.c"
+gcc -static -O2 -pthread -o "$ROOTFS/t" "$DCC_REPO/tests/initramfs/init.c"
+gcc -static -O2 -o "$ROOTFS/t2" "$DCC_REPO/tests/initramfs/t2.c"
 for f in t t2; do
     file "$ROOTFS/$f" | grep -q 'statically linked' \
         || { echo "FAIL: $f 不是静态链接"; exit 1; }
 done
 
 # /init 脚本 + busybox + 模块
-cp "$DCC_REPO/tests/runtime/init.sh" "$ROOTFS/init"
+cp "$DCC_REPO/tests/initramfs/init.sh" "$ROOTFS/init"
 chmod 755 "$ROOTFS/init"
 cp "$BUSYBOX" "$ROOTFS/bin/busybox"
 chmod 755 "$ROOTFS/bin/busybox"

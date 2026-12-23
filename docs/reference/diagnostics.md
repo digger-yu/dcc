@@ -1,7 +1,7 @@
 # DCC 错误诊断码参考
 
 > 最后更新：2026-12-02（补录第 7.5 节：源码中已存在但此前未成节的码）
-> 实现：`src/diagnostics.rs` · 回归：`tests/errors.rs` + `tests/fixtures/errors/`
+> 实现：`src/diagnostics.rs` · 回归：`tests/targets/errors.rs` + `tests/fixtures/errors/`
 > 一致性自检：`grep -rhoE 'Diagnostic::(err|warn)\("E0[0-9]{3}"' src/ | grep -oE 'E0[0-9]{3}' | sort -u`
 > 与本文码表应无差集（注释里出现的码不计）。
 
@@ -161,7 +161,7 @@ SARIF 输出经 `render_sarif` 统一序列化，消息体走 JSON 转义（`"` 
 **CLI 形式的 E0100**：无输入文件时，`cli.rs` 直接输出 `dcc: error: no input file`（无 `[E0100]`），exit 2。语义等价于 Diagnostic E0100。
 
 **E0103/E0104 的 snapshot 形式**：两者只能由多 TU 模块场景触发（需先 `--emit-module-file` 产出 BMF），
-因此不用 `tests/fixtures/errors/*.c` 单文件快照，而由 `tests/integration.rs` 里的
+因此不用 `tests/fixtures/errors/*.c` 单文件快照，而由 `tests/integration/main.rs` 里的
 `cpp_module*` / `cpp_odr_*` 集成测试直接断言 stderr 文本与退出码。
 
 ---
@@ -433,7 +433,7 @@ dcc: error: <message>
 
 | 项目 | 说明 |
 |------|------|
-| 版本常量 | `tests/errors.rs` 中 `DIAGNOSTIC_FORMAT_VERSION`（当前 **1**） |
+| 版本常量 | `tests/targets/errors.rs` 中 `DIAGNOSTIC_FORMAT_VERSION`（当前 **1**） |
 | 结构校验 | `validate_diagnostic_snapshot()`：首行码、` --> <file>:`、gutter、caret |
 | 黄金样例 | `diagnostic_format.stderr.snap`（E0004 canonical 格式） |
 | **E1186** | `duplicate ‘constexpr’` | 本条声明说明符串里 `constexpr` 写了两遍 | 🟢 `D958` 站立：落点是**本条声明串的起点**（🟢 `D712` 那枚 `specifier_run_sp`，宿主 `AC4` 实测 `1:1`）；串首一圈 + 说明符串三圈共用 `d958_take_constexpr` 一座（份数由形状册钉）。反面锚 `AC29`（两条各带一枚）两侧都 `rc=0`。 | 🟢 `D958` 站 lib 两本（正面 13 枚 + 反面 7 枚）+ integration 一枚腿（13 拒 + 7 反面） |

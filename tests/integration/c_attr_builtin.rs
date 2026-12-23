@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 
 /// void __attribute__(...) *fn(): 属性在返回类型与指针声明符之间
 #[test]
@@ -557,7 +557,7 @@ fn attr_target_clones_compile_and_run() {
 //
 // 共用的 ELF 取数与编链助手（`elf64_rela` / `elf64_section_names` / `elf64_syms_by_type` /
 // `elf64_all_rela` / `dcc_link_exe` / `dcc_obj_bytes` / `assert_dynamically_linked`）住在
-// `tests/common/harness.rs`：要求主题子文件里 `^fn` 数 == 测试属性数，而且
+// `tests/harness/mod.rs`：要求主题子文件里 `^fn` 数 == 测试属性数，而且
 // `c_link_debug.rs` 也在用同一批取数助手。
 
 /// **已修**（前身是三态哨兵 `target_clones_diverts_to_static_link_is_known_defect`，

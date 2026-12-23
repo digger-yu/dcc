@@ -1,8 +1,8 @@
 //! 驱动 CLI 面助手：待测 `dcc` 可执行入口、临时源文件/目录、夹具根目录，
 //! 以及 C++ 后端**路径选择**（`--cxx-native=auto|off|on`）契约用例需要的两类源文件。
 //!
-//! 由 `tests/common/harness.rs` 挂载，经 `pub(crate) use` 注入 integration crate root，
-//! 供 `tests/integration/cpp_runtime.rs` 的路径契约测试与 `tests/profile.rs` 复用
+//! 由 `tests/harness/mod.rs` 挂载，经 `pub(crate) use` 注入 integration crate root，
+//! 供 `tests/integration/cpp_runtime.rs` 的路径契约测试与 `tests/targets/profile.rs` 复用
 //! （profile 不再自带一份 `dcc()` / 夹具路径逻辑）。这里只放“驱动 / 命令行”侧的
 //! 助手；AST/HIR 侧的对照助手在 `cpp_frontend.rs`。
 

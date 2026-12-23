@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 // AST 节点尺寸守卫 —— `docs/design/alloc-arena-interning-plan.md` §2 的可执行版本。
 //
 // 为什么必须入库：载荷抽稀（P1）的每一刀收益都由"当前最大变体"决定，而

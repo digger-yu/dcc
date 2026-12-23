@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 
 // SSA 管线准入、重建顺序与循环形态的执行级门禁
 //
@@ -115,7 +115,7 @@
 //
 // 全部通过 `run_gcc_cross_check_opt` 运行：带 `-O` 档位、带超时、与 gcc 逐字节对照。
 // 共用的逐档对照助手 `assert_all_levels_match_gcc`、汇编归一助手 `asm_body` 与
-// 开关对照助手 `dcc_asm_with_pipe` 都住在 `tests/common/harness.rs`。
+// 开关对照助手 `dcc_asm_with_pipe` 都住在 `tests/harness/mod.rs`。
 
 #[test]
 fn ssa_gate_switch_loop_matches_gcc_at_all_levels() {

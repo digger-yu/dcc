@@ -1171,7 +1171,7 @@ block，`regalloc` 把它从 `%r12` 赶到栈（`skip i: not-defined-in-entry-bl
 26/49/70/75 ms——O1 只比 O0 贵 20%，O2 因整条 SSA 往返翻倍。四档产物 md5 互不相同。
 
 本机沙箱有 10 条 sanitizer/gdb 用例不可运行（`RLIMIT_DATA` 容不下 ASan shadow，`ptrace` 被
-seccomp 拒绝），宿主 gcc 构的程序同样失败，故 `tests/common/harness.rs` 探测后跳过；
+seccomp 拒绝），宿主 gcc 构的程序同样失败，故 `tests/harness/mod.rs` 探测后跳过；
 其它失败原因照常报红。
 
 ### 10.3 SSA 往返的平方级坍塌（原架构 §8）

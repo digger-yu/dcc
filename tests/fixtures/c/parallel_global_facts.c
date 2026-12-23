@@ -12,7 +12,7 @@
  *    串行 1458B / 并行 1610B）。
  * 3. 全局**初值**。`seeded` 的初始化字节决定发射点能不能像串行那样折叠常量。
  *
- * 判据（`tests/reproducibility.rs::parallel_codegen_preserves_program_level_facts`）：
+ * 判据（`tests/targets/reproducibility.rs::parallel_codegen_preserves_program_level_facts`）：
  * 同一份源 `-O2 -c` 在默认（并行）与 `DCC_NO_PARALLEL=1`（串行）下的 `.o`
  * **逐字节相同**。本夹具刻意不含字符串/浮点字面量，因此 N10（并行 `.rodata`
  * 内部化重复）不会干扰这条判据 —— 那才有资格要「整文件相同」而不是「只看 .text」。

@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo test target
+// included from tests/integration/main.rs — not a standalone cargo test target
 
 // 形参当家（`DCC_HOME_PARAMS`）的执行级与结构级判据
 //

@@ -22,7 +22,7 @@
 //! lower.rs 的实现可逐步迁入 `expr` / `layout` / `runtime` 子模块, 但本入口的签名保持稳定。
 //!
 //! 现在唯一的调用方是 native/legacy **实体集合对照**测试
-//! (`tests/common/harness/cpp_frontend.rs` 的 `lower_both`), 用来检查 native 认下的
+//! (`tests/harness/cpp_frontend.rs` 的 `lower_both`), 用来检查 native 认下的
 //! 实体集合与 legacy 文本里的实体集合是否一致 —— 该用途不产出任何目标文件。
 //!
 //! 注意: native 路径 (sema → hir → abi_layout → lower_ir) 是唯一 C++ 后端。

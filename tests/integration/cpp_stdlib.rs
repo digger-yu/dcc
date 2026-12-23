@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 
 // C++: Standard Library Extensions (filesystem / thread / mutex / chrono / expected /
 // flat_map / multi_index / regex / ranges / concepts / modules)

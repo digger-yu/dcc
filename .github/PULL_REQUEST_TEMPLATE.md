@@ -19,7 +19,7 @@
 
 - [ ] 新增 / 改名的 fixture 已挂载测试：它至少被某个 `.rs` 的 `include_str!("../fixtures/…")` / `.join("…")`、
       或某个 `scripts/**/*.sh`、或外部套件清单（白名单）引用一次，不属于 `_archive/`
-- [ ] 新增 / 迁移的 `#[test]` 已进入对应主题子文件 `tests/integration/<theme>.rs`（不是写进 `tests/integration.rs` 壳；
+- [ ] 新增 / 迁移的 `#[test]` 已进入对应主题子文件 `tests/integration/<theme>.rs`（不是写进 `tests/integration/main.rs` 壳；
       子文件内不写 `use` / `mod`，路径一律 `../fixtures/`）
 - [ ] 已本地跑过 `bash scripts/fixtures/check.sh` 且 exit 0（未把 `UNREFERENCED:` / `MISSING:` /
       `FORBIDDEN-NAME:` / `FORBIDDEN-ARCHIVE-REF:` / `DIR-MISMATCH:` 留给自己）
@@ -39,7 +39,7 @@
 
 ```bash
 cargo build --tests
-cargo test --release                          # 全部 6 个顶层 target
+cargo test --release                          # 全部 8 个顶层 target
 bash scripts/fixtures/check.sh
 bash scripts/fixtures/selftest.sh
 ```
@@ -48,7 +48,7 @@ bash scripts/fixtures/selftest.sh
 
 ## 结构与纪律
 
-- [ ] 未修改 `tests/integration.rs` 壳的 `include!` 列表以外的顶层 target 数量（终态 8 个）
+- [ ] 未修改 `tests/targets/*.rs` 独立 target 数量与 `tests/integration/main.rs` 壳的 `include!` 列表（终态 8 个）
 - [ ] 未新增 `m\d+_` / `test_` 前缀 fixture，未把 `.cpp` 放进 `fixtures/c/`、`.c` 放进 `fixtures/cpp/`
 - [ ] 本 PR 不夹带与主题无关的功能 / bug 修复（freeze 纪律，见 [`tests/README.md`](../tests/README.md) 第 2.1 节）
 - [ ] fixture 的移动 / 改名一律 `git mv`，与引用改写在同一提交

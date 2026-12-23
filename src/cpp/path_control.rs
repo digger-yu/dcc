@@ -222,7 +222,7 @@ pub fn global_stats() -> &'static PathStats {
 /// 实际执行 legacy lowering: 完整 C 源码字符串.
 ///
 /// Step 2 (D1) 之后这**不是编译路径**: 产物文本不再交给任何编译器, 只有
-/// native/legacy 实体对照测试 (`tests/common/harness/cpp_frontend.rs`) 会调它,
+/// native/legacy 实体对照测试 (`tests/harness/cpp_frontend.rs`) 会调它,
 /// 用来检查"native 认下的实体集合"与"legacy 文本里的实体集合"是否一致。
 ///
 /// - 接受完整 C++ AST (`Vec<CppDecl>`), 转发给 `cpp::legacy::lower_to_c`

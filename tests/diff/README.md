@@ -30,16 +30,16 @@
 make build
 
 # 运行所有测试
-./tests/diff_test/diff_test.sh
+./tests/diff/run.sh
 
 # 运行单个测试
-./tests/diff_test/diff_test.sh simple_add
+./tests/diff/run.sh simple_add
 
 # 列出可用测试
-./tests/diff_test/diff_test.sh --list
+./tests/diff/run.sh --list
 
 # 详细输出
-./tests/diff_test/diff_test.sh --verbose
+./tests/diff/run.sh --verbose
 ```
 
 ## 输出示例
@@ -52,7 +52,7 @@ make build
 [INFO] Testing: simple_add
 Extracted: /tmp/dcc-diff-test-xxx/simple_add/simple_add_dcc.{symbols,relocs,sections}
 Extracted: /tmp/dcc-diff-test-xxx/simple_add/simple_add_gcc.{symbols,relocs,sections}
-Report generated: /root/dcc/tests/diff_test/reports/simple_add_report.txt
+Report generated: /root/dcc/tests/diff/reports/simple_add_report.txt
 
 ┌─────────────────────────────────────────┐
 │           TEST SUMMARY                  │
@@ -112,14 +112,14 @@ Relocation type distribution:
 
 ```bash
 # 创建新测试用例
-cat > tests/diff_test/fixtures/my_test.c << 'EOF'
+cat > tests/diff/fixtures/my_test.c << 'EOF'
 int my_function(int x) {
     return x * 2;
 }
 EOF
 
 # 运行测试
-./tests/diff_test/diff_test.sh my_test
+./tests/diff/run.sh my_test
 ```
 
 ## 常见差异类型
@@ -151,8 +151,8 @@ SIZE(dcc=78 vs gcc=24)
 ## 架构
 
 ```
-tests/diff_test/
-├── diff_test.sh          # 主入口脚本
+tests/diff/
+├── run.sh          # 主入口脚本
 ├── lib/
 │   ├── elf_dump.sh       # ELF 信息提取（符号表、重定位）
 │   └── compare.sh        # 结构化对比逻辑

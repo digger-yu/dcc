@@ -1,4 +1,4 @@
-// tests/errors.rs - 错误诊断 snapshot 回归
+// tests/targets/errors.rs - 错误诊断 snapshot 回归
 //
 // 错误码详细说明: docs/reference/diagnostics.md
 // 每个用例：tests/fixtures/errors/<name>.c + <name>.stderr.snap

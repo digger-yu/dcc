@@ -91,7 +91,7 @@ impl Preprocessor {
 //      覆盖。症状是"偶发一条用例红, 重跑又绿", 且线程数一改一改。
 //   2. `HOME` 设了不还: 用例结尾 `remove_dir_all` 之后, 进程里剩下所有用例的缓存根都
 //      指向一个不存在的目录, 缓存静默失效 —— 用例之间因此互相可见, 结果取决于交错顺序。
-// 与 `tests/common/harness.rs` 里"旋钮一律随子进程下发"是同一条纪律: 进程环境一个字都
+// 与 `tests/harness/mod.rs` 里"旋钮一律随子进程下发"是同一条纪律: 进程环境一个字都
 // 不改。`preprocess` 不起线程, 所以只对本线程可见的 thread-local 注入足够。
 #[cfg(test)]
 thread_local! {

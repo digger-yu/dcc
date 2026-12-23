@@ -5,7 +5,9 @@
 #   1. src/ 根目录只允许 lib.rs 与 main.rs。
 #   2. 源码读取型脚本的物理路径必须存在（opt 目录、cli config、debug 白名单）。
 #   3. 本次重构涉及的模块目录内单个 .rs 文件不得超过 5000 行。
-#   4. tests/ 顶层 cargo target 只允许 8 个白名单文件。
+#   4. tests/ 顶层只允许 README.md 与目录；7 个独立 cargo target 位于
+#      tests/targets/*.rs（Cargo.toml [[test]]），integration 壳位于
+#      tests/integration/main.rs，共 8 个白名单 target。
 #   5. scripts/ 顶层只允许 README.md 与约定领域目录。
 #   6. scripts/README.md 必须索引 scripts/ 下全部文件（baselines 原始数据除外）。
 #   7. docs/ 顶层只允许 README.md 与约定领域目录；docs/README.md 必须索引全部
@@ -53,18 +55,28 @@ for d in \
     done < <(find "$d" -type f -name '*.rs' | sort)
 done
 
-# 4. tests/ top-level cargo targets whitelist
+# 4. tests/ target layout whitelist (tests/<name>/main.rs)
 for t in \
-    cpp_abi_gcc_cross_check.rs disasm_snapshot.rs errors.rs g10_snapshot_baseline.rs \
-    integration.rs perf_regression.rs profile.rs reproducibility.rs; do
-    [ -f "tests/$t" ] || err "缺少 tests 顶层 target: tests/$t"
+    cpp_abi_gcc_cross_check disasm_snapshot errors g10_snapshot_baseline \
+    perf_regression profile reproducibility; do
+    [ -f "tests/targets/$t.rs" ] || err "缺少 tests target: tests/targets/$t.rs"
 done
+[ -f tests/integration/main.rs ] || err "缺少 integration 壳: tests/integration/main.rs"
 while IFS= read -r f; do
-    case "${f##*/}" in
-        cpp_abi_gcc_cross_check.rs|disasm_snapshot.rs|errors.rs|g10_snapshot_baseline.rs|integration.rs|perf_regression.rs|profile.rs|reproducibility.rs) ;;
-        *) err "tests/ 顶层出现白名单外 cargo target: $f" ;;
+    [ "${f##*/}" = README.md ] || err "tests/ 顶层出现未归位文件: $f"
+done < <(find tests -maxdepth 1 -type f | sort)
+while IFS= read -r f; do
+    case "${f#tests/}" in
+        integration/main.rs) ;;
+        *) err "tests/ 出现白名单外 main.rs target: $f" ;;
     esac
-done < <(find tests -maxdepth 1 -type f -name '*.rs' | sort)
+done < <(find tests -mindepth 2 -maxdepth 2 -type f -name 'main.rs' | sort)
+while IFS= read -r f; do
+    case "${f#tests/}" in
+        targets/cpp_abi_gcc_cross_check.rs|targets/disasm_snapshot.rs|targets/errors.rs|targets/g10_snapshot_baseline.rs|targets/perf_regression.rs|targets/profile.rs|targets/reproducibility.rs) ;;
+        *) err "tests/targets/ 出现白名单外文件: $f" ;;
+    esac
+done < <(find tests/targets -maxdepth 1 -type f 2>/dev/null | sort)
 
 # 5. scripts/ top-level whitelist
 while IFS= read -r f; do

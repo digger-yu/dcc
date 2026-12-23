@@ -8,10 +8,11 @@ export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 # 依赖: 仅 bash + coreutils + awk/sed/grep/find —— 不使用 python/perl/ruby/jq
 #
 # 输入:
-#   tests/integration/*.rs        24 个主题子文件（被壳 include!，非独立 target）
-#   tests/*.rs                    7 个顶层 target（含壳 tests/integration.rs）
-#   tests/common/harness.rs       公共 harness —— 判据面的真值来源
-#   tests/common/harness/*.rs     harness 子模块（elf / cpp_frontend / driver_cli / probe）
+#   tests/integration/*.rs        主题子文件（被 tests/integration/main.rs include!）
+#   tests/targets/*.rs            独立顶层 target（Cargo.toml [[test]]）
+#   tests/integration/main.rs     集成测试壳
+#   tests/harness/mod.rs       公共 harness —— 判据面的真值来源
+#   tests/harness/*.rs     harness 子模块（elf / cpp_frontend / driver_cli / probe）
 #   tests/fixtures/               磁盘真值（fixture 解析与存在性）
 # 输出:
 #   只重写 docs/reference/test_coverage.md 中
@@ -101,7 +102,7 @@ export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 #              那一族负责，不会被这些标签抬高或掩盖。
 #
 # 第二批量：`tests/integration/` 的主题子文件只能有 `#[test] fn`（STRUCT-HELPER），
-# 所以原先写在子文件里的 17 个助手统一上移到 `tests/common/harness/probe.rs`：
+# 所以原先写在子文件里的 17 个助手统一上移到 `tests/harness/probe.rs`：
 #   run        cold_outline_pair / param_home_run / run_exe_and_check：编译后真的把
 #              夹具跑起来读退出码与 stdout（两档对照），运行时行为就是判据本身。
 #   compile    compile_only / compile_s1_with / region_obj_with_env /
@@ -120,14 +121,14 @@ export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 #              regex_like_numeric_ref：纯字符串谓词。
 #
 # 顶层 target 的本地助手同样要登记（JAC-UNMAPPED 拦）：
-#   tests/disasm_snapshot.rs    snapshots_root / is_hex_byte / read_config /
+#   tests/targets/disasm_snapshot.rs    snapshots_root / is_hex_byte / read_config /
 #                               unified_diff / strip_rep_segments → aux（路径、
 #                               字符串谓词、配置解析、文本 diff 渲染、快照行的
 #                               rep 段归一）；run_case → compile（编译 +
 #                               objdump + 快照文本比对，不跑产物）。
-#   tests/integration.rs (壳)   ascii_quotes → aux（把宿主 gcc 的 U+2018/2019/
+#   tests/integration/main.rs (壳)   ascii_quotes → aux（把宿主 gcc 的 U+2018/2019/
 #                               201c/201d 引号折成 ASCII，与 strip_ansi 同类）。
-#   tests/g10_snapshot_baseline.rs  sha256 / sha256_hex / sha256_path → aux（纯计算）；
+#   tests/targets/g10_snapshot_baseline.rs  sha256 / sha256_hex / sha256_path → aux（纯计算）；
 #                               elf64_text → compile（解析 ELF 文本节）；
 #                               compile_to_o → compile（只编到 .o 取字节）。
 #
@@ -201,13 +202,13 @@ fi
 cd "$REPO_ROOT" || fatal "无法进入仓库根目录: $REPO_ROOT"
 command -v awk >/dev/null 2>&1 || fatal "awk 不可用（抽取器依赖 awk）"
 
-SHELL_RS="tests/integration.rs"
+SHELL_RS="tests/integration/main.rs"
 HARNESS_SRCS=()
-[[ -f tests/common/harness.rs ]] && HARNESS_SRCS+=(tests/common/harness.rs)
-if [[ -d tests/common/harness ]]; then
-    for h in tests/common/harness/*.rs; do [[ -f "$h" ]] && HARNESS_SRCS+=("$h"); done
-fi
-[[ ${#HARNESS_SRCS[@]} -gt 0 ]] || fatal "未发现 tests/common/harness*.rs（判据面真值缺失）"
+[[ -f tests/harness/mod.rs ]] && HARNESS_SRCS+=(tests/harness/mod.rs)
+for h in tests/harness/*.rs; do
+    [[ -f "$h" ]] && HARNESS_SRCS+=("$h")
+done
+[[ ${#HARNESS_SRCS[@]} -gt 0 ]] || fatal "未发现 tests/harness/*.rs（判据面真值缺失）"
 [[ -f "$SHELL_RS" ]] || fatal "$SHELL_RS 不存在（壳文件是主题归属的权威顺序）"
 [[ -d tests/fixtures ]] || fatal "tests/fixtures 不存在（夹具磁盘真值缺失）"
 [[ -f "$DOC" ]] || fatal "$DOC 不存在：生成器只重写既有文档，不代为新建"
@@ -228,16 +229,15 @@ while IFS= read -r inc; do
     [[ -n "$inc" ]] || continue
     [[ -f "$inc" ]] || fatal "壳 include! 指向不存在的文件: $inc"
     THEME_FILES+=("$inc")
-done < <(grep -oE 'include!\("[^"]+"\)' "$SHELL_RS" | sed -E 's|include!\("([^"]+)"\)|tests/\1|')
+done < <(grep -oE 'include!\("[^"]+"\)' "$SHELL_RS" | sed -E 's|include!\("([^"]+)"\)|tests/integration/\1|')
 [[ ${#THEME_FILES[@]} -gt 0 ]] || fatal "$SHELL_RS 中没有 include!（扫描面为 0，拒绝假绿）"
 
 TOP_FILES=()
-for t in tests/*.rs; do
+for t in tests/targets/*.rs; do
     [[ -f "$t" ]] || continue
-    [[ "$t" == "$SHELL_RS" ]] && continue
     TOP_FILES+=("$t")
 done
-[[ ${#TOP_FILES[@]} -gt 0 ]] || fatal "tests/*.rs 顶层 target 为 0（扫描面为空，拒绝假绿）"
+[[ ${#TOP_FILES[@]} -gt 0 ]] || fatal "tests/targets/*.rs 顶层 target 为 0（扫描面为空，拒绝假绿）"
 ALL_FILES=("${THEME_FILES[@]}" "${TOP_FILES[@]}" "$SHELL_RS")
 for f in "${ALL_FILES[@]}"; do [[ -r "$f" ]] || fatal "输入不可读: $f"; done
 
@@ -790,7 +790,7 @@ for f in "${THEME_FILES[@]}"; do
 done
 
 inc_cnt=$(grep -c 'include!("' "$SHELL_RS")
-file_cnt=$(ls tests/integration/*.rs 2>/dev/null | wc -l | tr -d ' ')
+file_cnt=$(find tests/integration -maxdepth 1 -type f -name '*.rs' ! -name 'main.rs' | wc -l | tr -d ' ')
 [[ "$inc_cnt" == "$file_cnt" ]] ||
     note_err "STRUCT-INCLUDE: $SHELL_RS 的 'include!(\"' 条数 $inc_cnt != tests/integration/*.rs 个数 $file_cnt"
 
@@ -808,9 +808,9 @@ END { print c + 0 }' tests/integration/*.rs 2>/dev/null)
     note_err "STRUCT-HELPER: tests/integration/*.rs 的 ^fn 数 $theme_fn != #[test] 数 $theme_expect"
 
 # C++ ABI 夹具族对账：人工小节「C++ ABI 五主题」引用的行号与组集合，
-# 必须与 tests/cpp_abi_gcc_cross_check.rs 的代码真值逐条一致。行号是抄来的，
+# 必须与 tests/targets/cpp_abi_gcc_cross_check.rs 的代码真值逐条一致。行号是抄来的，
 # 代码不会自己打招呼就移动，所以这里把它变成会红的断言（ABI-CITE-STALE）。
-ABI_RS="tests/cpp_abi_gcc_cross_check.rs"
+ABI_RS="tests/targets/cpp_abi_gcc_cross_check.rs"
 ABI_META_FN="cpp_abi_groups_are_all_covered"
 if [[ ! -f "$ABI_RS" ]]; then
     note_err "ABI-GROUP-DRIFT: $ABI_RS 不存在，无法对账 C++ ABI 主题小节"
@@ -882,7 +882,7 @@ top_rows=$(awk -F'\t' '$1 !~ /^tests\/integration\// { c++ } END { print c + 0 }
     echo "|------|--------|"
     echo "| 主题子文件（\`tests/integration/*.rs\`） | ${#THEME_FILES[@]} |"
     echo "| 主题子文件里的 \`#[test]\` | $theme_expect |"
-    echo "| 顶层 target（\`tests/*.rs\`，含壳） | $(( ${#TOP_FILES[@]} + 1 )) |"
+    echo "| 顶层 target（\`tests/targets/*.rs\` + 壳） | $(( ${#TOP_FILES[@]} + 1 )) |"
     echo "| 顶层 target 里的 \`#[test]\`（不含主题） | $top_rows |"
     echo "| 索引数据行合计 | $((theme_rows + top_rows)) |"
     echo

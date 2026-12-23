@@ -124,7 +124,7 @@ function flush_row() {
     sub(/^ +/, "", t)
     sub(/ *\(.*/, "", t)              # 去掉 " (target/release/deps/...)"
     sub(/^Running unittests /, "", t)  # 表里只留 "src/lib.rs"
-    sub(/^Running /, "", t)            # 只留 "tests/integration.rs"
+    sub(/^Running /, "", t)            # 只留 "tests/integration/main.rs"
     if (t != "") { flush_row(); cur = t }
     next
 }

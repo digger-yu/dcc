@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 
 #[test]
 fn unknown_typedef_is_not_coerced_to_int() {

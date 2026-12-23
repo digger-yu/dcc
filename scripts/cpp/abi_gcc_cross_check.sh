@@ -10,7 +10,7 @@
 # - cpp_abi_eh        (zero-cost EH 抛出-栈展开-捕获与清理顺序)
 # - cpp_abi_template  (模板实例的编译期常量与依赖名折叠)
 #
-# 新增分组目录会被自动纳入 (find cpp_abi_*/*.cpp); tests/cpp_abi_gcc_cross_check.rs
+# 新增分组目录会被自动纳入 (find cpp_abi_*/*.cpp); tests/targets/cpp_abi_gcc_cross_check.rs
 # 里的 cpp_abi_groups_are_all_covered 会强制新分组同时登记成 cargo 测试。
 #
 # 夹具约定: 自己 printf 出全部观察值, 不依赖返回值编码, 这样一处不一致就能

@@ -95,7 +95,7 @@ fn sha256_hex(data: &[u8]) -> String {
     sha256(data).iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-// ELF64 .text extraction (mirrors tests/common/harness/elf.rs minimal slice)
+// ELF64 .text extraction (mirrors tests/harness/elf.rs minimal slice)
 fn elf64_text(data: &[u8]) -> Option<&[u8]> {
     fn read_cstr(b: &[u8]) -> String {
         let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());

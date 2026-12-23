@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 // N10：并行发射下的 `.rodata` 内部化必须与串行发射**产出同一个 `.o`**。
 //
 // 缺陷本体（`docs/architecture/p12-physreg-spill-design.md` N10 行 / 设计见）：

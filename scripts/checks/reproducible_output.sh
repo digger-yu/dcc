@@ -6,7 +6,7 @@ export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
 #   determinism : 同一二进制、同一输入连跑 N 次，产物字节必须全等（可重现构建）
 #   drift       : 两个二进制（重构前/后）对同一输入，产物必须等价（零回归）
 #
-# 为什么单独存在: `tests/integration.rs` 里的 cross 测试只校验 ELF magic，
+# 为什么单独存在: `tests/integration/main.rs` 里的 cross 测试只校验 ELF magic，
 # 抓不到"每次跑都不一样"；而人工 golden diff 又抓不到"顺序置换"。
 #
 # ⚠️ 判据教训（本脚本的核心价值）：

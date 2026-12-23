@@ -1579,7 +1579,7 @@ fn input_lang_from_name(name: &str) -> Result<InputLang, CliError> {
 /// | `kernel/sched/core.i -O2` | 9.27 s / 8.91 s | 13.22 s / 57.70 s |
 /// | `fs/open.i -O2` | 2.17 s / 2.00 s | 2.68 s / 5.75 s |
 ///
-/// 另有未修的不变式缺口（并行与串行的 `.o` 不逐字节相同，`tests/reproducibility.rs`
+/// 另有未修的不变式缺口（并行与串行的 `.o` 不逐字节相同，`tests/targets/reproducibility.rs`
 /// 里记为 N10），所以并行不能回到默认值 —— 它现在只是显式 opt-in。
 /// * `DCC_PARALLEL=1`：显式请求并行；
 /// * `DCC_NO_PARALLEL=1`：仍然是否决开关（优先级更高，老脚本不受影响）。

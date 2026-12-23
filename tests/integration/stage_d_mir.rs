@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 
 // Stage D: MIR instruction selection (safe LEA, memory addressing, constant
 // multiply), two-address coalescing and block layout.

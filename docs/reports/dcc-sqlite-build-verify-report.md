@@ -893,7 +893,7 @@ three gates off vs on):
   501 deletions.
 - `tests/fixtures/g10_{struct,float,stmt_expr}.sha256`: `.text` drift from
   the same pass (`builtin_lowlevel`/`string_const` re-hashed identical).
-- `tests/disasm_snapshot.rs`: `nopl` also folds into `<nop padding>` — the
+- `tests/targets/disasm_snapshot.rs`: `nopl` also folds into `<nop padding>` — the
   multi-byte nop is the same "never executed" padding as `90`.
 
 Correctness on the new codegen: `cargo test --release` 4 087 + 1 890 + …

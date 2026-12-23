@@ -1,4 +1,4 @@
-// included from tests/integration.rs — not a standalone cargo target
+// included from tests/integration/main.rs — not a standalone cargo target
 
 // gdb 在 dcc `-g` 的真产物里**读得到**局部变量
 //

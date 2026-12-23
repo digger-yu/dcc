@@ -124,7 +124,7 @@ CI 由 `consistency.yml:151-199` 强制：`--check docs/reference/backend_featur
 - **现状证据**：`emit/expr/call.rs:1-14,193-275`：`callee` 不是 `ExprKind::Local` 时 `callee_final = "unknown"`，随后 `emit_jal_to("unknown")` 会造一个名为 `unknown` 的 UND 符号并 `jal` 过去；不报错、不诊断。
 - **期望语义**：`(*fp)(a)`、`tbl[i](../x)`、结构体成员函数指针、`__attribute__((ifunc))` 之外的一切间接调用都应以 `jalr ra, rs, 0` 形式调用求值后的地址，不得产生符号引用。
 - **改造点**：`gen_call` 分支化：`Local` → 直接调用（CALL_PLT）；其它 → 先求值到临时寄存器（a 系列 + 栈槽），再 `jalr`；返回值/参数传递路径不变。同时 `emit_jalr` 需要从"只有 `ret`"扩展成通用三操作数形式。
-- **验收判据**：`tests/fixtures/probe/indirect_call.c`（函数指针、函数指针数组、结构体成员）编出后 `readelf -s` 不含 `unknown`；QEMU 运行输出正确；`objdump -d` 含 `jalr`。
+- **验收判据**：`tests/fixtures/probes/indirect_call.c`（函数指针、函数指针数组、结构体成员）编出后 `readelf -s` 不含 `unknown`；QEMU 运行输出正确；`objdump -d` 含 `jalr`。
 - **回归面**：直接调用的重定位类型（§7 的 CALL vs CALL_PLT）；`sret` 函数经指针调用；变参函数经指针调用。
 
 ### P0-5 传参不符合 psABI：栈参数缺失、GP/FP 未独立计数
