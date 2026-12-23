@@ -156,7 +156,9 @@ fn xmm_of(r: Reg) -> Option<u8> {
 }
 
 fn emit_mov_rr(cg: &mut Codegen, dst: u8, src: u8, width: u8) {
-    if dst == src && width >= 4 {
+    // `mov r32, r32` is not a no-op: it clears the upper 32 bits.  Only
+    // 64-bit (and narrower low-part-preserving) self moves are droppable.
+    if dst == src && width != 4 {
         return;
     }
     let mut out = Vec::new();
@@ -723,6 +725,54 @@ fn emit_alu_mem(cg: &mut Codegen, op: AluOp, dst: Reg, mem: &MemOperand) {
     push_rex(&mut out, w == 8, d, x, base, w == 1 && d >= 4);
     out.push(0x03 + digit * 8);
     push_modrm_mem(&mut out, d, base, idx, mem.disp);
+    emit(cg, &out);
+}
+
+/// Memory-destination ALU: `[mem] = [mem] op src` (`op r/m, r/imm`).
+fn emit_mem_alu(cg: &mut Codegen, op: AluOp, mem: &MemOperand, src: &Value) {
+    let Some(digit) = alu_digit(op) else { return };
+    let base = gp_of(mem.base).unwrap_or(RSP);
+    let idx = mem.index.and_then(|(r, s)| gp_of(r).map(|n| (n, s)));
+    let x = idx.map(|(n, _)| n).unwrap_or(0);
+    let w = mem.width;
+    let mut out = Vec::new();
+    match src {
+        Value::Imm(imm) => {
+            if w == 2 {
+                out.push(0x66);
+            }
+            push_rex(&mut out, w == 8, 0, x, base, false);
+            if w == 1 {
+                out.push(0x80);
+                push_modrm_mem(&mut out, digit, base, idx, mem.disp);
+                out.push(*imm as u8);
+            } else if *imm >= i8::MIN as i64 && *imm <= i8::MAX as i64 {
+                out.push(0x83);
+                push_modrm_mem(&mut out, digit, base, idx, mem.disp);
+                out.push(*imm as i8 as u8);
+            } else {
+                out.push(0x81);
+                push_modrm_mem(&mut out, digit, base, idx, mem.disp);
+                if w == 2 {
+                    out.extend_from_slice(&(*imm as u16).to_le_bytes());
+                } else {
+                    out.extend_from_slice(&(*imm as u32).to_le_bytes());
+                }
+            }
+        },
+        Value::Reg(Reg::Phys(PhysReg {
+            class: RegClass::Gp,
+            num: src_n,
+        })) => {
+            if w == 2 {
+                out.push(0x66);
+            }
+            push_rex(&mut out, w == 8, *src_n, x, base, w == 1 && *src_n >= 4);
+            out.push(alu_reg_opcode(op, w));
+            push_modrm_mem(&mut out, *src_n, base, idx, mem.disp);
+        },
+        _ => return,
+    }
     emit(cg, &out);
 }
 
@@ -3146,6 +3196,7 @@ fn emit_inst(
             volatile: _,
         } => emit_store_mem(cg, &MemOperand::new(*base, *index, *disp, *width, false), src),
         AluMem { op, dst, mem } => emit_alu_mem(cg, *op, *dst, mem),
+        MemAlu { op, mem, src } => emit_mem_alu(cg, *op, mem, src),
         CmpSetMem {
             dst,
             lhs,

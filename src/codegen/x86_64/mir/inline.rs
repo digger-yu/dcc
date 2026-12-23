@@ -397,12 +397,28 @@ pub(crate) fn selectively_inline(
         let Some(f) = find_func(prog, &name) else {
             continue;
         };
+        if f.is_noinline {
+            continue;
+        }
+        // Cheap AST prefilter before cloning/lowering: a huge source body can
+        // never pass the MIR instruction cap and would only inflate compile
+        // time and the per-TU callee cache.
+        if f.body
+            .as_ref()
+            .is_none_or(|b| b.items.len() > 64 || b.span.len > 4096)
+        {
+            continue;
+        }
         let lowered = LOWERED_CALLEES.with(|cache| {
             let mut cache = cache.borrow_mut();
             if let Some(v) = cache.get(&name) {
                 v.clone()
             } else {
-                let v = lower_mir_for_inline(cg, f, sigs).map(Rc::new);
+                // Only cache callees that actually pass the candidate cap;
+                // caching rejected large functions was the main RSS spike.
+                let v = lower_mir_for_inline(cg, f, sigs)
+                    .map(Rc::new)
+                    .filter(|m| candidate(m).is_some());
                 cache.insert(name.clone(), v.clone());
                 v
             }

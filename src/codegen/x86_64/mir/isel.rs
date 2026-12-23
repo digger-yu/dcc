@@ -43,8 +43,9 @@ pub(crate) fn select(mir: &mut MirFunction, _frame_pointer: bool) {
     cfgopt::optimize(mir);
     cleanup_machine(mir);
     cfgopt::cleanup_cfg(mir);
-    fuse_address_ops(mir);
     fuse_memory_ops(mir);
+    fuse_mem_rmw(mir);
+    fuse_address_ops(mir);
     strip_redundant_converts_pre_ra(mir);
     mark_branch_only_cmps(mir);
     finalize_operand_flags(mir);
@@ -134,8 +135,8 @@ fn cleanup_machine(mir: &mut MirFunction) {
                 MirInstKind::Mov {
                     dst,
                     src: Value::Reg(s),
-                    ..
-                } if dst == s
+                    width,
+                } if dst == s && width != 4
             ) && !matches!(inst.kind, MirInstKind::Nop)
         });
         bb.insts = insts;
@@ -165,20 +166,26 @@ fn cleanup_machine(mir: &mut MirFunction) {
                             | MirInstKind::Store { .. }
                     )
                 {
-                    let (nu, nd) = super::regalloc::inst_uses_defs_raw(&insts[i + 1]);
+                    let (nu, _nd) = super::regalloc::inst_uses_defs_raw(&insts[i + 1]);
                     let next_uses = nu.contains(&Reg::Virt(d));
-                    let next_defs_s = nd.contains(&Reg::Virt(s));
                     let w = vreg_meta.get(d as usize).map(|x| x.0).unwrap_or(8);
                     let same_class = vreg_meta.get(d as usize).map(|x| x.1)
                         == vreg_meta.get(s as usize).map(|x| x.1);
-                    if next_uses && !next_defs_s && same_class && w == width {
-                        super::ir::replace_reg_in_kind(
-                            &mut insts[i + 1].kind,
-                            Reg::Virt(d),
-                            Reg::Virt(s),
-                        );
-                        insts.remove(i);
-                        continue;
+                    if next_uses && same_class && w == width {
+                        let mut candidate = insts[i + 1].clone();
+                        super::ir::map_use_regs_in_kind(&mut candidate.kind, width, &mut |r| {
+                            if *r == Reg::Virt(d) {
+                                *r = Reg::Virt(s);
+                            }
+                        });
+                        let (cu, cd) = super::regalloc::inst_uses_defs_raw(&candidate);
+                        // Only drop the copy if every use of d was narrow enough
+                        // to read s directly and the consumer does not clobber s.
+                        if !cu.contains(&Reg::Virt(d)) && !cd.contains(&Reg::Virt(s)) {
+                            insts[i + 1].kind = candidate.kind;
+                            insts.remove(i);
+                            continue;
+                        }
                     }
                 }
             }
@@ -205,6 +212,265 @@ fn cleanup_machine(mir: &mut MirFunction) {
                 .all(|d| d.virt().is_some() && uses2.get(d).copied().unwrap_or(0) == 0)
         });
         bb.insts = insts;
+    }
+}
+
+/// Fuse non-volatile load/ALU/store chains into x86 memory-destination ALU
+/// operations (`alu [mem], r/imm`).
+///
+/// Two shapes are handled:
+///   * `Load tmp,[addr]; [Mov acc,tmp;] Alu acc,src...; Store [addr],acc`
+///     -> one `MemAlu` per ALU step.  The temporary and accumulator must be
+///     private to the chain (exact use/def counts) so the load disappears.
+///   * `AluMem acc,[addr]; Store [addr],acc` with a commutative op and a dead
+///     accumulator -> `MemAlu [addr], acc` (the argument register keeps its
+///     old value).
+fn fuse_mem_rmw(mir: &mut MirFunction) {
+    let (uses, defs) = reg_use_def_counts(mir);
+    for bb in &mut mir.blocks {
+        let old = std::mem::take(&mut bb.insts);
+        let mut out: Vec<MirInst> = Vec::with_capacity(old.len());
+        let mut i = 0usize;
+        while i < old.len() {
+            let mut fused = false;
+            // Shape 1: load -> optional move -> ALU chain -> store.
+            if let MirInstKind::Load {
+                dst,
+                base: lbase,
+                index: lidx,
+                disp: ldisp,
+                width: lw,
+                signed: _,
+                volatile: false,
+            } = old[i].kind
+            {
+                if matches!(lw, 4 | 8)
+                    && old[i].call_group.is_none()
+                    && !old[i].branch_only
+                    && dst.virt().is_some()
+                {
+                    let tmp = dst;
+                    let mut j = i + 1;
+                    let (acc, has_mov) = if j < old.len() {
+                        match &old[j].kind {
+                            MirInstKind::Mov {
+                                dst: a,
+                                src: Value::Reg(s),
+                                width,
+                            } if *s == tmp
+                                && *width == lw
+                                && a.virt().is_some()
+                                && *a != tmp
+                                && old[j].call_group.is_none()
+                                && !old[j].branch_only =>
+                            {
+                                let a = *a;
+                                j += 1;
+                                (a, true)
+                            },
+                            _ => (tmp, false),
+                        }
+                    } else {
+                        (tmp, false)
+                    };
+                    let mut chain: Vec<(AluOp, Value)> = Vec::new();
+                    while j < old.len() {
+                        match &old[j].kind {
+                            MirInstKind::Alu {
+                                op,
+                                dst: d,
+                                src,
+                                width,
+                            } if *d == acc
+                                && *width == lw
+                                && old[j].call_group.is_none()
+                                && !old[j].branch_only
+                                && !matches!(src, Value::Reg(r) if *r == acc || *r == tmp) =>
+                            {
+                                chain.push((*op, src.clone()));
+                                j += 1;
+                            },
+                            _ => break,
+                        }
+                    }
+                    if !chain.is_empty() && j < old.len() {
+                        if let MirInstKind::Store {
+                            base: sbase,
+                            index: sidx,
+                            disp: sdisp,
+                            src: Value::Reg(s),
+                            width: sw,
+                            volatile: false,
+                        } = &old[j].kind
+                        {
+                            let mem_ok =
+                                *sbase == lbase && *sidx == lidx && *sdisp == ldisp && *sw == lw;
+                            let addr_ok = !(lbase == tmp)
+                                && !(lbase == acc)
+                                && !lidx.is_some_and(|(r, _)| r == tmp || r == acc);
+                            let tmp_counts_ok = if has_mov {
+                                uses.get(&tmp).copied().unwrap_or(0) == 1
+                                    && defs.get(&tmp).copied().unwrap_or(0) == 1
+                            } else {
+                                true
+                            };
+                            let counts_ok = tmp_counts_ok
+                                && uses.get(&acc).copied().unwrap_or(0) == chain.len() + 1
+                                && defs.get(&acc).copied().unwrap_or(0) == chain.len() + 1;
+                            if mem_ok
+                                && addr_ok
+                                && *s == acc
+                                && counts_ok
+                                && old[j].call_group.is_none()
+                                && !old[j].branch_only
+                            {
+                                let mem = MemOperand::new(lbase, lidx, ldisp, lw, false);
+                                for (op, src) in chain {
+                                    out.push(MirInst::new(
+                                        MirInstKind::MemAlu { op, mem, src },
+                                        old[j].span.clone(),
+                                    ));
+                                }
+                                i = j + 1;
+                                fused = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !fused && i + 2 < old.len() {
+                // Shape 1b: `Load tmp,[addr]; Lea dst,[tmp+disp/idx]; Store [addr],dst`
+                if let (
+                    MirInstKind::Load {
+                        dst: tmp,
+                        base: lbase,
+                        index: lidx,
+                        disp: ldisp,
+                        width: lw,
+                        signed: _,
+                        volatile: false,
+                    },
+                    MirInstKind::Lea {
+                        dst,
+                        base: lbbase,
+                        index: lidx2,
+                        disp: ldisp2,
+                        width: lw2,
+                    },
+                    MirInstKind::Store {
+                        base: sbase,
+                        index: sidx,
+                        disp: sdisp,
+                        src: Value::Reg(s),
+                        width: sw,
+                        volatile: false,
+                    },
+                ) = (&old[i].kind, &old[i + 1].kind, &old[i + 2].kind)
+                {
+                    let add_src = if lidx2.is_none() {
+                        Some(Value::Imm(*ldisp2))
+                    } else if *ldisp2 == 0 {
+                        lidx2
+                            .filter(|(r, scale)| *scale == 1 && *r != *tmp && *r != *dst)
+                            .map(|(r, _)| Value::Reg(r))
+                    } else {
+                        None
+                    };
+                    if matches!(lw, 4 | 8)
+                        && *lw2 == *lw
+                        && *sbase == *lbase
+                        && *sidx == *lidx
+                        && *sdisp == *ldisp
+                        && *sw == *lw
+                        && *lbbase == *tmp
+                        && *s == *dst
+                        && tmp.virt().is_some()
+                        && dst.virt().is_some()
+                        && *dst != *tmp
+                        && !lidx.is_some_and(|(r, _)| r == *tmp || r == *dst)
+                        && *lbase != *tmp
+                        && *lbase != *dst
+                        && !old[i].call_group.is_some()
+                        && !old[i].branch_only
+                        && !old[i + 1].call_group.is_some()
+                        && !old[i + 1].branch_only
+                        && !old[i + 2].call_group.is_some()
+                        && !old[i + 2].branch_only
+                        && uses.get(tmp).copied().unwrap_or(0) == 1
+                        && defs.get(tmp).copied().unwrap_or(0) == 1
+                        && uses.get(dst).copied().unwrap_or(0) == 1
+                        && defs.get(dst).copied().unwrap_or(0) == 1
+                    {
+                        if let Some(src) = add_src {
+                            out.push(MirInst::new(
+                                MirInstKind::MemAlu {
+                                    op: AluOp::Add,
+                                    mem: MemOperand::new(*lbase, *lidx, *ldisp, *lw, false),
+                                    src,
+                                },
+                                old[i + 2].span.clone(),
+                            ));
+                            i += 3;
+                            fused = true;
+                        }
+                    }
+                }
+            }
+            if !fused {
+                // Shape 2: `AluMem acc,[addr]; Store [addr],acc` for a
+                // commutative op.  The accumulator must not be observed after
+                // the store; deleting AluMem leaves its incoming value intact
+                // for the source operand of MemAlu.
+                if i + 1 < old.len() {
+                    if let (
+                        MirInstKind::AluMem { op, dst: d, mem },
+                        MirInstKind::Store {
+                            base: sbase,
+                            index: sidx,
+                            disp: sdisp,
+                            src: Value::Reg(s),
+                            width: sw,
+                            volatile: false,
+                        },
+                    ) = (&old[i].kind, &old[i + 1].kind)
+                    {
+                        if matches!(op, AluOp::Add | AluOp::And | AluOp::Or | AluOp::Xor)
+                            && d.virt().is_some()
+                            && matches!(d, Reg::Virt(_))
+                            && *s == *d
+                            && *sbase == mem.base
+                            && *sidx == mem.index
+                            && *sdisp == mem.disp
+                            && *sw == mem.width
+                            && matches!(mem.width, 4 | 8)
+                            && !old[i].branch_only
+                            && !old[i + 1].branch_only
+                            && old[i].call_group.is_none()
+                            && old[i + 1].call_group.is_none()
+                            && !mem.regs().contains(d)
+                            && uses.get(d).copied().unwrap_or(0) == 2
+                        {
+                            let mem = *mem;
+                            out.push(MirInst::new(
+                                MirInstKind::MemAlu {
+                                    op: *op,
+                                    mem,
+                                    src: Value::Reg(*d),
+                                },
+                                old[i + 1].span.clone(),
+                            ));
+                            i += 2;
+                            fused = true;
+                        }
+                    }
+                }
+            }
+            if !fused {
+                out.push(old[i].clone());
+                i += 1;
+            }
+        }
+        bb.insts = out;
     }
 }
 
@@ -255,6 +521,7 @@ fn fold_mem_use_lea(
             true
         },
         MirInstKind::AluMem { mem, .. }
+        | MirInstKind::MemAlu { mem, .. }
         | MirInstKind::CmpSetMem { mem, .. }
         | MirInstKind::CmovMem { mem, .. }
             if mem.base == prev
@@ -302,35 +569,68 @@ fn fuse_address_ops(mir: &mut MirFunction) {
                 continue;
             }
             if defs.get(&dst).copied().unwrap_or(0) != 1
-                || uses.get(&dst).copied().unwrap_or(0) != 1
+                || uses.get(&dst).copied().unwrap_or(0) == 0
             {
                 continue;
             }
-            let inputs = [Some(base), index.map(|(r, _)| r)];
-            let mut consumer: Option<usize> = None;
-            for j in (i + 1)..len {
-                if matches!(old[j].kind, MirInstKind::Nop) {
+            let total_uses = uses[&dst];
+            let mut use_positions: Vec<usize> = Vec::new();
+            let mut local_uses = 0usize;
+            for j in 0..len {
+                if j == i || matches!(old[j].kind, MirInstKind::Nop) {
                     continue;
                 }
-                let (u, d) = super::regalloc::inst_uses_defs_raw(&old[j]);
-                if u.contains(&dst) {
-                    consumer = Some(j);
-                    break;
-                }
-                if inputs.iter().flatten().any(|r| d.contains(r)) {
-                    break;
+                let (u, _) = super::regalloc::inst_uses_defs_raw(&old[j]);
+                let c = u.iter().filter(|&&r| r == dst).count();
+                if c > 0 {
+                    if j < i || c > 1 {
+                        local_uses = usize::MAX;
+                        break;
+                    }
+                    local_uses += c;
+                    use_positions.push(j);
                 }
             }
-            let Some(j) = consumer else {
-                continue;
-            };
-            if old[j].call_group.is_some() || old[j].branch_only {
+            // All uses must be in this block, after the Lea, and each use
+            // instruction must fold exactly one occurrence.
+            if local_uses != total_uses || use_positions.is_empty() {
                 continue;
             }
-            if fold_mem_use_lea(&mut old[j], dst, base, index, disp) {
+            let inputs = [Some(base), index.map(|(r, _)| r)];
+            let mut ok = true;
+            let mut prev = i + 1;
+            for &j in &use_positions {
+                if old[j].call_group.is_some() || old[j].branch_only {
+                    ok = false;
+                    break;
+                }
+                for k in prev..j {
+                    if matches!(old[k].kind, MirInstKind::Nop) {
+                        continue;
+                    }
+                    let (_u, d) = super::regalloc::inst_uses_defs_raw(&old[k]);
+                    if inputs.iter().flatten().any(|r| d.contains(r)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                let mut candidate = old[j].clone();
+                if !fold_mem_use_lea(&mut candidate, dst, base, index, disp) {
+                    ok = false;
+                    break;
+                }
+                old[j] = candidate;
+                prev = j + 1;
+            }
+            if ok {
                 old[i].kind = MirInstKind::Nop;
                 old[i].remat = None;
-                old[j].remat = None;
+                for j in use_positions {
+                    old[j].remat = None;
+                }
             }
         }
         old.retain(|inst| !matches!(inst.kind, MirInstKind::Nop));
@@ -2339,6 +2639,136 @@ mod tests {
                 assert_eq!(*disp, 24);
             },
             other => panic!("expected fused load, got {other:?}"),
+        }
+    }
+    #[test]
+    fn fuses_load_lea_store_into_mem_alu() {
+        let mut f = MirFunction::new("t".to_string(), Type::Int, Vec::new(), false);
+        let ptr = f.new_vreg(RegClass::Gp, 8, None);
+        let tmp = f.new_vreg(RegClass::Gp, 4, None);
+        let acc = f.new_vreg(RegClass::Gp, 4, None);
+        let mut bb = MirBlock::new(0, "entry".into(), ".L0".into());
+        bb.insts = vec![
+            MirInst::new(
+                MirInstKind::Load {
+                    dst: tmp,
+                    base: ptr,
+                    index: None,
+                    disp: 0,
+                    width: 4,
+                    signed: true,
+                    volatile: false,
+                },
+                sp(),
+            ),
+            MirInst::new(
+                MirInstKind::Lea {
+                    dst: acc,
+                    base: tmp,
+                    index: None,
+                    disp: 3,
+                    width: 4,
+                },
+                sp(),
+            ),
+            MirInst::new(
+                MirInstKind::Store {
+                    base: ptr,
+                    index: None,
+                    disp: 0,
+                    src: Value::Reg(acc),
+                    width: 4,
+                    volatile: false,
+                },
+                sp(),
+            ),
+        ];
+        bb.term = MirTerm::Ret {
+            val: None,
+            ret_ty: Type::Void,
+        };
+        f.blocks = vec![bb];
+        f.entry = 0;
+        fuse_mem_rmw(&mut f);
+        assert_eq!(f.blocks[0].insts.len(), 1);
+        assert!(matches!(
+            &f.blocks[0].insts[0].kind,
+            MirInstKind::MemAlu {
+                op: AluOp::Add,
+                src: Value::Imm(3),
+                mem,
+            } if mem.base == ptr && mem.disp == 0 && mem.width == 4
+        ));
+    }
+
+    #[test]
+    fn folds_multi_use_lea_into_block_consumers() {
+        let mut f = MirFunction::new("t".to_string(), Type::Int, Vec::new(), false);
+        let base = f.new_vreg(RegClass::Gp, 8, None);
+        let idx = f.new_vreg(RegClass::Gp, 8, None);
+        let tmp = f.new_vreg(RegClass::Gp, 8, None);
+        let d1 = f.new_vreg(RegClass::Gp, 4, None);
+        let d2 = f.new_vreg(RegClass::Gp, 4, None);
+        let mut bb = MirBlock::new(0, "entry".into(), ".L0".into());
+        bb.insts = vec![
+            MirInst::new(
+                MirInstKind::Lea {
+                    dst: tmp,
+                    base,
+                    index: Some((idx, 4)),
+                    disp: 8,
+                    width: 8,
+                },
+                sp(),
+            ),
+            MirInst::new(
+                MirInstKind::Load {
+                    dst: d1,
+                    base: tmp,
+                    index: None,
+                    disp: 0,
+                    width: 4,
+                    signed: false,
+                    volatile: false,
+                },
+                sp(),
+            ),
+            MirInst::new(
+                MirInstKind::Load {
+                    dst: d2,
+                    base: tmp,
+                    index: None,
+                    disp: 4,
+                    width: 4,
+                    signed: false,
+                    volatile: false,
+                },
+                sp(),
+            ),
+        ];
+        bb.term = MirTerm::Ret {
+            val: Some(Value::Reg(d1)),
+            ret_ty: Type::Int,
+        };
+        f.blocks = vec![bb];
+        f.entry = 0;
+        let _ = d2;
+        fuse_address_ops(&mut f);
+        assert_eq!(f.blocks[0].insts.len(), 2);
+        for inst in &f.blocks[0].insts {
+            match &inst.kind {
+                MirInstKind::Load {
+                    base: b,
+                    index,
+                    disp,
+                    ..
+                } => {
+                    assert_eq!(*b, base);
+                    assert_eq!(*index, Some((idx, 4)));
+                    assert!(*disp == 8 || *disp == 12);
+                },
+                other => panic!("expected folded load, got {other:?}"),
+            }
         }
     }
 }

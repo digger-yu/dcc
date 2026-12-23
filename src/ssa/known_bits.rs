@@ -406,6 +406,52 @@ fn eval_bin_bits(
             }
             shr_bits(l, shift as u32, width, signed)
         },
+        BinOp::Div | BinOp::Mod => {
+            let rv = r.exact_value(signed)?;
+            if rv <= 0 {
+                return None;
+            }
+            if signed && l.known_bit(width - 1) != Some(false) {
+                // Signed division truncates toward zero and negative dividends
+                // need sign correction; only model provably nonnegative inputs.
+                return None;
+            }
+            let d = rv as u64;
+            if d == 0 {
+                return None;
+            }
+            let mask = mask_for(width);
+            if op == BinOp::Div {
+                if d.is_power_of_two() {
+                    shr_bits(l, d.trailing_zeros(), width, false)
+                } else {
+                    let qmax = mask / d;
+                    let bits = if qmax == 0 { 0 } else { 64 - qmax.leading_zeros() };
+                    let low = if bits == 0 { 0 } else { mask_for(bits) };
+                    KnownBits {
+                        ones: 0,
+                        zeros: mask & !low,
+                        width,
+                    }
+                }
+            } else if d.is_power_of_two() {
+                let low = mask_for(d.trailing_zeros());
+                KnownBits {
+                    ones: l.ones & low,
+                    zeros: (l.zeros & low) | (mask & !low),
+                    width,
+                }
+            } else {
+                let remmax = d - 1;
+                let bits = if remmax == 0 { 0 } else { 64 - remmax.leading_zeros() };
+                let low = if bits == 0 { 0 } else { mask_for(bits) };
+                KnownBits {
+                    ones: 0,
+                    zeros: mask & !low,
+                    width,
+                }
+            }
+        },
         _ => return None,
     };
     Some(result)
@@ -937,7 +983,11 @@ fn facts_locked_names(func: &Function) -> HashSet<String> {
     let mut locked = super::passes::collapsed_base_names(func);
     for bb in func.blocks.values() {
         for phi in &bb.phis {
-            locked.insert(phi.dest.name());
+            let name = phi.dest.name();
+            let same_name_incoming = phi.incoming.iter().any(|(v, _)| v.name() == name);
+            if locked.contains(&name) || same_name_incoming {
+                locked.insert(name);
+            }
         }
     }
     locked
@@ -1293,14 +1343,11 @@ fn rewrite(func: &mut Function, facts: &Facts) -> bool {
                     local.insert(dest.base.clone(), AVal::NonInt);
                     continue;
                 };
-                let modeled = matches!(
-                    &inst.kind,
-                    InstKind::Bin { op, .. }
-                        if !matches!(op, BinOp::Div | BinOp::Mod)
-                ) || matches!(
-                    &inst.kind,
-                    InstKind::Un { .. } | InstKind::Cast { .. } | InstKind::Select { .. }
-                );
+                let modeled = matches!(&inst.kind, InstKind::Bin { .. })
+                    || matches!(
+                        &inst.kind,
+                        InstKind::Un { .. } | InstKind::Cast { .. } | InstKind::Select { .. }
+                    );
                 let bin_ty = bin_operand_tys
                     .get(dest.base.as_str())
                     .and_then(|m| m.get(&dest.version))
@@ -1679,5 +1726,26 @@ mod tests {
             }
         }
         assert!(r_exact_one);
+    }
+    #[test]
+    fn folds_unsigned_div_mod_power_of_two_masks() {
+        let mut f = build_ssa(
+            "unsigned f(unsigned x) {\n\
+                 unsigned q = x / 8u;\n\
+                 if ((q & 0xe0000000u) != 0) return 1;\n\
+                 return 0;\n\
+             }\n",
+        );
+        assert!(run(&mut f));
+        assert_eq!(branch_const(&f), Some(0));
+        let mut g = build_ssa(
+            "unsigned g(unsigned x) {\n\
+                 unsigned r = x % 8u;\n\
+                 if ((r & 0xfffffff8u) != 0) return 1;\n\
+                 return 0;\n\
+             }\n",
+        );
+        assert!(run(&mut g));
+        assert_eq!(branch_const(&g), Some(0));
     }
 }

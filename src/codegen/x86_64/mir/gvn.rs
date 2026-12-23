@@ -820,6 +820,10 @@ fn rename_uses_in_kind(kind: &mut MirInstKind, map: &mut dyn FnMut(&mut Reg)) {
         AluMem { mem, .. } => {
             addr_core(&mut mem.base, &mut mem.index, map);
         },
+        MemAlu { mem, src, .. } => {
+            addr_core(&mut mem.base, &mut mem.index, map);
+            v(src, map);
+        },
         CmpSetMem { lhs, mem, .. } => {
             addr_core(&mut mem.base, &mut mem.index, map);
             v(lhs, map);
@@ -1266,6 +1270,52 @@ impl Optimizer {
                         } else {
                             None
                         }
+                    } else {
+                        None
+                    }
+                },
+                MirInstKind::Convert {
+                    dst,
+                    src: Value::Reg(s),
+                    from,
+                    to,
+                } if !from.is_float && !to.is_float && *dst != *s => {
+                    let props = self.ensure_vid(state, *s).map(|v| self.vn.props(v).clone());
+                    let fb = from.width.max(1);
+                    let tb = to.width.max(1);
+                    let can_mov = match (props, fb, tb) {
+                        (Some(_), _fb, 8) if from.width == 8 && to.width == 8 => true,
+                        (Some(p), fb, 8) if !from.signed && fb < 8 => {
+                            let need = !mask_width(fb);
+                            (p.known_zero & need) == need
+                        },
+                        (Some(p), fb, 8) if from.signed && fb < 8 => {
+                            if p.sext_width != 0 && p.sext_width <= fb {
+                                true
+                            } else {
+                                let sign = 1u64 << (fb * 8 - 1);
+                                let need = !mask_width(fb);
+                                if p.known_zero & sign != 0 {
+                                    (p.known_zero & need) == need
+                                } else if p.known_one & sign != 0 {
+                                    // All upper bits must also be known one.
+                                    (p.known_one & need) == need
+                                } else {
+                                    false
+                                }
+                            }
+                        },
+                        (Some(_), fb, 4) if fb > 4 && !to.signed => true,
+                        (Some(_), fb, tb) if fb == tb && tb == 4 && !to.signed => true,
+                        _ => false,
+                    };
+                    if can_mov {
+                        let width = if to.width >= 8 { 8 } else { 4 };
+                        Some(MirInstKind::Mov {
+                            dst: *dst,
+                            src: Value::Reg(*s),
+                            width,
+                        })
                     } else {
                         None
                     }
@@ -2833,10 +2883,16 @@ fn mem_insert_store_facts(
                 );
             }
         },
-        (4, Value::Reg(_)) => {
-            // A width-4 virtual register is only guaranteed to have valid low
-            // 32 bits; its upper half may be stale after coalescing/copy
-            // removal.  Do not substitute it for a widening load.
+        (4, Value::Reg(r)) => {
+            let (class, rw) = mem_reg_meta(vmeta, *r);
+            if class == RegClass::Gp && rw == 4 {
+                for dw in [4u8, 8u8] {
+                    state.insert(
+                        mem_key(base, index, disp, 4, false, RegClass::Gp, dw),
+                        AvailVal::StoredReg(*r),
+                    );
+                }
+            }
         },
         (w @ (1 | 2), Value::Imm(x)) => {
             let u = truncate_bits(*x, w) as u32 as i64;
@@ -2909,6 +2965,9 @@ fn mem_step(vmeta: &[(RegClass, u8)], kind: &MirInstKind, state: &mut MemState) 
             }
             mem_store_invalidate(state, *base, *index, *disp, *width);
             mem_insert_store_facts(vmeta, state, *base, *index, *disp, *width, src);
+        },
+        MemAlu { mem, .. } => {
+            mem_store_invalidate(state, mem.base, mem.index, mem.disp, mem.width);
         },
         Call { .. }
         | CallRaw { .. }

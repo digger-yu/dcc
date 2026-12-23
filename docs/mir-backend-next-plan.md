@@ -702,6 +702,45 @@ done
       FRAME_STORE -3.83%、REG_COPY -2.46%。新增 gvn 跨块内存/known-bits 单测、
       isel 地址融合单测、frame spill 转发与死 spill load 单测；SQLite 运行时
       哈希与 `make opt-eq` 均通过。
+  - P3 第十八批（性能/正确性，P0–P4 第二轮）：
+    - P0 寄存器约定与 spill：
+      - 修复 width-4 语义契约：`emit_mov_rr` 保留并发射 32 位自搬移（清零高
+        32 位），`strip_post_ra_noops`/post-RA copy propagation 不再删除活
+        width-4 自搬移；`eliminate_redundant_extensions` 修正 signed
+        width-4 `Load/SpillLoad` 为 `Sext(32)` 并仅在已知零扩展时删除
+        32 位自搬移。
+      - 修复前置 copy propagation：`isel::cleanup_machine` 与
+        `cfgopt::copy_propagate` 按使用宽度传播窄拷贝，支持零扩展源/两地址
+        链的安全全局合并，并移除已证明冗余的 width-4 自搬移以恢复空边块合并。
+      - 新增 `promote_block_spill_slots`：在基本块内把重复只读 64-bit GP
+        spill slot 提升到该块空闲物理寄存器（块内 live-range split），
+        入口一次 reload，其余 SpillLoad 转寄存器；`reuse_spill_loads` 扩展
+        XMM 4/8 字节 spill 复用；保留调用窗口 save/restore 合并与死 reload
+        删除。
+    - P1 内存目的 RMW：`MirInstKind` 新增 `MemAlu`（`[mem] = [mem] op src`），
+      补齐 regalloc/GVN/alias/frame/isel/verify/print/emit 的 uses/defs、
+      内存代际、栈槽逃逸与 RSP frame shift 处理；isel 将
+      `Load + Mov/Lea/Alu 链 + Store`（同址、同宽、非 volatile、私有临时量）
+      与可交换 `AluMem + Store` 融成 `MemAlu`，并新增 x86 `alu r/m, r/imm`
+      编码（8/16/32/64 位 imm8/imm32 与 reg 形式）。
+    - P2 地址：`fuse_address_ops` 从单使用扩展为块内单 def 多使用 `Lea` 折叠
+      （要求全部使用在块内、base/index 不被中途 clobber），并让 RMW 融合后的
+      `MemAlu` 参与地址折叠；post-RA `FrameAddr/Lea` 折叠继续覆盖帧槽地址。
+    - P3 known-bits：`ssa::known_bits` 增加 Div/Mod 已知位建模（常量除数、
+      2 的幂移位/掩码、无符号上界与有符号非负场景），并将无同名入边的 phi
+      目的解锁为可传播事实；MIR GVN 在 width-4 契约修复后安全启用
+      `Convert` 扩展/窄化的 known-bits 化简及 width-4 store→load 转发。
+    - P4 inline 收尾：`selectively_inline` 跳过 `noinline`、在 lowering 前用
+      AST 规模预筛大函数，只缓存通过 candidate 上限的被调方（避免缓存被拒
+      大函数造成 RSS 峰值）；复测 `DCC_MIR_INLINE=1` 编译 9.89s vs 9.35s
+      (+5.8%)、RSS 643MB vs 556MB (+15.6%，相比上一轮 +31% 明显收窄)、
+      callgrind total Ir 21.818B vs 21.867B (-0.315%)，仍保持 opt-in。
+    - 复测：callgrind main 总 Ir 22.590B → 21.867B（-3.20%）；STACK_LOAD
+      -391.7M（-17.8%）、FIELD_LOAD -164.7M（-10.7%）、ADDR_CALC -139.5M
+      （-7.0%）、EXTEND -107.0M（-9.9%）、FIELD_STORE -70.1M、
+      STACK_STORE -46.7M、EXT_STACK -35.3M；新增 MemAlu 融合产生
+      FIELD_RMW/STACK_RMW/FRAME_RMW 约 92M（替代 load+ALU+store）。SQLite
+      验证 hash 不变。
 
 ### 复现命令
 

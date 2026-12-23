@@ -179,6 +179,13 @@ fn fmt_kind(k: &MirInstKind, locs: Option<&[AllocLoc]>) -> String {
             reg(*dst, locs),
             mem(m.base, m.index, m.disp, locs)
         ),
+        MirInstKind::MemAlu { op, mem: m, src } => format!(
+            "memalu{}.{:?}({}, {})",
+            m.width * 8,
+            op,
+            mem(m.base, m.index, m.disp, locs),
+            val(src, locs)
+        ),
         MirInstKind::CmpSetMem {
             dst,
             lhs,

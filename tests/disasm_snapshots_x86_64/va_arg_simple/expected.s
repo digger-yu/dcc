@@ -58,6 +58,10 @@ lea (%rax,%rdx,1),%edx
 lea 0x1(%rcx),%ecx
 cmp %r11d,%ecx
 jge <va_sum_int>
+mov %ecx,%ecx
+mov %edx,%edx
+jmp <va_sum_int>
+mov %edx,%edx
 jmp <va_sum_int>
 <nop padding>
 va_sum_dbl:
@@ -116,8 +120,11 @@ movsd (%rsi),%xmm1
 addsd %xmm1,%xmm0
 lea 0x1(%rcx),%ecx
 cmp %r9d,%ecx
-jl <va_sum_dbl>
-movsd %xmm0,%xmm1
+jge <va_sum_dbl>
+mov %ecx,%ecx
+jmp <va_sum_dbl>
 movsd %xmm1,%xmm0
 add $0xd8,%rsp
 ret
+movsd %xmm0,%xmm1
+jmp <va_sum_dbl>

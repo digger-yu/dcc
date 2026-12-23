@@ -4,11 +4,9 @@ lea (%rsp),%rdi
 lea 0x40010(%rsp),%rsi
 mov $0x40000,%rdx
 call <bar>
-movslq (%rsp),%rdx
-lea 0x0(%rip),%rcx
-movslq (%rcx),%rax
-lea (%rax,%rdx,1),%eax
-mov %eax,(%rcx)
+movslq (%rsp),%rcx
+lea 0x0(%rip),%rax
+add %ecx,(%rax)
 add $0x40008,%rsp
 ret
 <nop padding>
@@ -704,6 +702,7 @@ movslq (%rax,%rcx,4),%rax
 lea 0x1(%rdx),%edx
 cmp $0x14,%edx
 jge <main>
+mov %edx,%edx
 jmp <main>
 mov $0x0,%ecx
 lea 0x0(%rip),%rdx
@@ -714,6 +713,7 @@ movss (%rdx,%rax,4),%xmm0
 lea 0x1(%rcx),%ecx
 cmp $0x50,%ecx
 jge <main>
+mov %ecx,%ecx
 jmp <main>
 sub $0x8,%rsp
 mov $0x4,%rdi
@@ -725,9 +725,11 @@ movss (%rcx,%rax,4),%xmm1
 mov %esi,%eax
 shl $0x2,%eax
 lea (%rax,%rax,4),%eax
+mov %eax,%eax
 cltd
 mov $0x2,%ecx
 idiv %ecx
+mov %eax,%eax
 cvtsi2ss %eax,%xmm0
 ucomiss %xmm0,%xmm1
 jnp <main>
@@ -739,7 +741,9 @@ test %eax,%eax
 jne <main>
 lea 0x1(%rsi),%esi
 cmp $0x14,%esi
-jl <main>
+jge <main>
+mov %esi,%esi
+jmp <main>
 mov $0x0,%eax
 add $0x8,%rsp
 ret

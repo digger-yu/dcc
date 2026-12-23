@@ -82,6 +82,7 @@ mov 0x90(%r11),%r10
 mov %r10,0x180(%rsp)
 mov 0x98(%r11),%r10
 mov %r10,0x178(%rsp)
+mov %esi,%esi
 mov %rdx,%r11
 mov %rcx,%r13
 mov %rax,%r14
@@ -185,7 +186,7 @@ mov %r10,0xc8(%rsp)
 movss (%rbx),%xmm2
 movss %xmm1,%xmm4
 movss %xmm4,0x158(%rsp)
-movss 0x158(%rsp),%xmm1
+movss %xmm4,%xmm1
 addss %xmm2,%xmm1
 movss %xmm1,0x158(%rsp)
 movslq 0x230(%rsp),%r10
@@ -194,7 +195,6 @@ mov %r10,0xc0(%rsp)
 movss 0x0(%rbp),%xmm1
 movss %xmm3,%xmm2
 movss %xmm2,0x150(%rsp)
-movss 0x150(%rsp),%xmm2
 addss %xmm1,%xmm2
 movss %xmm2,0x150(%rsp)
 movslq 0x228(%rsp),%r10
@@ -203,7 +203,7 @@ mov %r10,0xb8(%rsp)
 movss (%r8),%xmm1
 movss %xmm0,%xmm2
 movss %xmm2,0x148(%rsp)
-movss 0x148(%rsp),%xmm0
+movss %xmm2,%xmm0
 addss %xmm1,%xmm0
 movss %xmm0,0x148(%rsp)
 movslq 0x220(%rsp),%r10
@@ -212,7 +212,6 @@ mov %r10,0xb0(%rsp)
 movss (%rdx),%xmm0
 movss %xmm5,%xmm1
 movss %xmm1,0x140(%rsp)
-movss 0x140(%rsp),%xmm1
 addss %xmm0,%xmm1
 movss %xmm1,0x140(%rsp)
 movslq 0x218(%rsp),%r10
@@ -221,7 +220,7 @@ mov %r10,0xa8(%rsp)
 movss (%rcx),%xmm0
 movss %xmm6,%xmm1
 movss %xmm1,0x138(%rsp)
-movss 0x138(%rsp),%xmm6
+movss %xmm1,%xmm6
 addss %xmm0,%xmm6
 movss %xmm6,0x138(%rsp)
 movslq 0x210(%rsp),%r10
@@ -231,7 +230,7 @@ movss (%rax),%xmm0
 movss 0xe0(%rsp),%xmm6
 movss %xmm6,%xmm1
 movss %xmm1,0xe0(%rsp)
-movss 0xe0(%rsp),%xmm6
+movss %xmm1,%xmm6
 addss %xmm0,%xmm6
 movss %xmm6,0xe0(%rsp)
 movslq 0x208(%rsp),%r10
@@ -240,7 +239,6 @@ mov %r10,0x98(%rsp)
 movss (%r12),%xmm0
 movss %xmm7,%xmm6
 movss %xmm6,0x130(%rsp)
-movss 0x130(%rsp),%xmm6
 addss %xmm0,%xmm6
 movss %xmm6,0x130(%rsp)
 movslq 0x200(%rsp),%r10
@@ -250,7 +248,7 @@ movss 0x0(%r13),%xmm0
 movss 0xd8(%rsp),%xmm6
 movss %xmm6,%xmm7
 movss %xmm7,0xd8(%rsp)
-movss 0xd8(%rsp),%xmm6
+movss %xmm7,%xmm6
 addss %xmm0,%xmm6
 movss %xmm6,0xd8(%rsp)
 movslq 0x1f8(%rsp),%r10
@@ -259,7 +257,7 @@ movss (%r14),%xmm0
 movss 0xd0(%rsp),%xmm6
 movss %xmm6,%xmm7
 movss %xmm7,0xd0(%rsp)
-movss 0xd0(%rsp),%xmm6
+movss %xmm7,%xmm6
 addss %xmm0,%xmm6
 movss %xmm6,0xd0(%rsp)
 movslq 0x1f0(%rsp),%r10
@@ -479,6 +477,7 @@ movslq (%rax,%rcx,4),%rax
 lea 0x1(%rdx),%edx
 cmp $0x14,%edx
 jge <main>
+mov %edx,%edx
 jmp <main>
 mov $0x0,%ecx
 lea 0x0(%rip),%rdx
@@ -489,6 +488,7 @@ movss (%rdx,%rax,4),%xmm0
 lea 0x1(%rcx),%ecx
 cmp $0x50,%ecx
 jge <main>
+mov %ecx,%ecx
 jmp <main>
 sub $0x8,%rsp
 mov $0x4,%rdi
@@ -500,9 +500,11 @@ movss (%rcx,%rax,4),%xmm1
 mov %esi,%eax
 shl $0x2,%eax
 lea (%rax,%rax,4),%eax
+mov %eax,%eax
 cltd
 mov $0x2,%ecx
 idiv %ecx
+mov %eax,%eax
 cvtsi2ss %eax,%xmm0
 ucomiss %xmm0,%xmm1
 jnp <main>
@@ -514,7 +516,9 @@ test %eax,%eax
 jne <main>
 lea 0x1(%rsi),%esi
 cmp $0x14,%esi
-jl <main>
+jge <main>
+mov %esi,%esi
+jmp <main>
 mov $0x0,%eax
 add $0x8,%rsp
 ret

@@ -28,9 +28,12 @@ seta %al
 movzbq %al,%rax
 test %eax,%eax
 jne <main>
+mov %ecx,%ecx
 lea 0x1(%rcx),%ecx
 cmp $0x3,%ecx
-jl <main>
+jge <main>
+mov %ecx,%ecx
+jmp <main>
 lea 0x8(%rsp),%rsi
 mov $0x1,%rdi
 call <main>
@@ -44,7 +47,6 @@ call <main>
 mov $0x0,%eax
 add $0x18,%rsp
 ret
-<nop padding>
 __dcc_spec_bar_0:
 jmp <__dcc_spec_bar_0>
 <nop padding>

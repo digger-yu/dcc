@@ -149,6 +149,10 @@ pub(crate) fn inst_uses_defs_kind(kind: &MirInstKind) -> (Vec<Reg>, Vec<Reg>) {
             uses.extend(mem.regs());
             defs.push(*dst);
         },
+        MemAlu { mem, src, .. } => {
+            uses.extend(mem.regs());
+            push_value_reg(src, &mut uses);
+        },
         CmpSetMem { dst, lhs, mem, .. } => {
             push_value_reg(lhs, &mut uses);
             uses.extend(mem.regs());

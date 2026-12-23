@@ -17,6 +17,7 @@ mov %r9d,%eax
 cltd
 mov $0x7,%ecx
 idiv %ecx
+mov %edx,%edx
 lea (%r9,%r8,1),%eax
 lea (%rax,%rsi,1),%eax
 lea (%rax,%rdx,1),%eax

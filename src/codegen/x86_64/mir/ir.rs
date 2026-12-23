@@ -561,6 +561,13 @@ pub enum MirInstKind {
         dst: Reg,
         mem: MemOperand,
     },
+    /// Fused memory read-modify-write: `[mem] = [mem] op src`
+    /// (x86 `alu r/m, r/imm`).  `mem.width` is the access width.
+    MemAlu {
+        op: AluOp,
+        mem: MemOperand,
+        src: Value,
+    },
     /// Fused load+compare+setcc memory form: `dst = cc(lhs, [mem])`.
     CmpSetMem {
         dst: Reg,
@@ -1172,6 +1179,7 @@ impl MirInstKind {
                 ..
             } => Some(MemOperand::new(*base, *index, *disp, *width, false)),
             MirInstKind::AluMem { mem, .. }
+            | MirInstKind::MemAlu { mem, .. }
             | MirInstKind::CmpSetMem { mem, .. }
             | MirInstKind::CmovMem { mem, .. } => Some(*mem),
             _ => None,
@@ -1205,6 +1213,7 @@ impl MirInstKind {
                 | OverflowOp { .. }
                 | Alu { .. }
                 | AluMem { .. }
+                | MemAlu { .. }
                 | Imul { .. }
                 | Unary { .. }
                 | Shift { .. }
@@ -1220,6 +1229,7 @@ impl MirInstKind {
         let side_effect = matches!(
             self,
             Store { .. }
+                | MemAlu { .. }
                 | StoreOutgoing { .. }
                 | SpillStore { .. }
                 | Fence
@@ -1360,6 +1370,10 @@ pub(crate) fn map_regs_in_kind(kind: &mut MirInstKind, map: &mut dyn FnMut(&mut 
         AluMem { dst, mem, .. } => {
             r(dst, map);
             mem.map_regs(map);
+        },
+        MemAlu { mem, src, .. } => {
+            mem.map_regs(map);
+            v(src, map);
         },
         CmpSetMem { dst, lhs, mem, .. } => {
             r(dst, map);
@@ -1623,6 +1637,12 @@ pub(crate) fn map_use_regs_in_kind(
             }
         },
         AluMem { mem, .. } => addr(&mut mem.base, &mut mem.index, max_width, map),
+        MemAlu { mem, src, .. } => {
+            addr(&mut mem.base, &mut mem.index, max_width, map);
+            if mem.width <= max_width {
+                v(src, map);
+            }
+        },
         CmpSetMem {
             lhs, mem, width, ..
         } => {
@@ -1824,6 +1844,7 @@ pub(crate) fn visit_def_regs(kind: &MirInstKind, f: &mut dyn FnMut(Reg)) {
             }
         },
         Store { .. }
+        | MemAlu { .. }
         | StoreOutgoing { .. }
         | SpillStore { .. }
         | Fence

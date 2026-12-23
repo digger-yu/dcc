@@ -188,6 +188,7 @@ pub(crate) fn check(mir: &MirFunction, phase: &str) -> Result<(), String> {
                     }
                 },
                 MirInstKind::AluMem { mem, .. }
+                | MirInstKind::MemAlu { mem, .. }
                 | MirInstKind::CmpSetMem { mem, .. }
                 | MirInstKind::CmovMem { mem, .. } => check_mem(mir, mem)?,
                 MirInstKind::X87Bin { dst, lhs, rhs, .. } => {

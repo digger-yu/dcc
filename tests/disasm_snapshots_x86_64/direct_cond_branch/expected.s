@@ -39,13 +39,18 @@ cmovl %r10d,%eax
 ret
 <nop padding>
 j_dowhile:
+mov %edi,%edi
 mov $0x0,%ecx
 lea (%rdi,%rcx,1),%ecx
 lea -0x1(%rdi),%edi
 cmp $0x0,%edi
-jg <j_dowhile>
+jle <j_dowhile>
+mov %edi,%edi
+mov %ecx,%ecx
+jmp <j_dowhile>
 mov %rcx,%rax
 ret
+<nop padding>
 j_float_still_materializes:
 ucomisd %xmm0,%xmm1
 seta %al

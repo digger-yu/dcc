@@ -11,10 +11,14 @@ lea (%rcx,%rdx,1),%edx
 lea 0x1(%rcx),%ecx
 cmp %edi,%ecx
 jge <loop_sum>
+mov %ecx,%ecx
+mov %edx,%edx
+jmp <loop_sum>
+mov %edx,%edx
 jmp <loop_sum>
 <nop padding>
 loop_u64:
-mov $0x0,%eax
+mov $0x0,%rax
 cmp %rdi,%rax
 jb <loop_u64>
 mov $0x0,%rdx

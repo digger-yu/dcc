@@ -23,13 +23,14 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::ir::*;
-use super::regalloc::{inst_uses_defs, term_uses};
+use super::regalloc::{inst_uses_defs, inst_uses_defs_kind, term_uses};
 
 /// Maximum number of CFG fixpoint rounds.  Real functions settle in two or
 /// three rounds; the bound only guards against a pathological rewrite cycle.
 const MAX_ROUNDS: usize = 8;
 
 pub(crate) fn optimize(mir: &mut MirFunction) {
+    remove_redundant_narrow_self_moves(mir);
     cfg_fixpoint(mir);
     let mut live_after = compute_live_after(mir);
     let mut defs = logical_def_counts(mir);
@@ -63,6 +64,9 @@ pub(crate) fn optimize(mir: &mut MirFunction) {
         if !changed {
             break;
         }
+    }
+    if remove_redundant_narrow_self_moves(mir) {
+        cfg_fixpoint(mir);
     }
     remove_unreachable(mir);
 }
@@ -838,11 +842,13 @@ fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &LiveAfter) -> bool {
         for &(db, di) in &c.defs {
             let kind = &mut mir.blocks[db].insts[di].kind;
             if let MirInstKind::Mov {
-                dst: dslot, src, ..
+                dst: dslot,
+                src,
+                width,
             } = kind
             {
                 *dslot = dst;
-                if matches!(src, Value::Reg(r) if *r == dst) {
+                if matches!(src, Value::Reg(r) if *r == dst) && *width != 4 {
                     *kind = MirInstKind::Nop;
                 }
             }
@@ -869,6 +875,11 @@ fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &LiveAfter) -> bool {
             continue;
         }
         let width_t = mir.vregs[t].width;
+        // Narrow (32-bit) copies carry a zero-extension side effect, so do not
+        // merge them away by renaming the destination to the source.
+        if width_t != 8 {
+            continue;
+        }
         let class_t = mir.vregs[t].class;
         let mut ok = true;
         let mut src_counts: HashMap<u32, u32> = HashMap::new();
@@ -965,10 +976,10 @@ fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &LiveAfter) -> bool {
             if let MirInstKind::Mov {
                 dst,
                 src: Value::Reg(src),
-                ..
+                width,
             } = &inst.kind
             {
-                if dst == src {
+                if dst == src && *width != 4 {
                     inst.kind = MirInstKind::Nop;
                 }
             }
@@ -1335,8 +1346,8 @@ fn fold_two_address(
                         MirInstKind::Mov {
                             dst: Reg::Virt(d),
                             src: Value::Reg(Reg::Virt(s)),
-                            ..
-                        } if d == s
+                            width,
+                        } if d == s && width != 4
                     )
             });
         }
@@ -1347,13 +1358,193 @@ fn fold_two_address(
 /// Propagate `Mov d, s` when both sides have a single definition and `s` is
 /// dead after the copy.  The source value is unchanged on every path, so all
 /// uses of `d` can read `s` directly.
+fn inst_def_is_zero_extended(mir: &MirFunction, kind: &MirInstKind, dst: Reg) -> bool {
+    let (_, defs) = super::regalloc::inst_uses_defs_kind(kind);
+    if defs.len() != 1 || defs[0] != dst {
+        return false;
+    }
+    let width4 = |r: Reg| mir.vreg_width(r) == 4;
+    match kind {
+        MirInstKind::Mov {
+            dst: d, width: 4, ..
+        }
+        | MirInstKind::Lea {
+            dst: d, width: 4, ..
+        }
+        | MirInstKind::Alu {
+            dst: d, width: 4, ..
+        }
+        | MirInstKind::Imul {
+            dst: d, width: 4, ..
+        }
+        | MirInstKind::Shift {
+            dst: d, width: 4, ..
+        }
+        | MirInstKind::Unary {
+            dst: d, width: 4, ..
+        }
+        | MirInstKind::Bswap {
+            dst: d, width: 4, ..
+        } => *d == dst,
+        MirInstKind::AluMem { dst: d, mem, .. } => *d == dst && mem.width == 4,
+        MirInstKind::Cmov {
+            dst: d, width: 4, ..
+        }
+        | MirInstKind::CmovCmp {
+            dst: d, width: 4, ..
+        } => *d == dst,
+        MirInstKind::CmpSet { dst: d, .. } | MirInstKind::CmpSetMem { dst: d, .. } => {
+            *d == dst && width4(dst)
+        },
+        MirInstKind::Load {
+            dst: d,
+            width,
+            signed,
+            ..
+        }
+        | MirInstKind::SpillLoad {
+            dst: d,
+            width,
+            signed,
+            ..
+        } => *d == dst && ((*width == 4 && !*signed) || (*width < 4 && !*signed)),
+        _ => false,
+    }
+}
+
+fn collect_zero_ext_defs(mir: &MirFunction) -> HashMap<Reg, bool> {
+    let mut def_zero: HashMap<Reg, bool> = HashMap::new();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            let (_, defs) = inst_uses_defs_kind(&inst.kind);
+            for d in defs {
+                if matches!(d, Reg::Virt(_)) {
+                    let ok = inst_def_is_zero_extended(mir, &inst.kind, d);
+                    let slot = def_zero.entry(d).or_insert(true);
+                    *slot &= ok;
+                }
+            }
+        }
+    }
+    def_zero
+}
+
+/// Remove width-4 self moves that cannot be observed as a zero-extension:
+/// either every definition of the register already zero-extends full 64 bits,
+/// or every use reads at most 32 bits.  Keeping semantically needed width-4
+/// self moves is required, but removing provably redundant ones lets empty
+/// phi-edge blocks merge and avoids an extra jump on hot loop backedges.
+fn remove_redundant_narrow_self_moves(mir: &mut MirFunction) -> bool {
+    let mut cands: HashSet<Reg> = HashSet::new();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            if let MirInstKind::Mov {
+                dst: Reg::Virt(d),
+                src: Value::Reg(Reg::Virt(s)),
+                width: 4,
+            } = &inst.kind
+            {
+                if d == s {
+                    cands.insert(Reg::Virt(*d));
+                }
+            }
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    let def_zero = collect_zero_ext_defs(mir);
+    let mut wide_used: HashSet<Reg> = HashSet::new();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            let (uses, _) = inst_uses_defs(mir, inst);
+            let mut totals: HashMap<Reg, usize> = HashMap::new();
+            for u in &uses {
+                if cands.contains(u) {
+                    *totals.entry(*u).or_insert(0) += 1;
+                }
+            }
+            if totals.is_empty() {
+                continue;
+            }
+            let mut clone = inst.kind.clone();
+            let mut mapped: HashMap<Reg, usize> = HashMap::new();
+            map_use_regs_in_kind(&mut clone, 4, &mut |r| {
+                if cands.contains(r) {
+                    *mapped.entry(*r).or_insert(0) += 1;
+                }
+            });
+            for (r, total) in totals {
+                if mapped.get(&r).copied().unwrap_or(0) != total {
+                    wide_used.insert(r);
+                }
+            }
+        }
+        let mut tu = Vec::new();
+        term_uses(&bb.term, &mut tu);
+        let mut totals: HashMap<Reg, usize> = HashMap::new();
+        for u in &tu {
+            if cands.contains(u) {
+                *totals.entry(*u).or_insert(0) += 1;
+            }
+        }
+        if !totals.is_empty() {
+            let mut clone = bb.term.clone();
+            let mut mapped: HashMap<Reg, usize> = HashMap::new();
+            map_use_regs_in_term(&mut clone, 4, &mut |r| {
+                if cands.contains(r) {
+                    *mapped.entry(*r).or_insert(0) += 1;
+                }
+            });
+            for (r, total) in totals {
+                if mapped.get(&r).copied().unwrap_or(0) != total {
+                    wide_used.insert(r);
+                }
+            }
+        }
+    }
+    let mut changed = false;
+    let removable: HashSet<Reg> = cands
+        .into_iter()
+        .filter(|r| !wide_used.contains(r) || def_zero.get(r).copied().unwrap_or(false))
+        .collect();
+    for bb in &mut mir.blocks {
+        for inst in &mut bb.insts {
+            if let MirInstKind::Mov {
+                dst: Reg::Virt(d),
+                src: Value::Reg(Reg::Virt(s)),
+                width: 4,
+            } = &inst.kind
+            {
+                if d == s && removable.contains(&Reg::Virt(*d)) {
+                    inst.kind = MirInstKind::Nop;
+                    changed = true;
+                }
+            }
+        }
+        bb.insts.retain(|i| !matches!(i.kind, MirInstKind::Nop));
+    }
+    changed
+}
+
 fn copy_propagate(
     mir: &mut MirFunction,
     live_after: &LiveAfter,
     defs: &HashMap<Reg, usize>,
 ) -> bool {
+    struct Cand {
+        bid: usize,
+        idx: usize,
+        dst: Reg,
+        src: Reg,
+        width: u8,
+        fold_wide: bool,
+    }
+    let def_zero = collect_zero_ext_defs(mir);
+    let mut cands: Vec<Cand> = Vec::new();
+    let mut self_copies: Vec<(usize, usize)> = Vec::new();
     let mut map: HashMap<Reg, Reg> = HashMap::new();
-    let mut copies: HashSet<(usize, usize)> = HashSet::new();
+    let mut widths: HashMap<Reg, u8> = HashMap::new();
     for (bid, bb) in mir.blocks.iter().enumerate() {
         for (idx, inst) in bb.insts.iter().enumerate() {
             if inst.call_group.is_some() {
@@ -1368,7 +1559,13 @@ fn copy_propagate(
                 continue;
             };
             if d == s {
-                copies.insert((bid, idx));
+                // Keep 32-bit self moves: they zero-extend the upper half.
+                if *width != 4 {
+                    self_copies.push((bid, idx));
+                }
+                continue;
+            }
+            if !matches!(*width, 4 | 8) {
                 continue;
             }
             if defs.get(&Reg::Virt(*d)).copied() != Some(1)
@@ -1381,35 +1578,183 @@ fn copy_propagate(
             {
                 continue;
             }
-            let _ = width;
             if live_after.contains(bid, idx, Reg::Virt(*s)) {
                 continue;
             }
-            map.insert(Reg::Virt(*d), Reg::Virt(*s));
-            copies.insert((bid, idx));
+            let dreg = Reg::Virt(*d);
+            let sreg = Reg::Virt(*s);
+            map.insert(dreg, sreg);
+            widths.insert(dreg, *width);
+            let fold_wide = *width == 4
+                && bb.insts.get(idx + 1).is_some_and(|next| {
+                    next.call_group.is_none()
+                        && matches!(
+                            &next.kind,
+                            MirInstKind::Alu {
+                                dst: Reg::Virt(nd),
+                                width: 4,
+                                ..
+                            }
+                            | MirInstKind::Imul {
+                                dst: Reg::Virt(nd),
+                                width: 4,
+                                ..
+                            }
+                            | MirInstKind::Shift {
+                                dst: Reg::Virt(nd),
+                                width: 4,
+                                ..
+                            }
+                            | MirInstKind::Unary {
+                                dst: Reg::Virt(nd),
+                                width: 4,
+                                ..
+                            } if *nd == *d
+                        )
+                });
+            cands.push(Cand {
+                bid,
+                idx,
+                dst: dreg,
+                src: sreg,
+                width: *width,
+                fold_wide,
+            });
         }
     }
-    if map.is_empty() && copies.is_empty() {
+    if map.is_empty() && self_copies.is_empty() {
         return false;
     }
-    if !map.is_empty() {
-        apply_rename(mir, &map);
+    // Do not try to resolve copy chains here: the rewrite below is a direct
+    // one-step map, so drop any candidate whose source is itself being
+    // removed.
+    loop {
+        let drop: Vec<Reg> = map
+            .iter()
+            .filter_map(|(&d, &s)| map.contains_key(&s).then_some(d))
+            .collect();
+        if drop.is_empty() {
+            break;
+        }
+        for d in drop {
+            map.remove(&d);
+            widths.remove(&d);
+        }
     }
-    for (bid, idx) in copies {
-        if let Some(inst) = mir.blocks[bid].insts.get(idx) {
-            if let MirInstKind::Mov {
-                dst: Reg::Virt(d),
-                src: Value::Reg(Reg::Virt(s)),
-                ..
-            } = &inst.kind
-            {
-                if d == s {
-                    mir.blocks[bid].insts[idx].kind = MirInstKind::Nop;
+    let fold_wide_set: HashSet<Reg> = cands
+        .iter()
+        .filter_map(|c| (map.get(&c.dst) == Some(&c.src) && c.fold_wide).then_some(c.dst))
+        .collect();
+    let narrow_set: HashSet<Reg> = map
+        .iter()
+        .filter_map(|(&d, &s)| {
+            (widths.get(&d).copied() == Some(4)
+                && !def_zero.get(&s).copied().unwrap_or(false)
+                && !fold_wide_set.contains(&d))
+            .then_some(d)
+        })
+        .collect();
+    // A 32-bit copy value may only replace uses that read at most 32 bits;
+    // any wide use (address, 64-bit arithmetic, return/argument, ...) must
+    // keep the explicit zero-extending copy.
+    let mut narrow_bad: HashSet<Reg> = HashSet::new();
+    if !narrow_set.is_empty() {
+        for bb in &mir.blocks {
+            for inst in &bb.insts {
+                let (uses, _) = inst_uses_defs(mir, inst);
+                let mut totals: HashMap<Reg, usize> = HashMap::new();
+                for u in &uses {
+                    if narrow_set.contains(u) {
+                        *totals.entry(*u).or_insert(0) += 1;
+                    }
+                }
+                if totals.is_empty() {
+                    continue;
+                }
+                let mut clone = inst.kind.clone();
+                let mut mapped: HashMap<Reg, usize> = HashMap::new();
+                map_use_regs_in_kind(&mut clone, 4, &mut |r| {
+                    if narrow_set.contains(r) {
+                        *mapped.entry(*r).or_insert(0) += 1;
+                    }
+                });
+                for (r, total) in totals {
+                    if mapped.get(&r).copied().unwrap_or(0) != total {
+                        narrow_bad.insert(r);
+                    }
+                }
+            }
+            let mut tu = Vec::new();
+            term_uses(&bb.term, &mut tu);
+            let mut totals: HashMap<Reg, usize> = HashMap::new();
+            for u in &tu {
+                if narrow_set.contains(u) {
+                    *totals.entry(*u).or_insert(0) += 1;
+                }
+            }
+            if !totals.is_empty() {
+                let mut clone = bb.term.clone();
+                let mut mapped: HashMap<Reg, usize> = HashMap::new();
+                map_use_regs_in_term(&mut clone, 4, &mut |r| {
+                    if narrow_set.contains(r) {
+                        *mapped.entry(*r).or_insert(0) += 1;
+                    }
+                });
+                for (r, total) in totals {
+                    if mapped.get(&r).copied().unwrap_or(0) != total {
+                        narrow_bad.insert(r);
+                    }
                 }
             }
         }
     }
-    // Remove Nops and any copies that became self-moves after renaming.
+    let mut wide_map: HashMap<Reg, Reg> = HashMap::new();
+    let mut narrow_map: HashMap<Reg, Reg> = HashMap::new();
+    let mut active: Vec<(usize, usize)> = Vec::new();
+    for c in &cands {
+        let Some(&s) = map.get(&c.dst) else {
+            continue;
+        };
+        let source_zero = def_zero.get(&s).copied().unwrap_or(false);
+        if c.width == 4 && !source_zero && !c.fold_wide && narrow_bad.contains(&c.dst) {
+            continue;
+        }
+        if c.width == 4 && !source_zero && !c.fold_wide {
+            narrow_map.insert(c.dst, s);
+        } else {
+            wide_map.insert(c.dst, s);
+        }
+        active.push((c.bid, c.idx));
+    }
+    if wide_map.is_empty() && narrow_map.is_empty() && self_copies.is_empty() {
+        return false;
+    }
+    if !wide_map.is_empty() {
+        apply_rename(mir, &wide_map);
+    }
+    if !narrow_map.is_empty() {
+        for bb in &mut mir.blocks {
+            for inst in &mut bb.insts {
+                map_use_regs_in_kind(&mut inst.kind, 4, &mut |r| {
+                    if let Some(&s) = narrow_map.get(r) {
+                        *r = s;
+                    }
+                });
+            }
+            map_use_regs_in_term(&mut bb.term, 4, &mut |r| {
+                if let Some(&s) = narrow_map.get(r) {
+                    *r = s;
+                }
+            });
+        }
+    }
+    for (bid, idx) in active.into_iter().chain(self_copies) {
+        if let Some(inst) = mir.blocks[bid].insts.get_mut(idx) {
+            inst.kind = MirInstKind::Nop;
+        }
+    }
+    // Remove Nops and copies that became self-moves, except width-4 self
+    // moves which carry a zero-extension.
     for bb in &mut mir.blocks {
         bb.insts.retain(|inst| {
             !matches!(inst.kind, MirInstKind::Nop)
@@ -1418,8 +1763,8 @@ fn copy_propagate(
                     MirInstKind::Mov {
                         dst: Reg::Virt(d),
                         src: Value::Reg(Reg::Virt(s)),
-                        ..
-                    } if d == s
+                        width,
+                    } if d == s && width != 4
                 )
         });
     }

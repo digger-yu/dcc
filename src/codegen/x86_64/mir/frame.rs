@@ -843,6 +843,18 @@ fn rewrite_spills(
             // Materialise 64-bit immediates that do not fit an x86 imm32 into
             // a scratch register before rewriting operands.
             match &mut rewritten.kind {
+                MemAlu { src, mem, .. } => {
+                    let width = mem.width;
+                    materialize_large_imm(
+                        src,
+                        width,
+                        &mut occ,
+                        &mut pre,
+                        &mut restores,
+                        next_slot,
+                        &orig.span,
+                    )?;
+                },
                 Store { src, width, .. } => {
                     materialize_large_imm(
                         src,
@@ -1051,6 +1063,10 @@ fn rewrite_spills(
                 AluMem { dst, mem, .. } => {
                     *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
                     mem.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
+                },
+                MemAlu { mem, src, .. } => {
+                    mem.map_regs(&mut |r| *r = remap_reg(*r, &alloc.locs, &use_scratch));
+                    *src = remap_value(src, &alloc.locs, &use_scratch);
                 },
                 CmpSetMem { dst, lhs, mem, .. } => {
                     *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
@@ -1669,13 +1685,16 @@ fn strip_post_ra_noops(mir: &mut MirFunction) {
             if matches!(inst.kind, MirInstKind::Nop) {
                 return false;
             }
+            // A 32-bit self move is not a no-op on x86_64: writing the low
+            // 32 bits clears the upper 32 bits.  Keep it so coalescing a
+            // narrow copy cannot silently drop the zero-extension.
             !matches!(
                 &inst.kind,
                 MirInstKind::Mov {
                     dst: Reg::Phys(d),
                     src: Value::Reg(Reg::Phys(s)),
-                    ..
-                } if d == s
+                    width,
+                } if d == s && *width != 4
             )
         });
     }
@@ -1712,6 +1731,7 @@ fn fold_use_of_frame_addr(inst: &mut MirInst, p: PhysReg, off: i64, frame_base: 
             return true;
         },
         MirInstKind::AluMem { mem, .. }
+        | MirInstKind::MemAlu { mem, .. }
         | MirInstKind::CmpSetMem { mem, .. }
         | MirInstKind::CmovMem { mem, .. }
             if mem.base == prev
@@ -1798,6 +1818,7 @@ fn fold_use_of_lea(
             true
         },
         MirInstKind::AluMem { mem, .. }
+        | MirInstKind::MemAlu { mem, .. }
         | MirInstKind::CmpSetMem { mem, .. }
         | MirInstKind::CmovMem { mem, .. }
             if mem.base == prev
@@ -2358,11 +2379,19 @@ fn sole_gp_phys_def(kind: &MirInstKind) -> Option<PhysReg> {
 /// changing the instruction's other operands.
 fn retargetable_output_width(kind: &MirInstKind) -> Option<u8> {
     match kind {
-        MirInstKind::Mov { width, .. }
-        | MirInstKind::Lea { width, .. }
-        | MirInstKind::Load { width, .. }
-        | MirInstKind::SpillLoad { width, .. } => Some(*width),
-        MirInstKind::Convert { to, .. } if !to.is_float => Some(to.width),
+        MirInstKind::Mov { width, .. } | MirInstKind::Lea { width, .. } => Some(*width),
+        MirInstKind::Load { width, signed, .. } | MirInstKind::SpillLoad { width, signed, .. } => {
+            // A 32-bit self copy would zero the upper half; only retarget a
+            // narrow producer whose own 32-bit write already zero-extends.
+            if *width == 8 || !*signed {
+                Some(*width)
+            } else {
+                None
+            }
+        },
+        MirInstKind::Convert { to, .. } if !to.is_float && (to.width == 8 || !to.signed) => {
+            Some(to.width)
+        },
         MirInstKind::AddrOf { .. }
         | MirInstKind::StringAddr { .. }
         | MirInstKind::FrameAddr { .. } => Some(8),
@@ -2873,9 +2902,11 @@ fn copy_propagate_post_ra(mir: &mut MirFunction) {
     for (bid, bb) in mir.blocks.iter_mut().enumerate() {
         for (idx, inst) in bb.insts.iter_mut().enumerate() {
             let dead = match copy_shape(&inst.kind) {
-                Some((d, s, _)) => {
+                Some((d, s, width)) => {
                     let bit = phys_reg_bit(Reg::Phys(d)).unwrap_or(0);
-                    d == s || (bit != 0 && after[bid].get(idx).is_none_or(|a| a & bit == 0))
+                    let dead_after = bit != 0 && after[bid].get(idx).is_none_or(|a| a & bit == 0);
+                    // A width-4 self move zero-extends and is observable.
+                    dead_after || (d == s && width != 4)
                 },
                 None => false,
             };
@@ -3022,6 +3053,17 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
                     }
                 })
             },
+            MirInstKind::Mov {
+                dst: Reg::Phys(d),
+                src: Value::Reg(Reg::Phys(s)),
+                width: 4,
+            } if d.class == RegClass::Gp && s.class == RegClass::Gp && d.num == s.num => {
+                facts.get(&d.num).is_some_and(|f| match f.ext {
+                    KnownExt::Zext(k) => k <= 32,
+                    KnownExt::Const(x) => x <= u32::MAX as u64,
+                    KnownExt::Sext(_) => false,
+                })
+            },
             MirInstKind::Alu {
                 op: AluOp::And,
                 dst: Reg::Phys(d),
@@ -3130,9 +3172,16 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
                 width,
                 signed,
                 ..
+            }
+            | MirInstKind::SpillLoad {
+                dst: Reg::Phys(d),
+                width,
+                signed,
+                ..
             } if d.class == RegClass::Gp => {
                 let ext = match (*width, *signed) {
-                    (4, _) => KnownExt::Zext(32),
+                    (4, true) => KnownExt::Sext(32),
+                    (4, false) => KnownExt::Zext(32),
                     (w, true) if w < 4 => KnownExt::Sext(w * 8),
                     (w, false) if w < 4 => KnownExt::Zext(w * 8),
                     _ => return false,
@@ -3347,6 +3396,224 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
     }
 }
 
+/// Promote spill slots that are accessed repeatedly within one basic block
+/// into a physical register that is otherwise completely unused in that block.
+/// This is a block-local live-range split: it removes repeated spill loads from
+/// hot blocks (and collapses repeated stores) without increasing global
+/// register pressure.  Only full 64-bit GP spill shapes are promoted; entry
+/// and exit transfers keep the slot value coherent across block boundaries.
+fn promote_block_spill_slots(mir: &mut MirFunction, frame_pointer: bool) {
+    let n = mir.blocks.len();
+    if n == 0 {
+        return;
+    }
+    let mut block_use = vec![0u64; n];
+    let mut block_def = vec![0u64; n];
+    let mut term_use = vec![0u64; n];
+    let mut block_clobber = vec![0u64; n];
+    for bid in 0..n {
+        let mut used = 0u64;
+        let mut defined = 0u64;
+        let mut all = 0u64;
+        for inst in &mir.blocks[bid].insts {
+            let (uses, defs) = super::regalloc::inst_uses_defs_raw(inst);
+            let mut um = 0u64;
+            let mut dm = 0u64;
+            for r in &uses {
+                if let Some(bit) = phys_reg_bit(*r) {
+                    um |= bit;
+                    if defined & bit == 0 {
+                        used |= bit;
+                    }
+                }
+            }
+            for r in &defs {
+                if let Some(bit) = phys_reg_bit(*r) {
+                    dm |= bit;
+                }
+            }
+            defined |= dm;
+            all |= um | dm;
+        }
+        let mut tu = Vec::new();
+        super::regalloc::term_uses(&mir.blocks[bid].term, &mut tu);
+        for r in tu {
+            if let Some(bit) = phys_reg_bit(r) {
+                term_use[bid] |= bit;
+                if defined & bit == 0 {
+                    used |= bit;
+                }
+            }
+        }
+        block_use[bid] = used;
+        block_def[bid] = defined;
+        block_clobber[bid] = all;
+    }
+    let mut live_in = vec![0u64; n];
+    let mut live_out = vec![0u64; n];
+    loop {
+        let mut changed = false;
+        for bid in (0..n).rev() {
+            let mut out = 0u64;
+            for succ in mir.succs(bid as u32) {
+                if let Some(&lin) = live_in.get(succ as usize) {
+                    out |= lin;
+                }
+            }
+            let lin = block_use[bid] | (out & !block_def[bid]);
+            if out != live_out[bid] || lin != live_in[bid] {
+                live_out[bid] = out;
+                live_in[bid] = lin;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Preferred free registers: caller-saved first (no prologue cost), then
+    // callee-saved.  Avoid frame/stack pointers and emitter scratch.
+    let mut order: Vec<u8> = vec![0, 1, 2, 6, 7, 8, 9, 3, 12, 14, 15, 5]
+        .into_iter()
+        .filter(|&num| !matches!(num, 4 | 10 | 11 | 13) && !(frame_pointer && num == 5))
+        .collect();
+    order.sort_by_key(|&num| {
+        if num == 3 || num == 5 || num == 12 || num == 14 || num == 15 {
+            1u8
+        } else {
+            0u8
+        }
+    });
+
+    for bid in 0..n {
+        #[derive(Clone, Copy, Default)]
+        struct SlotInfo {
+            loads: u32,
+            stores: u32,
+            unsupported: bool,
+        }
+        let mut slots: HashMap<u32, SlotInfo> = HashMap::new();
+        for inst in &mir.blocks[bid].insts {
+            match &inst.kind {
+                MirInstKind::SpillLoad {
+                    dst: Reg::Phys(p),
+                    slot,
+                    width: 8,
+                    signed: false,
+                } if p.class == RegClass::Gp => {
+                    let e = slots.entry(*slot).or_default();
+                    e.loads += 1;
+                },
+                MirInstKind::SpillLoad { slot, .. } => {
+                    slots.entry(*slot).or_default().unsupported = true;
+                },
+                MirInstKind::SpillStore {
+                    src: Value::Reg(Reg::Phys(p)),
+                    slot,
+                    width: 8,
+                } if p.class == RegClass::Gp => {
+                    let e = slots.entry(*slot).or_default();
+                    e.stores += 1;
+                },
+                MirInstKind::SpillStore {
+                    src: Value::Imm(_),
+                    slot,
+                    width: 8,
+                } => {
+                    let e = slots.entry(*slot).or_default();
+                    e.stores += 1;
+                },
+                MirInstKind::SpillStore { slot, .. } => {
+                    slots.entry(*slot).or_default().unsupported = true;
+                },
+                _ => {},
+            }
+        }
+        let mut candidates: Vec<(u32, SlotInfo)> = slots
+            .into_iter()
+            .filter(|(_, info)| !info.unsupported && info.loads >= 2 && info.stores == 0)
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        candidates.sort_by_key(|(slot, _)| *slot);
+        let unavailable = live_in[bid] | live_out[bid] | term_use[bid] | block_clobber[bid];
+        let mut free: Vec<u8> = order
+            .iter()
+            .copied()
+            .filter(|&num| unavailable & (1u64 << num) == 0)
+            .collect();
+        if free.is_empty() {
+            continue;
+        }
+        let mut promoted: HashMap<u32, u8> = HashMap::new();
+        let mut entry: Vec<MirInst> = Vec::new();
+        let span = mir.blocks[bid]
+            .insts
+            .first()
+            .map(|i| i.span.clone())
+            .unwrap_or_else(|| crate::diagnostics::Span::point("mir", 1, 1));
+        for (slot, _info) in candidates {
+            let Some(reg_num) = (!free.is_empty()).then(|| free.remove(0)) else {
+                break;
+            };
+            promoted.insert(slot, reg_num);
+            let r = Reg::Phys(PhysReg::gp(reg_num));
+            entry.push(MirInst::new(
+                MirInstKind::SpillLoad {
+                    dst: r,
+                    slot,
+                    width: 8,
+                    signed: false,
+                },
+                span.clone(),
+            ));
+        }
+        if promoted.is_empty() {
+            continue;
+        }
+        let mut out = Vec::with_capacity(mir.blocks[bid].insts.len() + entry.len());
+        out.extend(entry);
+        for mut inst in std::mem::take(&mut mir.blocks[bid].insts) {
+            match &inst.kind {
+                MirInstKind::SpillLoad {
+                    dst: Reg::Phys(d),
+                    slot,
+                    ..
+                } if promoted.contains_key(slot) => {
+                    let r = Reg::Phys(PhysReg::gp(promoted[slot]));
+                    if *d == PhysReg::gp(promoted[slot]) {
+                        continue;
+                    }
+                    inst.kind = MirInstKind::Mov {
+                        dst: Reg::Phys(*d),
+                        src: Value::Reg(r),
+                        width: 8,
+                    };
+                    inst.remat = None;
+                },
+                MirInstKind::SpillStore { slot, src, .. } if promoted.contains_key(slot) => {
+                    let r = Reg::Phys(PhysReg::gp(promoted[slot]));
+                    if *src == Value::Reg(r) {
+                        continue;
+                    }
+                    let src = src.clone();
+                    inst.kind = MirInstKind::Mov {
+                        dst: r,
+                        src,
+                        width: 8,
+                    };
+                    inst.remat = None;
+                },
+                _ => {},
+            }
+            out.push(inst);
+        }
+        mir.blocks[bid].insts = out;
+    }
+}
+
 /// Remove spill reloads whose destination is dead immediately after the
 /// instruction.  Window save/restore pairs around consecutive call groups can
 /// leave a restore that is overwritten by the next call's clobber or reload
@@ -3423,7 +3690,15 @@ fn reuse_spill_loads(mir: &mut MirFunction) {
             MirInstKind::SpillStore { slot, src, width } => {
                 state.retain(|&(s, _, _), _| s != *slot);
                 if let Value::Reg(Reg::Phys(p)) = src {
-                    if p.class == RegClass::Gp && !implicit_scratch(*p) {
+                    if p.class == RegClass::Xmm && matches!(*width, 4 | 8) {
+                        state.insert(
+                            key(*slot, *width, false),
+                            Fact {
+                                reg: *p,
+                                exact_load_shape: true,
+                            },
+                        );
+                    } else if p.class == RegClass::Gp && !implicit_scratch(*p) {
                         if *width == 8 {
                             state.insert(
                                 key(*slot, 8, false),
@@ -3450,11 +3725,13 @@ fn reuse_spill_loads(mir: &mut MirFunction) {
                 slot,
                 width,
                 signed,
-            } if dp.class == RegClass::Gp && matches!(*width, 1 | 2 | 4 | 8) => {
+            } if (dp.class == RegClass::Gp && matches!(*width, 1 | 2 | 4 | 8))
+                || (dp.class == RegClass::Xmm && matches!(*width, 4 | 8)) =>
+            {
                 kill_reg(state, *dp);
                 if !implicit_scratch(*dp) {
                     state.insert(
-                        key(*slot, *width, *signed),
+                        key(*slot, *width, if dp.class == RegClass::Xmm { false } else { *signed }),
                         Fact {
                             reg: *dp,
                             exact_load_shape: true,
@@ -3542,8 +3819,11 @@ fn reuse_spill_loads(mir: &mut MirFunction) {
                 width,
             } = &inst.kind
             {
-                if p.class == RegClass::Gp {
+                if p.class == RegClass::Gp || p.class == RegClass::Xmm {
                     let redundant = match *width {
+                        8 | 4 if p.class == RegClass::Xmm => state
+                            .get(&key(*slot, *width, false))
+                            .is_some_and(|f| f.reg == *p && f.exact_load_shape),
                         8 => state
                             .get(&key(*slot, 8, false))
                             .is_some_and(|f| f.reg == *p && f.exact_load_shape),
@@ -3564,20 +3844,29 @@ fn reuse_spill_loads(mir: &mut MirFunction) {
                 signed,
             } = &inst.kind
             {
-                if dp.class == RegClass::Gp && matches!(*width, 1 | 2 | 4 | 8) {
-                    let k = key(*slot, *width, *signed);
+                let shape_ok = (dp.class == RegClass::Gp && matches!(*width, 1 | 2 | 4 | 8))
+                    || (dp.class == RegClass::Xmm && matches!(*width, 4 | 8));
+                if shape_ok {
+                    let k =
+                        key(*slot, *width, if dp.class == RegClass::Xmm { false } else { *signed });
                     if let Some(f) = state.get(&k).copied() {
-                        if f.exact_load_shape {
+                        if f.reg.class != dp.class {
+                            // Different class reusing the slot: leave the load.
+                        } else if f.exact_load_shape {
                             if *dp == f.reg {
                                 rewrite = Some(None);
                             } else {
                                 rewrite = Some(Some(MirInstKind::Mov {
                                     dst: Reg::Phys(*dp),
                                     src: Value::Reg(Reg::Phys(f.reg)),
-                                    width: 8,
+                                    width: if dp.class == RegClass::Xmm { *width } else { 8 },
                                 }));
                             }
-                        } else if *width == 4 && !*signed && *dp != f.reg {
+                        } else if *width == 4
+                            && !*signed
+                            && dp.class == RegClass::Gp
+                            && *dp != f.reg
+                        {
                             rewrite = Some(Some(MirInstKind::Mov {
                                 dst: Reg::Phys(*dp),
                                 src: Value::Reg(Reg::Phys(f.reg)),
@@ -3656,6 +3945,17 @@ fn forward_frame_store_loads(mir: &mut MirFunction, slot_offsets: &[i64], frame_
                     handled_store = true;
                 },
                 MirInstKind::Store { .. } => {
+                    pending.clear();
+                },
+                MirInstKind::MemAlu { mem, .. } if mem.base == r13 && mem.index.is_none() => {
+                    let lo = mem.disp;
+                    let hi = lo + mem.width as i64;
+                    pending.retain(|&off, (w, _)| {
+                        let ohi = off + *w as i64;
+                        !(off < hi && lo < ohi)
+                    });
+                },
+                MirInstKind::MemAlu { .. } => {
                     pending.clear();
                 },
                 MirInstKind::Load {
@@ -3865,6 +4165,7 @@ fn forward_frame_store_loads(mir: &mut MirFunction, slot_offsets: &[i64], frame_
                     }
                 },
                 MirInstKind::AluMem { mem, .. }
+                | MirInstKind::MemAlu { mem, .. }
                 | MirInstKind::CmpSetMem { mem, .. }
                 | MirInstKind::CmovMem { mem, .. } => {
                     if let Some(i) = slot_for_mem(mem.base, mem.index, mem.disp, mem.width) {
@@ -3939,6 +4240,7 @@ fn frame_address_escapes(mir: &MirFunction) -> bool {
                     is_base(*base) && index.is_none()
                 },
                 MirInstKind::AluMem { mem, .. }
+                | MirInstKind::MemAlu { mem, .. }
                 | MirInstKind::CmpSetMem { mem, .. }
                 | MirInstKind::CmovMem { mem, .. } => {
                     is_base(mem.base) && !mem.index.is_some_and(|(r, _)| r == mem.base)
@@ -4064,6 +4366,7 @@ pub(crate) fn prepare(
         }
         return None;
     }
+    promote_block_spill_slots(mir, frame_pointer);
     remove_dead_spill_loads(mir);
     reuse_spill_loads(mir);
     strip_redundant_converts(mir);
@@ -4452,6 +4755,7 @@ pub(crate) fn prepare(
                         *disp += frame_shift;
                     },
                     MirInstKind::AluMem { mem, .. }
+                    | MirInstKind::MemAlu { mem, .. }
                     | MirInstKind::CmpSetMem { mem, .. }
                     | MirInstKind::CmovMem { mem, .. }
                         if mem.base == rsp =>
@@ -4983,5 +5287,104 @@ mod copy_prop_tests {
         remove_dead_spill_loads(&mut f);
         assert_eq!(f.blocks[0].insts.len(), 1);
         assert!(matches!(f.blocks[0].insts[0].kind, MirInstKind::SpillLoad { slot: 1, .. }));
+    }
+    #[test]
+    fn block_scope_promotes_repeated_read_only_spill() {
+        let r8 = Reg::Phys(PhysReg::gp(8));
+        let r9 = Reg::Phys(PhysReg::gp(9));
+        let mut f = func(vec![block(
+            0,
+            vec![
+                MirInstKind::SpillLoad {
+                    dst: r8,
+                    slot: 0,
+                    width: 8,
+                    signed: false,
+                },
+                MirInstKind::Alu {
+                    op: AluOp::Add,
+                    dst: r8,
+                    src: Value::Imm(1),
+                    width: 8,
+                },
+                MirInstKind::SpillLoad {
+                    dst: r9,
+                    slot: 0,
+                    width: 8,
+                    signed: false,
+                },
+                MirInstKind::Alu {
+                    op: AluOp::Add,
+                    dst: r9,
+                    src: Value::Imm(2),
+                    width: 8,
+                },
+            ],
+            MirTerm::Ret {
+                val: Some(Value::Reg(r8)),
+                ret_ty: Type::Int,
+            },
+        )]);
+        promote_block_spill_slots(&mut f, false);
+        let loads = f.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i.kind, MirInstKind::SpillLoad { .. }))
+            .count();
+        assert_eq!(loads, 1, "repeated block loads should share one reload");
+    }
+
+    #[test]
+    fn xmm_spill_load_reuses_stored_value() {
+        let x0 = Reg::Phys(PhysReg::xmm(0));
+        let x1 = Reg::Phys(PhysReg::xmm(1));
+        let mut f = func(vec![block(
+            0,
+            vec![
+                MirInstKind::SpillStore {
+                    slot: 0,
+                    src: Value::Reg(x0),
+                    width: 8,
+                },
+                MirInstKind::SpillLoad {
+                    dst: x1,
+                    slot: 0,
+                    width: 8,
+                    signed: false,
+                },
+            ],
+            MirTerm::Ret {
+                val: None,
+                ret_ty: Type::Void,
+            },
+        )]);
+        reuse_spill_loads(&mut f);
+        assert!(matches!(
+            f.blocks[0].insts[1].kind,
+            MirInstKind::Mov {
+                dst,
+                src: Value::Reg(s),
+                width: 8,
+            } if dst == x1 && s == x0
+        ));
+    }
+
+    #[test]
+    fn width4_self_move_survives_post_ra_noop_strip() {
+        let r0 = Reg::Phys(PhysReg::gp(0));
+        let mut f = func(vec![block(
+            0,
+            vec![MirInstKind::Mov {
+                dst: r0,
+                src: Value::Reg(r0),
+                width: 4,
+            }],
+            MirTerm::Ret {
+                val: None,
+                ret_ty: Type::Void,
+            },
+        )]);
+        strip_post_ra_noops(&mut f);
+        assert_eq!(f.blocks[0].insts.len(), 1);
     }
 }

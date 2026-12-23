@@ -23,4 +23,8 @@ lea (%rcx,%rdx,1),%edx
 lea 0x1(%rcx),%ecx
 cmp %edi,%ecx
 jge <sum_range>
+mov %ecx,%ecx
+mov %edx,%edx
+jmp <sum_range>
+mov %edx,%edx
 jmp <sum_range>
