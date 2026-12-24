@@ -65,3 +65,4 @@
 | [`docs/reports/dcc-lua-build-verify-report.md`](reports/dcc-lua-build-verify-report.md) | Lua 构建与验证报告 |
 | [`docs/reports/dcc-sqlite-build-verify-report.md`](reports/dcc-sqlite-build-verify-report.md) | SQLite 构建与验证报告 |
 | [`docs/reports/dcc-gcc-build-verify-report.md`](reports/dcc-gcc-build-verify-report.md) | GCC 15.3.0 验证报告 |
+| [`docs/reports/phase2-4-mir-optimizations-benchmark.md`](reports/phase2-4-mir-optimizations-benchmark.md) | Phase 2-4 MIR 优化与 PGO 基准报告 |

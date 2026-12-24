@@ -224,6 +224,44 @@ line (MIR GVN + LICM both active at -O2/-O3).
 - Full `cargo test --lib` (4248 passed), integration (1971 passed), G10
   hashes unchanged, `cargo clippy --all-targets -- -D warnings` clean.
 
+## Phase 3 & 4 Completion (2026-12-24)
+
+### Task 3.1: PGO hotness threshold propagation ✅ **COMPLETE**
+
+- `src/optimize/opt/forward.rs`: `pgo_hot_inline()` aligns inline relaxation
+  with `PgoIntegrationContext::should_inline`: hot callee relaxed, hot caller
+  relaxes non-cold callee only; hot expression-position limit never shrinks
+  below the normal expression limit; hot statement-position `BodySplice`
+  limit is 2x (`INLINE_COST_LIMIT_HOT_STMT = 400`).
+- `src/optimize/loop_opt/licm.rs`: hot functions unroll constant-trip loops at
+  `-O2` (max_trip 16); cold functions cap at 2 at `-O3`.
+- `src/session/driver/pipeline.rs`: profile weights applied before IPA-SRA so
+  `is_hot` / `is_cold` are visible to all optimization passes.
+- `DCC_PGO=0` switch disables profile-driven inline/loop threshold boosts.
+- Unit tests: hot callee included, hot caller/cold callee rejected, hot O2
+  unroll.
+
+### Task 3.2: Loop optimization pipeline composition ✅ **COMPLETE**
+
+- Integration test `loop_pipeline_composition_matches_gcc` (LICM + GVN +
+  inline + RA) verifies gcc-equivalent behavior at `-O0..-O3`.
+- Pass order documented/verified: inline x2 → loop_opt (LICM + unroll) →
+  SSA passes → MIR GVN → MIR LICM → cfgopt/isel/fuse → RA → frame.
+
+### Task 4.1 / 4.2: Benchmark & risk mitigation ✅ **COMPLETE**
+
+- Report: `docs/reports/phase2-4-mir-optimizations-benchmark.md`
+  - turing-machine gcc/dcc runtime, compile-time, size baseline (correctness
+    PASS all 4 cases)
+  - PGO hot O2 unroll microbenchmark: 0.4416 s vs 0.6977 s (`DCC_PGO=0`),
+    25 insns / 0 branches vs 15 / 2
+  - hot callee inline shape (`lea 3(%rdi), %eax; ret`) and `DCC_PGO=0` revert
+- Risk toggles: `DCC_PGO=0`, `DCC_MIR_LICM=0`, `DCC_MIR_REDUNDANT_EXT=0`,
+  `DCC_IFCONV=0`, `DCC_OPT_SKIP=...`; `-O3` small-workload regression noted
+  honestly, thresholds kept conservative.
+
+## Success Metrics (Target)
+
 | Metric | Target |
 |--------|--------|
 | **Compile time** | Maintain or improve |
@@ -240,3 +278,4 @@ line (MIR GVN + LICM both active at -O2/-O3).
 | 2026-12-24 | 1.2 | Implemented Task 2.1 MIR LICM (real pass replacing stub) + `DCC_MIR_LICM` opt-out + unit tests |
 | 2026-12-24 | 1.3 | Extended MIR LICM to body-block hoisting gated by full function dominators (CHK idom + DFS intervals); fixed-point selection, topological preheader order, 2 new tests |
 | 2026-12-24 | 1.4 | Completed Phase 2: 2.2 tail-call-aware shrink-wrapping, 2.3 Select→Cmov selection with keep_diamond policy marker, 2.4 redundant truncation/same-width Convert elimination and signed-normalisation fact fix |
+| 2026-12-24 | 1.5 | Completed Phase 3-4: 3.1 PGO hotness threshold propagation (hot callee inline, hot O2 unroll, profile-before-IPA-SRA, `DCC_PGO=0`), 3.2 pipeline composition test, 4.1/4.2 benchmark report + risk toggles |

@@ -140,3 +140,28 @@ fn small_trip_always_accepted() {
     assert!(r_hot.is_some());
     assert_eq!(r_hot.unwrap().1, 3);
 }
+
+/// PGO 热度阈值传递到循环展开：hot 函数在 -O2 就会展开常量 trip 循环。
+#[test]
+fn pgo_hot_function_unrolls_at_o2() {
+    let src = "int f(int n){ int s=0; for(int i=0;i<4;i++) s += n; return s; }\n";
+    let (mut prog, _d) = crate::parser::parse(src.as_bytes(), "t.c");
+    for d in &mut prog.decls {
+        if let Decl::Func(f) = d {
+            f.is_hot = true;
+        }
+    }
+    let (mut module, _w) = crate::ir::lower(prog).unwrap();
+    run_with_target(&mut module, 2, false, 0, true);
+    let body = module
+        .source()
+        .decls
+        .iter()
+        .find_map(|d| match d {
+            Decl::Func(f) if f.name.name == "f" => f.body.clone(),
+            _ => None,
+        })
+        .expect("f body");
+    let dump = format!("{body:?}");
+    assert!(!dump.contains("For {"), "hot 函数在 -O2 应展开常量 trip 循环: {dump}");
+}

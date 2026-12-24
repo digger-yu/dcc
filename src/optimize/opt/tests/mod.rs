@@ -2517,6 +2517,36 @@ fn profile_guided_inline_hot_caller_relaxed_threshold() {
         result_hot.is_some(),
         "O2 hot caller should inline non-static callee (profile-relaxed)"
     );
+
+    // O2 + non-hot caller + hot callee: PGO 热度阈值下发到被调方，放宽成立。
+    let mut hot_body = callee.clone();
+    hot_body.is_hot = true;
+    let mut hot_funcs: HashMap<String, std::sync::Arc<FuncDecl>> = HashMap::new();
+    hot_funcs.insert("add".into(), std::sync::Arc::new(hot_body));
+    let hot_table = InlineTable {
+        funcs: hot_funcs,
+        sites: HashMap::new(),
+        asm_names: std::collections::HashSet::new(),
+        facts: HashMap::new(),
+        reaches: HashMap::new(),
+    };
+    let result_hot_callee = try_inline_call("add", &args, &hot_table, 2, false, false, 0);
+    assert!(result_hot_callee.is_some(), "O2 hot callee should relax expression inlining");
+
+    // hot caller 不得借道放宽 cold callee。
+    let mut cold_body = callee.clone();
+    cold_body.is_cold = true;
+    let mut cold_funcs: HashMap<String, std::sync::Arc<FuncDecl>> = HashMap::new();
+    cold_funcs.insert("add".into(), std::sync::Arc::new(cold_body));
+    let cold_table = InlineTable {
+        funcs: cold_funcs,
+        sites: HashMap::new(),
+        asm_names: std::collections::HashSet::new(),
+        facts: HashMap::new(),
+        reaches: HashMap::new(),
+    };
+    let result_cold_callee = try_inline_call("add", &args, &cold_table, 2, false, true, 0);
+    assert!(result_cold_callee.is_none(), "hot caller must not relax cold callee");
 }
 #[test]
 fn dce_roots_follow_addresses_in_static_initializers() {

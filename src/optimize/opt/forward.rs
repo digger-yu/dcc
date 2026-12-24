@@ -2844,6 +2844,11 @@ const INLINE_COST_LIMIT_O3_ZERO_ARG: usize = 20;
 /// `__attribute__((hot))` callers：`-O2` 起按 2× 零参档放宽（40）。
 const INLINE_COST_LIMIT_HOT: usize = 2 * INLINE_COST_LIMIT_O3_ZERO_ARG;
 
+/// PGO/hot 语句位置的整块展开上限：普通档（200）的 2 倍（400）。
+/// hot 调用点或 hot 被调方的调用频率由 profile 证明，放宽到 2× 与 gcc PGO
+/// 的热调用点内联预算同向，仍受 TU/调用点预算与单点/强制档优先级约束。
+const INLINE_COST_LIMIT_HOT_STMT: usize = 2 * INLINE_COST_LIMIT_STMT;
+
 /// 表达式位置、`static` 小函数在 `-O2` 起的成本上限（AST 节点数）。
 ///
 /// 对齐 gcc `-O2 -finline-functions` 的口径 —— 表达式位置的内部链接小函数
@@ -3435,6 +3440,20 @@ impl InlineVerdict {
     }
 }
 
+/// PGO 热度阈值开关：`DCC_PGO=0` 关闭 profile 驱动的内联/展开放宽（风险兜底）。
+fn pgo_hot_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DCC_PGO").as_deref() != Ok("0"))
+}
+
+/// profile-guided 内联放宽判据（与 `PgoIntegrationContext::should_inline` 对齐）：
+/// hot callee 优先内联；hot caller 只放宽 non-cold callee，cold callee 不借道。
+fn pgo_hot_inline(req: &InlineRequest<'_>) -> bool {
+    pgo_hot_enabled()
+        && req.level >= 2
+        && (req.callee.is_hot || (req.caller_is_hot && !req.callee.is_cold))
+}
+
 /// 成本上限的**单一来源**：五套上限 + 单调用点放宽全在这里决定。
 ///
 /// 取值顺序就是 gcc 的优先关系：程序员明说（`always_inline`/`flatten`）> 调用点上下文
@@ -3443,12 +3462,14 @@ impl InlineVerdict {
 /// 单表达式体从「已展开」改成「留副本」，那是产物变更而不是成本收紧）。
 pub(crate) fn cost_limit(req: &InlineRequest<'_>) -> usize {
     let forced = req.callee.is_always_inline || req.caller_flatten;
+    let hot = pgo_hot_inline(req);
     match req.mech {
         InlineMech::ExprSubst => {
             if forced {
                 usize::MAX
-            } else if req.caller_is_hot && req.level >= 2 {
-                INLINE_COST_LIMIT_HOT
+            } else if hot {
+                // hot 是放宽而不是收紧：保留普通表达式档的上限，不能掉回 40。
+                INLINE_COST_LIMIT_EXPR.max(INLINE_COST_LIMIT_HOT)
             } else {
                 INLINE_COST_LIMIT_EXPR
             }
@@ -3482,6 +3503,8 @@ pub(crate) fn cost_limit(req: &InlineRequest<'_>) -> usize {
                 }
             } else if forced {
                 INLINE_COST_LIMIT_ALWAYS
+            } else if hot {
+                INLINE_COST_LIMIT_HOT_STMT
             } else if req.level >= 2 {
                 INLINE_COST_LIMIT_STMT
             } else {
@@ -3843,7 +3866,7 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
     }
     // 逐表达式替换：只搬返回表达式、实参按形参出现次数克隆 ⇒ 有副作用就变求值次数。
     // forced/hot 档历史上不看这条（既有行为，改动它会变产物）。
-    let relaxed = forced || (req.caller_is_hot && req.level >= 2);
+    let relaxed = forced || pgo_hot_inline(req);
     if g.has(EXPR_STATIC_ONLY) && !relaxed && !f.is_static {
         return InlineVerdict::Reject("表达式替换非 hot 档只接 static");
     }

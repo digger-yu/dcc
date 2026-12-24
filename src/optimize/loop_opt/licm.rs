@@ -7,6 +7,12 @@ use crate::diagnostics::Span;
 use crate::ir::Module;
 use std::collections::{HashMap, HashSet};
 
+/// `DCC_PGO=0` 关闭 profile 驱动的循环展开阈值（hot O2 展开 / cold 收紧）。
+fn pgo_hot_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DCC_PGO").as_deref() != Ok("0"))
+}
+
 /// `-O1+` LICM；`-O3` 额外展开与向量循环向量化。
 ///
 /// Profile-guided: hot 函数 (FuncDecl.is_hot, 由 PGO 设置) 在 O3
@@ -45,10 +51,20 @@ pub fn run_with_target(
                 licm_func(f, &facts);
             }
             if let Some(body) = &mut f.body {
-                if level >= 3 {
-                    // Profile-guided: hot 函数享受更激进的展开上限
-                    let max_trip: usize = if f.is_hot { 16 } else { 4 };
+                // Profile-guided: hot 函数在 -O2 即可展开（`DCC_PGO=0` 回退），
+                // O3 仍对全函数展开；cold 函数收紧到 2 次以控制体积。
+                let pgo_hot = pgo_hot_enabled() && level >= 2 && f.is_hot;
+                if level >= 3 || pgo_hot {
+                    let max_trip: usize = if f.is_hot {
+                        16
+                    } else if pgo_hot_enabled() && f.is_cold {
+                        2
+                    } else {
+                        4
+                    };
                     unroll_block(body, max_trip);
+                }
+                if level >= 3 {
                     // 常量 trip 的循环已被 unroll 消化；peel 只看符号上界的小循环。
                     // 保守单轮 peel 已实现（见 try_peel_first_for_stmt），但 A/B 实测
                     // 在含 `if (i==0)` 的循环上 **+68.7% 回归**：guard 插在 for 之前

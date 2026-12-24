@@ -867,6 +867,14 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         ));
     }
 
+    // 跨数据源权重下发提前到 IPA-SRA / 内联 / 循环优化之前：profile 给出的
+    // is_hot / is_cold 阈值必须对所有后续 pass 可见（PGO 热度阈值传递）。
+    // 任意 -fprofile-use / -fauto-profile / -flbr-profile / -fmemory-profile-use
+    // 任一被设置才执行; 缺省保持 noop, 不影响默认编译.
+    if cfg.profile.any_use() {
+        apply_profile_weights(&mut prog, &cfg.profile);
+    }
+
     // IPA-SRA: 跨过程标量替换 (仅 static 函数, 在 IR lower 之前)
     // -O2 及以上默认启用; -fipa-sra / -fno-ipa-sra 显式控制
     if cfg.ipa_sra.should_run() {
@@ -1029,14 +1037,8 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         }
     }
 
-    // 跨数据源权重下发: 加载 4 个 profile 源 (PGO/AutoFDO/LBR/MemProf),
-    // 聚合为 ProfileWeights, 写入每个 FuncDecl 的 is_cold / is_hot 字段,
-    // 让 codegen 把 hot 函数放到 .text.hot, cold 函数放到 .text.unlikely.
-    // 任意 -fprofile-use / -fauto-profile / -flbr-profile / -fmemory-profile-use
-    // 任一被设置才执行; 缺省保持 noop, 不影响默认编译.
-    if cfg.profile.any_use() {
-        apply_profile_weights(&mut prog, &cfg.profile);
-    }
+    // 跨数据源权重下发: 已在 IPA-SRA 之前统一执行（见上方），让所有优化 pass
+    // 看到 is_cold / is_hot；此处不再重复读取 profile 文件。
 
     // dump AST?
     if cfg.dump_ast {

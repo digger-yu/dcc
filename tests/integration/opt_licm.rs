@@ -157,3 +157,39 @@ fn gvn_loop_header_copy_stays_out_of_loop_condition() {
         let _ = fs::remove_file(&exe);
     }
 }
+
+/// 完整循环优化组合门禁：LICM + GVN + 内联 + RA 在 -O1/-O2/-O3 协同生效，
+/// 行为与 gcc 一致（含循环不变量、重复表达式与 hot 路径展开组合的形态）。
+#[test]
+fn loop_pipeline_composition_matches_gcc() {
+    if !tool_exists("gcc") {
+        return;
+    }
+    let src = r#"
+#include <stdio.h>
+static int __attribute__((noinline)) step(int x) { return x * 3 + 1; }
+static int run(int n) {
+    int s = 0;
+    int base = n * 7 + 3;
+    for (int i = 0; i < n; i++) {
+        int t = base * 2;
+        int u = t + t;
+        s += step(u + i) + (base * 2) - u;
+    }
+    return s + base;
+}
+int main(void) {
+    unsigned long long acc = 0;
+    for (int k = 0; k < 20; k++) acc += (unsigned)run(k);
+    printf("%llu\n", acc);
+    return 0;
+}
+"#;
+    for flag in ["-O0", "-O1", "-O2", "-O3"] {
+        assert_eq!(
+            run_gcc_cross_check_opt("loop-pipeline-compose", src, &[flag]),
+            0,
+            "{flag}: 完整循环优化组合必须与 gcc 一致"
+        );
+    }
+}
