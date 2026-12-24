@@ -144,27 +144,34 @@ MIR-level LICM pass:
 2. Requires a unique preheader (single predecessor outside the loop ending in
    `jmp header`) and verifies the header dominates the loop body (natural
    loop), otherwise skips the loop.
-3. Hoists only pure value computations from the header into the preheader:
+3. Hoists only pure value computations from loop blocks into the preheader:
    - excludes flag reads/writes, memory access, traps and side effects via
      `MirInstKind::flag_effect()`;
    - excludes cheap address formation (`FrameAddr` / `AddrOf` / `StringAddr` /
      `Lea`) because extending the address register's live range inflated the
      `scoped_frame_reuse` frame from 256B to 400B;
    - requires a single virtual-register definition in the loop, with no
-     earlier use of that destination in the header (otherwise hoisting would
-     change what the earlier use observes);
-   - every source operand must be defined outside the loop or already hoisted.
-4. Adds `DCC_MIR_LICM=0` opt-out and unit tests (hoist invariant mov, skip
-   loop-variant mov, skip address formation, skip use-before-def, skip loop
-   without unique preheader).
+     earlier use of that destination in the defining block (otherwise hoisting
+     would change what the earlier use observes);
+   - every source operand must be defined outside the loop or already hoisted;
+   - candidates come from any loop block, not just the header: the defining
+     block must dominate every use of the destination in the function
+     (Cooper-Harvey-Kennedy immediate dominators + DFS intervals). Candidates
+     are selected to a fixed point and appended to the preheader in hoist
+     order, which is a valid topological order for pure dependencies.
+4. Adds `DCC_MIR_LICM=0` opt-out and unit tests (hoist invariant mov from
+   header and body block, skip loop-variant mov, skip address formation,
+   skip use-before-def, skip uses escaping the defining block's dominance,
+   skip loop without unique preheader).
 
 **Verification**:
-- `cargo test --lib licm` passes (5 new MIR LICM tests + 3 existing SSA LICM tests)
-- `cargo test --test integration` passes (1970 passed; `block_scopes_reuse_frame_slots`
+- `cargo test --lib licm` passes (7 new MIR LICM tests + 3 existing SSA LICM tests)
+- `cargo test --test integration` passes (1971 passed; `block_scopes_reuse_frame_slots`
   fixed after excluding address formation from hoisting)
 - disasm snapshot `loop-8` updated after review: the constant `movsd 0.0(%rip)`
   is hoisted to the loop preheader (loop body and backedge are smaller).
-- G10 `.text` hashes unchanged.
+- G10 `.text` hashes unchanged; all other disasm snapshots unchanged.
+- `cargo clippy --all-targets -- -D warnings` clean.
 
 **Impact**: loop-invariant constant/computation moves out of loop headers,
 reducing per-iteration work; also removes the last placeholder in the MIR pass
@@ -186,3 +193,4 @@ line (MIR GVN + LICM both active at -O2/-O3).
 | 2026-12-24 | 1.0 | Initial plan with 10 optimization directions across 3 phases |
 | 2026-12-24 | 1.1 | Added Task 1.1 (regalloc hotness), Task 1.2 (GVN cross-path), Task 1.3 (CFG cleanup) - first 3 tasks implemented |
 | 2026-12-24 | 1.2 | Implemented Task 2.1 MIR LICM (real pass replacing stub) + `DCC_MIR_LICM` opt-out + unit tests |
+| 2026-12-24 | 1.3 | Extended MIR LICM to body-block hoisting gated by full function dominators (CHK idom + DFS intervals); fixed-point selection, topological preheader order, 2 new tests |

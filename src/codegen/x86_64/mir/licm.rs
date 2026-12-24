@@ -16,7 +16,9 @@
 //   * the instruction must define exactly one virtual register whose only
 //     definition inside the loop is this instruction;
 //   * every source operand must be either defined outside the loop or already
-//     hoisted from the same header.
+//     hoisted from the same loop;
+//   * the defining block must dominate every use of the destination in the
+//     function, and the destination must not be used earlier in that block.
 //
 // Because a pure non-trapping instruction cannot be observed, executing it
 // unconditionally in the preheader (including the zero-iteration case) is
@@ -25,7 +27,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::ir::*;
-use super::regalloc::visit_inst_uses_defs;
+use super::regalloc::{visit_inst_uses_defs, visit_term_uses};
 
 fn term_succs(term: &MirTerm, out: &mut Vec<u32>) {
     out.clear();
@@ -74,6 +76,140 @@ fn is_hoistable_kind(kind: &MirInstKind) -> bool {
 fn licm_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DCC_MIR_LICM").as_deref() != Ok("0"))
+}
+
+/// Dominator information over the reachable CFG (Cooper-Harvey-Kennedy
+/// iterative immediate dominators, plus DFS intervals for dominance queries).
+struct Dominators {
+    reachable: Vec<bool>,
+    tin: Vec<u32>,
+    tout: Vec<u32>,
+}
+
+impl Dominators {
+    fn dominates(&self, a: u32, b: u32) -> bool {
+        let (ai, bi) = (a as usize, b as usize);
+        if ai >= self.reachable.len() || bi >= self.reachable.len() {
+            return false;
+        }
+        self.reachable[ai]
+            && self.reachable[bi]
+            && self.tin[ai] <= self.tin[bi]
+            && self.tout[bi] <= self.tout[ai]
+    }
+}
+
+fn intersect_dom(mut a: u32, mut b: u32, idom: &[Option<u32>], rpo_num: &[usize]) -> u32 {
+    while a != b {
+        while rpo_num[a as usize] > rpo_num[b as usize] {
+            match idom[a as usize] {
+                Some(p) => a = p,
+                None => return b,
+            }
+        }
+        while rpo_num[b as usize] > rpo_num[a as usize] {
+            match idom[b as usize] {
+                Some(p) => b = p,
+                None => return a,
+            }
+        }
+    }
+    a
+}
+
+fn compute_dominators(n: usize, entry: u32, succs: &[Vec<u32>], preds: &[Vec<u32>]) -> Dominators {
+    let mut reachable = vec![false; n];
+    let mut post: Vec<u32> = Vec::new();
+    if (entry as usize) < n {
+        reachable[entry as usize] = true;
+        let mut stack: Vec<(u32, usize)> = vec![(entry, 0)];
+        while let Some(frame) = stack.last_mut() {
+            let b = frame.0;
+            if frame.1 < succs[b as usize].len() {
+                let s = succs[b as usize][frame.1];
+                frame.1 += 1;
+                if (s as usize) < n && !reachable[s as usize] {
+                    reachable[s as usize] = true;
+                    stack.push((s, 0));
+                }
+            } else {
+                post.push(b);
+                stack.pop();
+            }
+        }
+    }
+    let rpo: Vec<u32> = post.into_iter().rev().collect();
+    let mut rpo_num = vec![usize::MAX; n];
+    for (i, &b) in rpo.iter().enumerate() {
+        rpo_num[b as usize] = i;
+    }
+    let mut idom: Vec<Option<u32>> = vec![None; n];
+    if (entry as usize) < n {
+        idom[entry as usize] = Some(entry);
+    }
+    loop {
+        let mut changed = false;
+        for &b in &rpo {
+            if b == entry {
+                continue;
+            }
+            let mut new_idom: Option<u32> = None;
+            for &p in &preds[b as usize] {
+                if p as usize >= n || !reachable[p as usize] || idom[p as usize].is_none() {
+                    continue;
+                }
+                new_idom = Some(match new_idom {
+                    None => p,
+                    Some(cur) => intersect_dom(p, cur, &idom, &rpo_num),
+                });
+            }
+            if let Some(new_idom) = new_idom {
+                if idom[b as usize] != Some(new_idom) {
+                    idom[b as usize] = Some(new_idom);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut children: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for &b in &rpo {
+        if b == entry {
+            continue;
+        }
+        if let Some(p) = idom[b as usize] {
+            children[p as usize].push(b);
+        }
+    }
+    let mut tin = vec![0u32; n];
+    let mut tout = vec![0u32; n];
+    let mut timer = 0u32;
+    if (entry as usize) < n {
+        let mut stack: Vec<(u32, usize)> = vec![(entry, 0)];
+        while let Some(frame) = stack.last_mut() {
+            let b = frame.0 as usize;
+            if frame.1 == 0 {
+                tin[b] = timer;
+                timer += 1;
+            }
+            if frame.1 < children[b].len() {
+                let c = children[b][frame.1];
+                frame.1 += 1;
+                stack.push((c, 0));
+            } else {
+                tout[b] = timer;
+                timer += 1;
+                stack.pop();
+            }
+        }
+    }
+    Dominators {
+        reachable,
+        tin,
+        tout,
+    }
 }
 
 pub(crate) fn optimize(mir: &mut MirFunction) -> bool {
@@ -130,6 +266,27 @@ pub(crate) fn optimize(mir: &mut MirFunction) -> bool {
     }
     if back_edges.is_empty() {
         return false;
+    }
+
+    let dom = compute_dominators(n, mir.entry, &succs, &preds);
+
+    // Blocks that use each register (instructions and terminators).  A
+    // body-block candidate may only be hoisted when its block dominates every
+    // one of these: otherwise a path that bypasses the block would observe
+    // the preheader value instead of the previous definition.
+    let mut use_blocks: HashMap<Reg, Vec<u32>> = HashMap::new();
+    for bb in &mir.blocks {
+        let mut regs: Vec<Reg> = Vec::new();
+        for inst in &bb.insts {
+            visit_inst_uses_defs(&inst.kind, |u| regs.push(u), |_| {});
+        }
+        visit_term_uses(&bb.term, |u| regs.push(u));
+        for r in regs {
+            let list = use_blocks.entry(r).or_default();
+            if list.last().copied() != Some(bb.id) {
+                list.push(bb.id);
+            }
+        }
     }
 
     // Group natural loops by header.  All backedges to the same header share
@@ -219,59 +376,87 @@ pub(crate) fn optimize(mir: &mut MirFunction) -> bool {
             }
         }
 
-        // Select hoistable instructions from the header, in order.  Every
-        // iteration executes the whole header block before any other loop
-        // block, so hoisting from here cannot create use-before-def.  A use of
-        // the destination earlier in the header (before its defining
+        // Select hoistable instructions from every loop block.  A candidate
+        // from block B may be hoisted when its operands are loop-invariant
+        // (or already hoisted), its destination has a single definition in
+        // the loop, and B dominates every use of that destination in the
+        // function.  A destination used earlier in B (before its defining
         // instruction) reads the pre-loop value, so such a destination must
         // not be hoisted: overwriting it in the preheader would change what
         // that earlier use observes.
-        let mut hoist_idx: Vec<usize> = Vec::new();
+        let mut body_blocks: Vec<u32> = body.iter().copied().collect();
+        body_blocks.sort_unstable();
         let mut hoisted_defs: HashSet<Reg> = HashSet::new();
-        let mut used_so_far: HashSet<Reg> = HashSet::new();
-        for (idx, inst) in mir.blocks[header as usize].insts.iter().enumerate() {
-            let mut uses: Vec<Reg> = Vec::new();
-            let mut defs: Vec<Reg> = Vec::new();
-            visit_inst_uses_defs(&inst.kind, |u| uses.push(u), |d| defs.push(d));
-            if !inst.branch_only
-                && inst.call_group.is_none()
-                && is_hoistable_kind(&inst.kind)
-                && defs.len() == 1
-                && matches!(defs[0], Reg::Virt(_))
-                && !used_so_far.contains(&defs[0])
-                // The destination must have exactly this one definition in the
-                // loop: otherwise another iteration could write it and the
-                // value would not be invariant.
-                && loop_def_counts.get(&defs[0]).copied().unwrap_or(0) == 1
-                && uses
-                    .iter()
-                    .all(|u| hoisted_defs.contains(u) || !loop_def_counts.contains_key(u))
-            {
-                let dreg = defs[0];
-                hoist_idx.push(idx);
-                hoisted_defs.insert(dreg);
+        let mut hoist_by_block: HashMap<u32, HashSet<usize>> = HashMap::new();
+        let mut hoist_order: Vec<(u32, usize)> = Vec::new();
+        loop {
+            let mut progress = false;
+            for &bid in &body_blocks {
+                let insts = &mir.blocks[bid as usize].insts;
+                let mut used_so_far: HashSet<Reg> = HashSet::new();
+                for (idx, inst) in insts.iter().enumerate() {
+                    let mut uses: Vec<Reg> = Vec::new();
+                    let mut defs: Vec<Reg> = Vec::new();
+                    visit_inst_uses_defs(&inst.kind, |u| uses.push(u), |d| defs.push(d));
+                    let already = hoist_by_block.get(&bid).is_some_and(|s| s.contains(&idx));
+                    if !already
+                        && !inst.branch_only
+                        && inst.call_group.is_none()
+                        && is_hoistable_kind(&inst.kind)
+                        && defs.len() == 1
+                        && matches!(defs[0], Reg::Virt(_))
+                        && !used_so_far.contains(&defs[0])
+                        // The destination must have exactly this one definition
+                        // in the loop: otherwise another iteration could write
+                        // it and the value would not be invariant.
+                        && loop_def_counts.get(&defs[0]).copied().unwrap_or(0) == 1
+                        && uses.iter().all(|u| {
+                            hoisted_defs.contains(u) || !loop_def_counts.contains_key(u)
+                        })
+                    {
+                        let dreg = defs[0];
+                        let uses_dominated = use_blocks
+                            .get(&dreg)
+                            .map(|blocks| blocks.iter().all(|&ub| dom.dominates(bid, ub)))
+                            .unwrap_or(true);
+                        if uses_dominated {
+                            hoist_by_block.entry(bid).or_default().insert(idx);
+                            hoist_order.push((bid, idx));
+                            hoisted_defs.insert(dreg);
+                            progress = true;
+                        }
+                    }
+                    for u in uses {
+                        used_so_far.insert(u);
+                    }
+                }
             }
-            for u in uses {
-                used_so_far.insert(u);
+            if !progress {
+                break;
             }
         }
-        if hoist_idx.is_empty() {
+        if hoist_order.is_empty() {
             continue;
         }
 
-        let hoist_set: HashSet<usize> = hoist_idx.into_iter().collect();
-        let hblock = &mut mir.blocks[header as usize];
-        let old = std::mem::take(&mut hblock.insts);
-        let mut kept = Vec::with_capacity(old.len().saturating_sub(hoist_set.len()));
-        let mut moved = Vec::with_capacity(hoist_set.len());
-        for (i, inst) in old.into_iter().enumerate() {
-            if hoist_set.contains(&i) {
-                moved.push(inst);
-            } else {
-                kept.push(inst);
-            }
+        // Build the moved list in hoist order, which is a valid topological
+        // order: a candidate is only accepted after its operands were
+        // hoisted (or proven loop-invariant).
+        let moved: Vec<MirInst> = hoist_order
+            .iter()
+            .map(|&(bid, idx)| mir.blocks[bid as usize].insts[idx].clone())
+            .collect();
+        for &bid in &body_blocks {
+            let Some(sel) = hoist_by_block.get(&bid) else {
+                continue;
+            };
+            let old = std::mem::take(&mut mir.blocks[bid as usize].insts);
+            mir.blocks[bid as usize].insts = old
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, inst)| (!sel.contains(&i)).then_some(inst))
+                .collect();
         }
-        hblock.insts = kept;
         mir.blocks[pre as usize].insts.extend(moved);
         changed = true;
     }
@@ -387,6 +572,90 @@ mod tests {
                 .all(|i| !matches!(i.kind, MirInstKind::Mov { .. })),
             "the mov should no longer be in the loop header"
         );
+    }
+
+    #[test]
+    fn hoists_invariant_mov_from_body_block() {
+        // entry(0) -> header(1); header branches to body(2) or exit(3);
+        // body(2) computes r3 = mov(r0) and uses it before looping back.
+        // Block 2 dominates the only use of r3, so r3 is hoisted.
+        let (mut f, r) = function(&[4, 4, 4, 4]);
+        f.blocks = vec![
+            block(0, vec![], MirTerm::Jmp(1)),
+            block(
+                1,
+                vec![],
+                MirTerm::Branch {
+                    cond: r[1],
+                    width: 4,
+                    t: 2,
+                    f: 3,
+                },
+            ),
+            block(
+                2,
+                vec![
+                    mov(r[3], Value::Reg(r[0]), 4),
+                    MirInstKind::Alu {
+                        dst: r[2],
+                        op: AluOp::Add,
+                        src: Value::Reg(r[3]),
+                        width: 4,
+                    },
+                ],
+                MirTerm::Jmp(1),
+            ),
+            block(3, vec![], ret_reg(r[2])),
+        ];
+        f.entry = 0;
+        assert!(optimize(&mut f));
+        assert!(f.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i.kind, MirInstKind::Mov { .. })));
+        assert!(f.blocks[2]
+            .insts
+            .iter()
+            .all(|i| !matches!(i.kind, MirInstKind::Mov { .. })));
+    }
+
+    #[test]
+    fn does_not_hoist_body_mov_whose_uses_escape_its_dominance() {
+        // body block 2 defines r3; exit block 3 also uses r3 without going
+        // through block 2 on the header->exit edge.  Block 2 does not
+        // dominate that use, so hoisting would overwrite the value seen by
+        // the exit path and must be rejected.
+        let (mut f, r) = function(&[4, 4, 4, 4]);
+        f.blocks = vec![
+            block(0, vec![], MirTerm::Jmp(1)),
+            block(
+                1,
+                vec![],
+                MirTerm::Branch {
+                    cond: r[1],
+                    width: 4,
+                    t: 2,
+                    f: 3,
+                },
+            ),
+            block(
+                2,
+                vec![
+                    mov(r[3], Value::Reg(r[0]), 4),
+                    MirInstKind::Alu {
+                        dst: r[2],
+                        op: AluOp::Add,
+                        src: Value::Reg(r[3]),
+                        width: 4,
+                    },
+                ],
+                MirTerm::Jmp(1),
+            ),
+            block(3, vec![], ret_reg(r[3])),
+        ];
+        f.entry = 0;
+        assert!(!optimize(&mut f));
+        assert!(matches!(f.blocks[2].insts[0].kind, MirInstKind::Mov { .. }));
     }
 
     #[test]
