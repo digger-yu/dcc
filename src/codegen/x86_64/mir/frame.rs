@@ -1527,8 +1527,17 @@ fn collect_phys_used(mir: &MirFunction) -> HashSet<PhysReg> {
 fn block_needs_frame(mir: &MirFunction, bb: &MirBlock, saved: &HashSet<u8>) -> bool {
     for inst in &bb.insts {
         match &inst.kind {
-            MirInstKind::Call { .. }
-            | MirInstKind::StoreOutgoing { .. }
+            // A tail call leaves the current frame instead of making an
+            // ordinary nested call: it needs neither the aligned outgoing
+            // argument area nor a live prologue, so it does not pin the
+            // shrink-wrapping point.  Its argument/clobber physical registers
+            // are still covered by the saved/frame-pointer check below.
+            MirInstKind::Call { .. } => {
+                if !inst.tail_call {
+                    return true;
+                }
+            },
+            MirInstKind::StoreOutgoing { .. }
             | MirInstKind::FrameAddr { .. }
             | MirInstKind::SpillLoad { .. }
             | MirInstKind::SpillStore { .. } => return true,
@@ -3179,24 +3188,42 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
             } if !from.is_float
                 && !to.is_float
                 && d.class == RegClass::Gp
-                && s.class == RegClass::Gp
-                && to.width > from.width =>
+                && s.class == RegClass::Gp =>
             {
-                facts[d.num as usize].is_some_and(|f| {
-                    if d.num == s.num {
-                        // 自扩展：已知位足以证明这次扩展是恒等的。
-                        // 扩展的符号性由**源**类型决定（`emit_int_extend`）。
-                        ext_is_identity(f.ext, from.width * 8, from.signed)
-                    } else {
-                        // 跨寄存器：必须已持有**完全相同**的扩展。
-                        let want = if from.signed {
-                            KnownExt::Sext(from.width * 8)
+                if to.width > from.width {
+                    // Widening.  `emit_int_extend` picks the extension from the
+                    // source type, so the identity test uses `from`.
+                    facts[d.num as usize].is_some_and(|f| {
+                        if d.num == s.num {
+                            ext_is_identity(f.ext, from.width * 8, from.signed)
                         } else {
-                            KnownExt::Zext(from.width * 8)
-                        };
-                        f.src == Some(s.num) && f.ext == want
-                    }
-                })
+                            let want = if from.signed {
+                                KnownExt::Sext(from.width * 8)
+                            } else {
+                                KnownExt::Zext(from.width * 8)
+                            };
+                            f.src == Some(s.num) && f.ext == want
+                        }
+                    })
+                } else if d.num == s.num {
+                    // Truncation / re-normalisation.  `emit_int_extend` emits
+                    // movsx/movzx for the narrow widths and movslq/mov32 for
+                    // width 4, always determined by `to`.  An in-place convert
+                    // is a no-op when the register already has that form.
+                    to.width >= 8
+                        || facts[d.num as usize]
+                            .is_some_and(|f| ext_is_identity(f.ext, to.width * 8, to.signed))
+                } else {
+                    // Cross-register truncation: only when the destination
+                    // already holds the exact normalised result from the same
+                    // source register.
+                    let want = if to.signed {
+                        KnownExt::Sext(to.width * 8)
+                    } else {
+                        KnownExt::Zext(to.width * 8)
+                    };
+                    facts[d.num as usize].is_some_and(|f| f.src == Some(s.num) && f.ext == want)
+                }
             },
             MirInstKind::Mov {
                 dst: Reg::Phys(d),
@@ -3279,8 +3306,20 @@ fn eliminate_redundant_extensions(mir: &mut MirFunction) {
                             KnownExt::Zext(from.width * 8)
                         },
                     })
+                } else if width >= 8 {
+                    inherited(facts[s.num as usize], 8)
                 } else {
-                    inherited(facts[s.num as usize], width)
+                    // Truncating/equal-width convert normalises the register
+                    // to `to.width` bits with `to.signed` (movsx/movzx/movslq
+                    // for signed, mov32/movzx for unsigned).
+                    Some(ExtFact {
+                        src: None,
+                        ext: if to.signed {
+                            KnownExt::Sext(width * 8)
+                        } else {
+                            KnownExt::Zext(width * 8)
+                        },
+                    })
                 };
                 if let Some(fact) = fact {
                     facts[d.num as usize] = Some(fact);
@@ -5635,5 +5674,95 @@ mod copy_prop_tests {
             seen.push(p.num);
         }
         assert!(!seen.is_empty());
+    }
+
+    fn cvt(d: u8, s: u8, fw: u8, fs: bool, tw: u8, ts: bool) -> MirInstKind {
+        MirInstKind::Convert {
+            dst: Reg::Phys(PhysReg::gp(d)),
+            src: Value::Reg(Reg::Phys(PhysReg::gp(s))),
+            from: CvtType {
+                width: fw,
+                signed: fs,
+                is_float: false,
+            },
+            to: CvtType {
+                width: tw,
+                signed: ts,
+                is_float: false,
+            },
+        }
+    }
+
+    #[test]
+    fn tail_call_only_block_does_not_need_frame() {
+        let mut inst = MirInst::new(
+            MirInstKind::Call {
+                direct: Some("callee".to_string()),
+                indirect: None,
+                args: Vec::new(),
+                stack_bytes: 0,
+                ret: None,
+                clobbers: Vec::new(),
+                sse_vararg_count: 0,
+            },
+            sp(),
+        );
+        let saved = HashSet::new();
+        let mut bb = block(0, vec![], ret());
+        bb.insts.push(inst.clone());
+        let f = func(vec![bb.clone()]);
+        assert!(block_needs_frame(&f, &bb, &saved), "an ordinary call needs the aligned frame");
+        inst.tail_call = true;
+        bb.insts = vec![inst];
+        let f = func(vec![bb.clone()]);
+        assert!(
+            !block_needs_frame(&f, &bb, &saved),
+            "a tail call exits the frame and does not pin it"
+        );
+    }
+
+    #[test]
+    fn redundant_in_place_trunc_convert_is_removed() {
+        // mov $0x12, %rax -> Const fact; converting it to 32-bit unsigned in
+        // place is identity (the upper bits are already zero).
+        let r0 = Reg::Phys(PhysReg::gp(0));
+        let mut f = func(vec![block(
+            0,
+            vec![
+                MirInstKind::Mov {
+                    dst: r0,
+                    src: Value::Imm(0x12),
+                    width: 8,
+                },
+                cvt(0, 0, 8, false, 4, false),
+            ],
+            ret(),
+        )]);
+        eliminate_redundant_extensions(&mut f);
+        assert_eq!(f.blocks[0].insts.len(), 1);
+    }
+
+    #[test]
+    fn signed_truncation_records_sext_and_eliminates_reextension() {
+        // mov $0xff, %rax; %rcx = (int)%rax (movslq -> Sext32);
+        // then %rcx = (long)(int)%rcx is redundant because %rcx is already
+        // sign-extended from 32 bits.
+        let r0 = Reg::Phys(PhysReg::gp(0));
+        let mut f = func(vec![block(
+            0,
+            vec![
+                MirInstKind::Mov {
+                    dst: r0,
+                    src: Value::Imm(0xff),
+                    width: 8,
+                },
+                cvt(1, 0, 8, false, 4, true),
+                cvt(1, 1, 4, true, 8, true),
+            ],
+            ret(),
+        )]);
+        eliminate_redundant_extensions(&mut f);
+        assert_eq!(f.blocks[0].insts.len(), 2);
+        assert!(matches!(f.blocks[0].insts[1].kind, MirInstKind::Convert { .. }));
     }
 }

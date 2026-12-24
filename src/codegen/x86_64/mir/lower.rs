@@ -16198,15 +16198,20 @@ impl<'a> Lowerer<'a> {
                 };
                 let tv = self.lower_operand_value(then_, Some(sc), span)?;
                 let ev = self.lower_operand_value(else_, Some(sc), span)?;
-                self.emit(
+                let mut sel = MirInst::new(
                     MirInstKind::Select {
                         dst,
                         cond: cr,
                         then_: tv,
                         else_: ev,
                     },
-                    span,
+                    span.clone(),
                 );
+                // `select_can_cmov` rejected this conditional expression; keep
+                // the diamond-CFG lowering instead of folding it back to a
+                // branchless cmov in `lower_selects`.
+                sel.keep_diamond = true;
+                self.emit_inst(sel);
                 Some(())
             },
             InstKind::Call {

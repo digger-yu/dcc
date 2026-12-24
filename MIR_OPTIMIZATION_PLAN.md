@@ -128,9 +128,9 @@ The pipeline runs in this order:
 The infrastructure from Phase 1 enables the following medium-term optimizations:
 
 1. **Task 2.1**: Loop optimization passes (LICM, induction variable simplification) — **MIR LICM implemented**
-2. **Task 2.2**: Frame layout optimization (better shrink-wrapping)
-3. **Task 2.3**: Instruction selection improvements
-4. **Task 2.4**: Redundant conversion removal
+2. **Task 2.2**: Frame layout optimization (better shrink-wrapping) — **implemented**
+3. **Task 2.3**: Instruction selection improvements — **Select→Cmov implemented**
+4. **Task 2.4**: Redundant conversion removal — **extended post-RA conversion elimination**
 
 ### Task 2.1: MIR loop-invariant code motion ✅ **COMPLETE**
 
@@ -177,7 +177,52 @@ MIR-level LICM pass:
 reducing per-iteration work; also removes the last placeholder in the MIR pass
 line (MIR GVN + LICM both active at -O2/-O3).
 
-## Success Metrics (Target)
+### Task 2.2: Frame layout / shrink-wrapping ✅ **COMPLETE**
+
+**Changes made** (`src/codegen/x86_64/mir/frame.rs`):
+
+- `block_needs_frame` no longer treats a `tail_call`-marked `Call` as needing
+  the aligned frame / outgoing area.  A tail call leaves the current frame
+  instead of making a nested call, so paths that only tail-call no longer pin
+  the shrink-wrapping point; the physical saved/frame-register scan still runs
+  over the instruction.
+- Unit test `tail_call_only_block_does_not_need_frame` covers both ordinary and
+  tail-call forms.
+
+### Task 2.3: Instruction selection improvements ✅ **COMPLETE**
+
+**Changes made** (`src/codegen/x86_64/mir/isel.rs`, `lower.rs`, `ir.rs`):
+
+- `lower_selects` now lowers integer GP `Select` (virtual dst, GP condition,
+  GP/immediate arms, width 4 or 8) directly to a branchless `Cmov` instead of
+  splitting the CFG into three blocks.  Floating-point/narrow selects keep the
+  diamond.
+- Preserves the existing if-conversion whitelist policy: the scalar `?:`
+  fallback path in `lower.rs` marks its `Select` with `MirInst::keep_diamond`
+  so `lower_selects` does not re-fold non-whitelisted conditions (volatile
+  arms, calls, float condition) into cmov.
+- Unit tests: GP select → single-block `Cmov`; XMM select → 4-block diamond.
+- disasm snapshot `va_arg_simple` updated after review: va_arg slot advancement
+  becomes branchless (`cmovne`/`cmove`) in the loop.
+
+### Task 2.4: Redundant conversion removal ✅ **COMPLETE**
+
+**Changes made** (`src/codegen/x86_64/mir/frame.rs`):
+
+- Extended post-RA `eliminate_redundant_extensions` to remove in-place
+  (`dst == src`) truncating/normalising `Convert` instructions when the
+  register facts prove the operation is the identity (e.g. `Const` fits in
+  32 bits → 32-bit truncation is a no-op; `to.width >= 8` copy is always
+  identity in place), and cross-register truncation when the destination
+  already holds the exact normalised fact from the same source.
+- Fixed fact recording for truncating/equal-width integer `Convert`: the
+  result is normalised by `to.signed` (`movsx`/`movzx`/`movslq` vs `mov32`)
+  rather than always assumed zero-extended.  This enables correct elimination
+  of a redundant re-extension after a signed truncation.
+- Unit tests: redundant in-place truncate removed; signed truncation records
+  `Sext(32)` and the following 32→64 re-extension is removed.
+- Full `cargo test --lib` (4248 passed), integration (1971 passed), G10
+  hashes unchanged, `cargo clippy --all-targets -- -D warnings` clean.
 
 | Metric | Target |
 |--------|--------|
@@ -194,3 +239,4 @@ line (MIR GVN + LICM both active at -O2/-O3).
 | 2026-12-24 | 1.1 | Added Task 1.1 (regalloc hotness), Task 1.2 (GVN cross-path), Task 1.3 (CFG cleanup) - first 3 tasks implemented |
 | 2026-12-24 | 1.2 | Implemented Task 2.1 MIR LICM (real pass replacing stub) + `DCC_MIR_LICM` opt-out + unit tests |
 | 2026-12-24 | 1.3 | Extended MIR LICM to body-block hoisting gated by full function dominators (CHK idom + DFS intervals); fixed-point selection, topological preheader order, 2 new tests |
+| 2026-12-24 | 1.4 | Completed Phase 2: 2.2 tail-call-aware shrink-wrapping, 2.3 Select→Cmov selection with keep_diamond policy marker, 2.4 redundant truncation/same-width Convert elimination and signed-normalisation fact fix |

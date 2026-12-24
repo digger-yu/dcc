@@ -873,6 +873,10 @@ pub struct MirInst {
     /// The group (argument setup + call + return copy) is the per-call
     /// caller-saved live window used by the allocator and frame pass.
     pub call_group: Option<u32>,
+    /// Policy marker on `Select`: keep the diamond-CFG lowering even when the
+    /// operands would allow a branchless `Cmov` (the if-conversion whitelist
+    /// rejected the original conditional expression).
+    pub keep_diamond: bool,
 }
 
 impl MirInst {
@@ -885,6 +889,7 @@ impl MirInst {
             branch_only: false,
             tail_call: false,
             call_group: None,
+            keep_diamond: false,
         }
     }
 

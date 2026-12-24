@@ -1562,6 +1562,44 @@ fn lower_selects(mir: &mut MirFunction) {
             .iter()
             .position(|i| matches!(i.kind, MirInstKind::Select { .. }));
         let Some(i) = pos else { continue };
+        let (dst0, cond0, then0, else0) = match &mir.blocks[bid as usize].insts[i].kind {
+            MirInstKind::Select {
+                dst,
+                cond,
+                then_,
+                else_,
+            } => (*dst, *cond, then_.clone(), else_.clone()),
+            _ => unreachable!(),
+        };
+        // Fast path: integer GP selects of 4/8-byte width lower directly to a
+        // branchless Cmov (cond != 0), avoiding the three-block diamond.
+        // Floating-point or narrow selects keep the diamond below.
+        let arms_gp = |v: &Value| match v {
+            Value::Imm(_) => true,
+            Value::Reg(r) => mir.vreg_class(*r) == RegClass::Gp,
+        };
+        let width = mir.vreg_width(dst0);
+        if !mir.blocks[bid as usize].insts[i].keep_diamond
+            && matches!(dst0, Reg::Virt(_))
+            && mir.vreg_class(dst0) == RegClass::Gp
+            && matches!(width, 4 | 8)
+            && mir.vreg_class(cond0) == RegClass::Gp
+            && arms_gp(&then0)
+            && arms_gp(&else0)
+        {
+            let cond_width = mir.vreg_width(cond0);
+            mir.blocks[bid as usize].insts[i].kind = MirInstKind::Cmov {
+                dst: dst0,
+                cond: Value::Reg(cond0),
+                cond_width,
+                then_: then0,
+                else_: else0,
+                width,
+            };
+            // There may be more Selects later in the same block.
+            work.push_front(bid);
+            continue;
+        }
         let sel = mir.blocks[bid as usize].insts.remove(i);
         let (dst, cond, then_, else_) = match sel.kind {
             MirInstKind::Select {
@@ -2804,5 +2842,80 @@ mod tests {
                 other => panic!("expected folded load, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn select_lowers_to_cmov_for_gp() {
+        let mut f = MirFunction::new("t".to_string(), Type::Int, Vec::new(), false);
+        let cond = f.new_vreg(RegClass::Gp, 4, None);
+        let a = f.new_vreg(RegClass::Gp, 4, None);
+        let b = f.new_vreg(RegClass::Gp, 4, None);
+        let dst = f.new_vreg(RegClass::Gp, 4, None);
+        let mut bb = MirBlock::new(0, "entry".into(), ".L0".into());
+        bb.insts = vec![MirInst::new(
+            MirInstKind::Select {
+                dst,
+                cond,
+                then_: Value::Reg(a),
+                else_: Value::Reg(b),
+            },
+            sp(),
+        )];
+        bb.term = MirTerm::Ret {
+            val: Some(Value::Reg(dst)),
+            ret_ty: Type::Int,
+        };
+        f.blocks = vec![bb];
+        f.entry = 0;
+        lower_selects(&mut f);
+        assert_eq!(f.blocks.len(), 1, "GP select must not split the CFG");
+        match &f.blocks[0].insts[0].kind {
+            MirInstKind::Cmov {
+                dst: d,
+                cond: c,
+                then_,
+                else_,
+                width,
+                ..
+            } => {
+                assert_eq!(*d, dst);
+                assert_eq!(*c, Value::Reg(cond));
+                assert_eq!(*then_, Value::Reg(a));
+                assert_eq!(*else_, Value::Reg(b));
+                assert_eq!(*width, 4);
+            },
+            other => panic!("expected Cmov, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn select_keeps_diamond_for_xmm() {
+        let mut f = MirFunction::new("t".to_string(), Type::Double, Vec::new(), false);
+        let cond = f.new_vreg(RegClass::Gp, 4, None);
+        let a = f.new_vreg(RegClass::Xmm, 8, None);
+        let b = f.new_vreg(RegClass::Xmm, 8, None);
+        let dst = f.new_vreg(RegClass::Xmm, 8, None);
+        let mut bb = MirBlock::new(0, "entry".into(), ".L0".into());
+        bb.insts = vec![MirInst::new(
+            MirInstKind::Select {
+                dst,
+                cond,
+                then_: Value::Reg(a),
+                else_: Value::Reg(b),
+            },
+            sp(),
+        )];
+        bb.term = MirTerm::Ret {
+            val: Some(Value::Reg(dst)),
+            ret_ty: Type::Double,
+        };
+        f.blocks = vec![bb];
+        f.entry = 0;
+        lower_selects(&mut f);
+        assert_eq!(f.blocks.len(), 4, "XMM select must keep the diamond CFG");
+        assert!(f.blocks.iter().all(|b| !b
+            .insts
+            .iter()
+            .any(|i| matches!(i.kind, MirInstKind::Cmov { .. }))));
     }
 }
