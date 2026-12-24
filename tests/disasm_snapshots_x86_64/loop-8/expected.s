@@ -19,12 +19,12 @@ push %r13
 mov %rsp,%r13
 sub $0x10,%rsp
 mov $0x0,%ecx
+movsd 0x0(%rip),%xmm0
 lea 0x0(%rip),%rdx
 movslq %ecx,%rax
-movsd (%rdx,%rax,8),%xmm0
-movsd %xmm0,-0x8(%r13)
+movsd (%rdx,%rax,8),%xmm1
+movsd %xmm1,-0x8(%r13)
 movsd -0x8(%r13),%xmm1
-movsd 0x0(%rip),%xmm0
 ucomisd %xmm0,%xmm1
 seta %al
 movzbq %al,%rax
