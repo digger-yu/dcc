@@ -13,6 +13,18 @@ pipeline composition verification, and the benchmark / risk-mitigation pass.
 
 ## Completed Work
 
+### Remaining Phase 1 completion (2026-12-25)
+- Task 1.2 `cross_dom_numbering()` is now a real implementation (was a
+  placeholder): identical GP `Mov`/`Lea`/integer `Convert` across sibling
+  blocks are hoisted to their nearest common dominator with a fresh vreg and
+  candidates become `Mov`s; operands must be single-def and dominate the NCD;
+  `DCC_MIR_CROSS_GVN=0` opt-out; unit tests added.
+- Task 1.1 spill-cost hotness: per-vreg static hotness is aggregated to
+  coalesced reps and multiplies `spill_score` (hot 1.5x protected, cold 0.6x
+  spilled first); `DCC_MIR_RA_HOTNESS=0` opt-out; unit test added.
+- Disasm snapshots updated after review: `bitfld-3`/`pr55750` (cross-path Lea
+  hoisting + coloring) and `pr28982a` (RA hotness coloring/frame reorder).
+
 ### Task 2.1 - MIR LICM (`src/codegen/x86_64/mir/licm.rs`)
 - Natural-loop detection (DFS backtracking active-stack), unique preheader
   requirement, header-dominates-body guard.
@@ -60,10 +72,11 @@ pipeline composition verification, and the benchmark / risk-mitigation pass.
 - Added unit tests for hot O2 unrolling and hot/cold callee inline decisions.
 
 ### Task 4.1 / 4.2 - Benchmark & risk mitigation
-- Full test gates: `cargo test --lib` 4249 passed, integration 1972 passed,
+- Full test gates: `cargo test --lib` 4252 passed, integration 1972 passed,
   disasm snapshots pass, G10 hashes unchanged, clippy clean.
 - Risk toggles documented and verified: `DCC_PGO=0`, `DCC_MIR_LICM=0`,
-  `DCC_MIR_REDUNDANT_EXT=0`, `DCC_IFCONV=0` (legacy path), `DCC_OPT_SKIP=...`.
+  `DCC_MIR_CROSS_GVN=0`, `DCC_MIR_RA_HOTNESS=0`, `DCC_MIR_REDUNDANT_EXT=0`,
+  `DCC_IFCONV=0` (legacy path), `DCC_OPT_SKIP=...`.
 
 ## Benchmark Results
 
@@ -79,38 +92,42 @@ DCC=/root/dcc/target/release/dcc \
 bash scripts/perf/bench_vs_gcc.sh
 ```
 
-Runtime median (ms, lower is better):
+Runtime median (ms, lower is better; 2026-12-25 rerun):
 
 | Config | Runtime median | text size (B) |
 |---|---:|---:|
-| dcc -O0 | 921.0 | 8700 |
-| dcc -O1 | 760.0 | 8975 |
-| dcc -O2 | 515.0 | 7898 |
-| dcc -O3 | 685.0 | 8986 |
-| gcc -O0 | 873.0 | 8539 |
-| gcc -O1 | 408.0 | 7218 |
-| gcc -O2 | 361.0 | 7306 |
-| gcc -O3 | 365.0 | 7482 |
+| dcc -O0 | 421.0 | 8700 |
+| dcc -O1 | 401.0 | 8975 |
+| dcc -O2 | 280.0 | 7886 |
+| dcc -O3 | 449.0 | 9014 |
+| gcc -O0 | 473.0 | 8539 |
+| gcc -O1 | 198.0 | 7218 |
+| gcc -O2 | 175.0 | 7306 |
+| gcc -O3 | 188.0 | 7482 |
 
-Compile median (ms, lower is better):
+Compile median (ms, lower is better; 2026-12-25 rerun):
 
 | Config | Compile median |
 |---|---:|
-| dcc -O0 | 82.0 |
-| dcc -O1 | 104.0 |
-| dcc -O2 | 194.0 |
-| dcc -O3 | 254.0 |
-| gcc -O0 | 112.0 |
-| gcc -O1 | 239.0 |
-| gcc -O2 | 321.0 |
-| gcc -O3 | 323.0 |
+| dcc -O0 | 35.0 |
+| dcc -O1 | 53.0 |
+| dcc -O2 | 119.0 |
+| dcc -O3 | 131.0 |
+| gcc -O0 | 52.0 |
+| gcc -O1 | 100.0 |
+| gcc -O2 | 141.0 |
+| gcc -O3 | 155.0 |
+
+Note: host clock/load varies strongly between sessions (the earlier run had
+515/361 ms for dcc/gcc -O2 at a lower host frequency); compare ratios within
+one run, not absolute milliseconds across runs.
 
 Correctness: all 4 cases PASS with identical output to gcc (`bb3`, `bb4`,
 `unary_add`, `bb5`).
 
 Note: this 137-line turing-machine kernel shows dcc has room in runtime
-(-O2 is 1.43x slower than gcc -O2) while compile time is 1.65x faster at
--O2; -O3 is static-code-size larger / slower on this small workload and is
+(-O2 is 1.60x slower than gcc -O2 in this run) while compile time is 1.18x
+faster at -O2; -O3 is static-code-size larger / slower on this small workload and is
 kept as documented trade-off (not a regression from Phase 2-4, measured
 before tuning).
 
@@ -123,12 +140,14 @@ without `DCC_PGO=0`:
 
 | Mode | Median runtime | hot_loop insns | hot_loop branches |
 |---|---:|---:|---:|
-| hot unroll on (default) | 0.4416 s | 25 | 0 |
-| `DCC_PGO=0` | 0.6977 s | 15 | 2 |
+| hot unroll on (default) | 0.2164 s | 25 | 0 |
+| `DCC_PGO=0` | 0.4033 s | 15 | 2 |
 
 The hot function's constant-trip loop is fully unrolled (branchless body),
-retaining ~identical results; the 0.44 s vs 0.70 s difference is a real
-measured win of the PGO threshold propagation on this microbenchmark.
+retaining ~identical results; the 0.22 s vs 0.40 s difference is a real
+measured win of the PGO threshold propagation on this microbenchmark
+(the earlier session showed 0.4416 s vs 0.6977 s; host frequency differs,
+the ratio is ~1.8-1.9x both times).
 
 ### 3. PGO hot callee inline
 

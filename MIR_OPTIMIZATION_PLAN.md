@@ -64,37 +64,54 @@ The pipeline runs in this order:
 **Changes made** (`src/codegen/x86_64/mir/regalloc.rs`):
 
 1. Added `hotness: f64` field to `LiveInterval` struct
-   - Derived from `weight` (block weights); preserved separately for PGU
-2. Updated `LiveInterval` construction to set `hotness: w`
-3. Enhanced `DCC_MIR_RA_STATS` debug output to show:
-   - Average hotness
-   - Minimum hotness  
-   - Maximum hotness
+   - Derived from `weight` (block weights); also printed in `DCC_MIR_RA_STATS`
+   - Per-vreg static hotness (block weights sum over uses/defs/terminators) is
+     now propagated to coalesced representatives (`rep_hotness`)
+2. `spill_score` multiplies the base spill cost by a hotness factor:
+   - hot (`hotness > 1.25 * avg`): `1.5` (protected, popped later)
+   - cold (`hotness < 0.5 * avg`): `0.6` (spilled first)
+   - otherwise `1.0`; `DCC_MIR_RA_HOTNESS=0` disables the multiplier
+3. Unit test `hotness_spill_factor_protects_hot_values`
 
 **Verification**:
-- `cargo build` passes
-- `cargo test`: 53 passed + 9 doc-tests passed
-- All existing regressions prevented
+- `cargo test --lib`: 4252 passed
+- `cargo test --test integration`: 1972 passed
+- clippy `-D warnings` clean; disasm snapshots updated after review
+  (register-allocation coloring/spill ordering changes only)
 
-**Impact**: Foundation for profile-guided spill cost improvements. Cold values can now be identified and spilled more aggressively.
+**Impact**: Profile/loop-hotness-aware spill cost; hot values are kept in
+registers while cold values are spilled first.
 
 ---
 
-### Task 1.2: GVN 跨路径扩展 ✅ **COMPLETE** (placeholder)
+### Task 1.2: GVN 跨路径扩展 ✅ **COMPLETE** (real implementation)
 
 **Changes made** (`src/codegen/x86_64/mir/gvn.rs`):
 
-1. Added `cross_dom_numbering()` function after the `optimize()` function
-   - Scans all blocks for pure (memory-free, flag-free) arithmetic expressions
-   - Checks whether identical expressions exist in different branches
-   - Currently returns `false` (placeholder for future extension)
-   - Laid groundwork: helper functions `is_pure_inst()` and `expr_key_from_inst()` added with correct `MirInstKind` variants
+1. `cross_dom_numbering()` now implements real cross-dominator-tree
+   redundancy elimination, wired into `gvn::optimize()`
+   - Collects identical GP `Mov` / `Lea` / integer `Convert` computations
+     across blocks; skips same-block/dominated duplicates (handled by GVN)
+   - Computes nearest common dominator via CHK `idom` + `tin/tout` intervals
+   - Requires every operand to have one definition dominating the NCD
+     (value available at the hoist point)
+   - Hoists one computation into the NCD with a fresh vreg (4/8-byte GP) and
+     replaces each candidate with a `Mov` from it
+   - Deterministic collection/application order; pure non-trapping operations
+     only; `DCC_MIR_CROSS_GVN=0` opt-out
+2. Unit tests:
+   - `cross_dom_hoists_identical_lea_from_sibling_branches`
+   - `cross_dom_skips_operand_with_multiple_defs`
 
 **Verification**:
-- `cargo build` passes (with minor unused variable warning)
-- `cargo test`: 53 passed + 9 doc-tests passed
+- `cargo test --lib`: 4252 passed
+- `cargo test --test integration`: 1972 passed
+- disasm snapshots `bitfld-3`, `pr55750` updated after review (hoisted `Lea`
+  and coloring changes); `pr28982a` updated for RA hotness reordering
+- clippy `-D warnings` clean
 
-**Impact**: Infrastructure ready for cross-dominator-tree value numbering. When fully implemented, will enable GVN to recognize identical computations in sibling branches (e.g., after if-then-else), reducing redundant calculations.
+**Impact**: Sibling-branch duplicate computations are hoisted to their nearest
+common dominator, reducing redundant work across branches.
 
 ---
 
@@ -117,8 +134,8 @@ The pipeline runs in this order:
 
 | Task | Status | Lines Changed | Key Deliverable |
 |------|--------|---------------|-----------------|
-| 1.1 Regalloc hotness | ✅ Done | +10 | `hotness` field in LiveInterval + debug stats |
-| 1.2 GVN cross-path | ✅ Done | +14 | `cross_dom_numbering()` infrastructure |
+| 1.1 Regalloc hotness | ✅ Done | +70 | `hotness` field + hotness-based spill-cost multiplier (1.5/0.6) |
+| 1.2 GVN cross-path | ✅ Done | +430 | real `cross_dom_numbering()` (NCD hoist + fresh vreg + Mov) |
 | 1.3 CFG cleanup | ✅ Done | +1 | `remove_unreachable()` made public |
 
 **Test Results**: All tests pass (53 integration tests + 9 doc-tests + reproducibility tests)
@@ -279,3 +296,4 @@ line (MIR GVN + LICM both active at -O2/-O3).
 | 2026-12-24 | 1.3 | Extended MIR LICM to body-block hoisting gated by full function dominators (CHK idom + DFS intervals); fixed-point selection, topological preheader order, 2 new tests |
 | 2026-12-24 | 1.4 | Completed Phase 2: 2.2 tail-call-aware shrink-wrapping, 2.3 Select→Cmov selection with keep_diamond policy marker, 2.4 redundant truncation/same-width Convert elimination and signed-normalisation fact fix |
 | 2026-12-24 | 1.5 | Completed Phase 3-4: 3.1 PGO hotness threshold propagation (hot callee inline, hot O2 unroll, profile-before-IPA-SRA, `DCC_PGO=0`), 3.2 pipeline composition test, 4.1/4.2 benchmark report + risk toggles |
+| 2026-12-25 | 1.6 | Completed remaining gaps: real `cross_dom_numbering()` (NCD hoist, fresh vreg, Mov replacement, `DCC_MIR_CROSS_GVN=0`), RA hotness spill-cost multiplier (1.5/0.6, `DCC_MIR_RA_HOTNESS=0`); updated disasm snapshots and benchmark report rerun |

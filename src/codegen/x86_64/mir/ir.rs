@@ -288,7 +288,7 @@ impl Reg {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Value {
     Reg(Reg),
     Imm(i64),
@@ -396,7 +396,7 @@ pub enum Cc {
     Np,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CvtType {
     pub width: u8,
     pub signed: bool,

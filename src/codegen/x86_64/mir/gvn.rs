@@ -279,6 +279,7 @@ impl Facts {
 
 struct DomTree {
     reachable: Vec<bool>,
+    idom: Vec<Option<u32>>,
     children: Vec<Vec<u32>>,
     tin: Vec<u32>,
     tout: Vec<u32>,
@@ -293,6 +294,28 @@ impl DomTree {
             && self.reachable[bi]
             && self.tin[ai] <= self.tin[bi]
             && self.tout[bi] <= self.tout[ai]
+    }
+
+    /// Nearest common dominator: deepest dominator of `a` that also
+    /// dominates `b` (both reachable).  `None` if either is unreachable or
+    /// they share no reachable ancestor (impossible for one CFG, defensive).
+    fn nearest_common_dominator(&self, a: u32, b: u32) -> Option<u32> {
+        if !self.reachable.get(a as usize).copied().unwrap_or(false)
+            || !self.reachable.get(b as usize).copied().unwrap_or(false)
+        {
+            return None;
+        }
+        let mut x = a;
+        for _ in 0..self.idom.len().saturating_add(1) {
+            if self.dominates(x, b) {
+                return Some(x);
+            }
+            match self.idom.get(x as usize).copied().flatten() {
+                Some(p) if p != x => x = p,
+                _ => return None,
+            }
+        }
+        None
     }
 }
 
@@ -419,6 +442,7 @@ fn compute_dom_tree(mir: &MirFunction, succs: &[Vec<u32>], preds: &[Vec<u32>]) -
     }
     DomTree {
         reachable,
+        idom,
         children,
         tin,
         tout,
@@ -2748,6 +2772,9 @@ pub(crate) fn optimize(mir: &mut MirFunction) -> bool {
     for bb in &mut mir.blocks {
         bb.insts.retain(|i| !matches!(i.kind, MirInstKind::Nop));
     }
+    if cross_dom_numbering(mir) {
+        opt.changed = true;
+    }
     opt.changed
 }
 
@@ -3111,16 +3138,361 @@ fn forward_memory_ops(mir: &mut MirFunction) -> bool {
 
 /// Cross-dominator-tree value numbering.
 ///
-/// The standard GVN in this module only numbers values along dominator-tree
-/// paths.  Values in sibling branches that merge at a phi are typically
-/// numbered independently.  This function scans all blocks for pure
-/// (memory-free, flag-free) arithmetic expressions and checks whether an
-/// identical expression exists in a different branch.  When found, it marks
-/// the situation for potential phi simplification downstream.
+/// The dominator-scoped GVN in [`optimize`] only eliminates a value when one
+/// instruction dominates the other.  Identical pure computations in sibling
+/// branches (neither dominates the other) survive.  This pass collects
+/// identical GP value computations across blocks and hoists one computation
+/// into the nearest common dominator of all candidate blocks when:
 ///
-/// Returns `true` if any cross-path match was found.
-fn cross_dom_numbering(_mir: &mut MirFunction) -> bool {
-    false
+///   * the candidates are identical `Mov` / `Lea` / integer `Convert`
+///     instructions with a GP 4/8-byte virtual destination;
+///   * every register operand has one definition dominating the nearest
+///     common dominator (the value is materialised there);
+///   * the nearest common dominator is strictly above every candidate block
+///     (the true cross-path case; dominated duplicates are GVN's job).
+///
+/// The hoisted instruction writes a fresh virtual register and each candidate
+/// becomes a `Mov` from it.  Pure non-trapping value computations are safe to
+/// execute earlier at the dominator.
+fn cross_dom_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DCC_MIR_CROSS_GVN").as_deref() != Ok("0"))
+}
+
+fn cross_dom_numbering(mir: &mut MirFunction) -> bool {
+    if !cross_dom_enabled() {
+        return false;
+    }
+    if mir.blocks.is_empty() {
+        return false;
+    }
+    let n = mir.blocks.len();
+    let mut succs: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for bb in &mir.blocks {
+        let i = bb.id as usize;
+        if i >= n {
+            continue;
+        }
+        let mut out = Vec::new();
+        term_succs(&bb.term, &mut out);
+        out.retain(|&s| (s as usize) < n);
+        out.sort_unstable();
+        out.dedup();
+        for &s in &out {
+            if (s as usize) < n {
+                preds[s as usize].push(bb.id);
+            }
+        }
+        succs[i] = out;
+    }
+    let dom = compute_dom_tree(mir, &succs, &preds);
+
+    #[derive(Clone, Copy)]
+    enum DefLoc {
+        One(u32),
+        Many,
+    }
+    let mut defs: HashMap<Reg, DefLoc> = HashMap::new();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            visit_inst_uses_defs(
+                &inst.kind,
+                |_| {},
+                |d| {
+                    if !matches!(d, Reg::Virt(_)) {
+                        return;
+                    }
+                    match defs.get(&d) {
+                        None => {
+                            defs.insert(d, DefLoc::One(bb.id));
+                        },
+                        Some(DefLoc::One(_)) => {
+                            defs.insert(d, DefLoc::Many);
+                        },
+                        Some(DefLoc::Many) => {},
+                    }
+                },
+            );
+        }
+    }
+    let operand_ready = |r: Reg, ncd: u32| -> bool {
+        matches!(r, Reg::Virt(_))
+            && matches!(defs.get(&r), Some(DefLoc::One(db)) if dom.dominates(*db, ncd))
+    };
+
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    enum CrossKey {
+        Mov {
+            src: Value,
+            width: u8,
+        },
+        Lea {
+            base: Reg,
+            index: Option<(Reg, u8)>,
+            disp: i64,
+            width: u8,
+        },
+        Convert {
+            src: Value,
+            from: CvtType,
+            to: CvtType,
+        },
+    }
+    struct Cand {
+        bid: u32,
+        idx: usize,
+        dst: Reg,
+        width: u8,
+    }
+    // Deterministic collection order: block id / instruction index.
+    let mut groups: Vec<(CrossKey, Vec<Cand>)> = Vec::new();
+    let mut key_index: HashMap<CrossKey, usize> = HashMap::new();
+    for bb in &mir.blocks {
+        for (idx, inst) in bb.insts.iter().enumerate() {
+            if inst.branch_only || inst.call_group.is_some() {
+                continue;
+            }
+            let key = match &inst.kind {
+                MirInstKind::Mov { dst, src, width } => {
+                    if !matches!(dst, Reg::Virt(_))
+                        || mir.vreg_class(*dst) != RegClass::Gp
+                        || !matches!(*width, 4 | 8)
+                        || mir.vreg_width(*dst) != *width
+                    {
+                        continue;
+                    }
+                    let ok_src = match src {
+                        Value::Imm(_) => true,
+                        Value::Reg(r) => {
+                            matches!(r, Reg::Virt(_)) && mir.vreg_class(*r) == RegClass::Gp
+                        },
+                    };
+                    if !ok_src {
+                        continue;
+                    }
+                    CrossKey::Mov {
+                        src: src.clone(),
+                        width: *width,
+                    }
+                },
+                MirInstKind::Lea {
+                    dst,
+                    base,
+                    index,
+                    disp,
+                    width,
+                } => {
+                    if !matches!(dst, Reg::Virt(_))
+                        || mir.vreg_class(*dst) != RegClass::Gp
+                        || !matches!(*width, 4 | 8)
+                        || !matches!(base, Reg::Virt(_))
+                        || mir.vreg_class(*base) != RegClass::Gp
+                    {
+                        continue;
+                    }
+                    if let Some((idx_reg, _)) = index {
+                        if !matches!(idx_reg, Reg::Virt(_))
+                            || mir.vreg_class(*idx_reg) != RegClass::Gp
+                        {
+                            continue;
+                        }
+                    }
+                    CrossKey::Lea {
+                        base: *base,
+                        index: *index,
+                        disp: *disp,
+                        width: *width,
+                    }
+                },
+                MirInstKind::Convert { dst, src, from, to } => {
+                    if from.is_float
+                        || to.is_float
+                        || !matches!(dst, Reg::Virt(_))
+                        || mir.vreg_class(*dst) != RegClass::Gp
+                        || !matches!(mir.vreg_width(*dst), 4 | 8)
+                    {
+                        continue;
+                    }
+                    let Value::Reg(sr) = src else { continue };
+                    if !matches!(sr, Reg::Virt(_)) || mir.vreg_class(*sr) != RegClass::Gp {
+                        continue;
+                    }
+                    CrossKey::Convert {
+                        src: src.clone(),
+                        from: *from,
+                        to: *to,
+                    }
+                },
+                _ => continue,
+            };
+            let dst = match &inst.kind {
+                MirInstKind::Mov { dst, .. }
+                | MirInstKind::Lea { dst, .. }
+                | MirInstKind::Convert { dst, .. } => *dst,
+                _ => unreachable!(),
+            };
+            let width = mir.vreg_width(dst);
+            let gi = match key_index.get(&key) {
+                Some(&i) => i,
+                None => {
+                    let i = groups.len();
+                    key_index.insert(key.clone(), i);
+                    groups.push((key, Vec::new()));
+                    i
+                },
+            };
+            groups[gi].1.push(Cand {
+                bid: bb.id,
+                idx,
+                dst,
+                width,
+            });
+        }
+    }
+    if groups.is_empty() {
+        return false;
+    }
+
+    struct Plan {
+        ncd: u32,
+        kind: MirInstKind,
+        template: MirInst,
+        members: Vec<(u32, usize, Reg, u8)>,
+    }
+    let mut plans: Vec<Plan> = Vec::new();
+    for (key, cands) in groups {
+        let mut blocks: Vec<u32> = cands.iter().map(|c| c.bid).collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        if blocks.len() < 2 {
+            continue;
+        }
+        let mut ncd = blocks[0];
+        let mut ok = true;
+        for &b in &blocks[1..] {
+            match dom.nearest_common_dominator(ncd, b) {
+                Some(x) => ncd = x,
+                None => {
+                    ok = false;
+                    break;
+                },
+            }
+        }
+        if !ok || blocks.contains(&ncd) {
+            // Same block or dominated duplicate: handled by the main GVN.
+            continue;
+        }
+        let operands_ok = match &key {
+            CrossKey::Mov { src, .. } => match src {
+                Value::Imm(_) => true,
+                Value::Reg(r) => operand_ready(*r, ncd),
+            },
+            CrossKey::Lea { base, index, .. } => {
+                operand_ready(*base, ncd) && index.is_none_or(|(r, _)| operand_ready(r, ncd))
+            },
+            CrossKey::Convert { src, .. } => match src {
+                Value::Reg(r) => operand_ready(*r, ncd),
+                Value::Imm(_) => true,
+            },
+        };
+        if !operands_ok {
+            continue;
+        }
+        let width = cands[0].width;
+        if cands.iter().any(|c| c.width != width) {
+            continue;
+        }
+        let template = mir.blocks[cands[0].bid as usize].insts[cands[0].idx].clone();
+        let placeholder = Reg::Virt(0);
+        let kind = match key {
+            CrossKey::Mov { src, width } => MirInstKind::Mov {
+                dst: placeholder,
+                src,
+                width,
+            },
+            CrossKey::Lea {
+                base,
+                index,
+                disp,
+                width,
+            } => MirInstKind::Lea {
+                dst: placeholder,
+                base,
+                index,
+                disp,
+                width,
+            },
+            CrossKey::Convert { src, from, to } => MirInstKind::Convert {
+                dst: placeholder,
+                src,
+                from,
+                to,
+            },
+        };
+        plans.push(Plan {
+            ncd,
+            kind,
+            template,
+            members: cands
+                .into_iter()
+                .map(|c| (c.bid, c.idx, c.dst, c.width))
+                .collect(),
+        });
+    }
+    if plans.is_empty() {
+        return false;
+    }
+    fn set_cross_dst(kind: &mut MirInstKind, new_dst: Reg) {
+        match kind {
+            MirInstKind::Mov { dst, .. }
+            | MirInstKind::Lea { dst, .. }
+            | MirInstKind::Convert { dst, .. } => *dst = new_dst,
+            _ => {},
+        }
+    }
+    // Deterministic application order.
+    plans.sort_by_key(|p| {
+        let m = p
+            .members
+            .iter()
+            .map(|&(b, i, _, _)| (b, i))
+            .min()
+            .unwrap_or((0, 0));
+        (p.ncd, m)
+    });
+    let mut changed = false;
+    for mut plan in plans {
+        let old_vreg = match &plan.template.kind {
+            MirInstKind::Mov { dst, .. }
+            | MirInstKind::Lea { dst, .. }
+            | MirInstKind::Convert { dst, .. } => *dst,
+            _ => unreachable!(),
+        };
+        let class = mir.vreg_class(old_vreg);
+        let vw = mir.vreg_width(old_vreg);
+        let ty = match old_vreg {
+            Reg::Virt(v) => mir.vregs.get(v as usize).and_then(|i| i.ty.clone()),
+            _ => None,
+        };
+        let new_dst = mir.new_vreg(class, vw, ty);
+        set_cross_dst(&mut plan.kind, new_dst);
+        for &(bid, idx, dst, w) in &plan.members {
+            let inst = &mut mir.blocks[bid as usize].insts[idx];
+            inst.kind = MirInstKind::Mov {
+                dst,
+                src: Value::Reg(new_dst),
+                width: w,
+            };
+            inst.remat = None;
+        }
+        let mut new_inst = plan.template;
+        new_inst.kind = plan.kind;
+        new_inst.remat = None;
+        mir.blocks[plan.ncd as usize].insts.push(new_inst);
+        changed = true;
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -3821,5 +4193,64 @@ mod tests {
             matches!(f.blocks[0].term, MirTerm::Jmp(1)),
             "masked value cannot equal 0x100, so branch must fold to true"
         );
+    }
+
+    #[test]
+    fn cross_dom_hoists_identical_lea_from_sibling_branches() {
+        let (mut f, r) = function(&[4, 4, 4, 4, 4]);
+        f.blocks = vec![
+            block(
+                0,
+                vec![mov(r[0], Value::Imm(7), 4), mov(r[1], Value::Imm(9), 4)],
+                MirTerm::Branch {
+                    cond: r[2],
+                    width: 4,
+                    t: 1,
+                    f: 2,
+                },
+            ),
+            block(1, vec![lea(r[3], r[0], r[1])], MirTerm::Jmp(3)),
+            block(2, vec![lea(r[4], r[0], r[1])], MirTerm::Jmp(3)),
+            block(3, vec![], ret_reg(r[3])),
+        ];
+        f.entry = 0;
+        assert!(cross_dom_numbering(&mut f));
+        assert_eq!(count_leas(&f), 1, "identical sibling-branch lea hoisted");
+        assert_eq!(f.vregs.len(), 6, "one fresh vreg for the hoisted result");
+        assert!(f.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i.kind, MirInstKind::Lea { .. })));
+        assert!(f.blocks[1]
+            .insts
+            .iter()
+            .all(|i| matches!(i.kind, MirInstKind::Mov { .. })));
+        assert!(f.blocks[2]
+            .insts
+            .iter()
+            .all(|i| matches!(i.kind, MirInstKind::Mov { .. })));
+    }
+
+    #[test]
+    fn cross_dom_skips_operand_with_multiple_defs() {
+        let (mut f, r) = function(&[4, 4, 4, 4, 4]);
+        f.blocks = vec![
+            block(
+                0,
+                vec![mov(r[1], Value::Imm(5), 4)],
+                MirTerm::Branch {
+                    cond: r[2],
+                    width: 4,
+                    t: 1,
+                    f: 2,
+                },
+            ),
+            block(1, vec![mov(r[0], Value::Imm(1), 4), lea(r[3], r[0], r[1])], MirTerm::Jmp(3)),
+            block(2, vec![mov(r[0], Value::Imm(2), 4), lea(r[4], r[0], r[1])], MirTerm::Jmp(3)),
+            block(3, vec![], ret_reg(r[3])),
+        ];
+        f.entry = 0;
+        assert!(!cross_dom_numbering(&mut f));
+        assert_eq!(count_leas(&f), 2, "multi-def operand must not hoist");
     }
 }

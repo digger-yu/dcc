@@ -907,6 +907,29 @@ pub(crate) fn compute_block_weights(mir: &MirFunction) -> Vec<f64> {
     weights
 }
 
+/// Hotness-based spill-score multiplier.
+///
+/// `spill_score` is popped smallest-first (spilled first), so hot values get
+/// a larger factor (protected) and cold values a smaller factor (spilled
+/// first).  Thresholds are relative to the function's average vreg hotness.
+fn hotness_spill_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DCC_MIR_RA_HOTNESS").as_deref() != Ok("0"))
+}
+
+fn hotness_spill_factor(hotness: f64, avg: f64) -> f64 {
+    if avg <= 0.0 {
+        return 1.0;
+    }
+    if hotness > 1.25 * avg {
+        1.5
+    } else if hotness < 0.5 * avg {
+        0.6
+    } else {
+        1.0
+    }
+}
+
 pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult {
     let nblocks = mir.blocks.len();
     let block_weights = compute_block_weights(mir);
@@ -1080,16 +1103,23 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
     // x's register in place instead of leaving an extra mov.
     let mut used_phys: HashSet<PhysReg> = HashSet::new();
     let mut call_windows: Vec<CallWindow> = Vec::new();
+    // Per-vreg static hotness (block weights summed over uses/defs).  Used as
+    // a spill-cost multiplier below: hot values are protected from spilling,
+    // cold values are spilled first.
+    let mut vreg_hotness: HashMap<Reg, f64> = HashMap::new();
     for bid in (0..nblocks).rev() {
         let bb = &mir.blocks[bid];
         let mut live = live_out[bid].clone();
         // Terminator operands are live after the last instruction of the
         // block; seed the backward walk with them so definitions in the block
         // interfere with values consumed by branch/ret.
+        let bw = block_weights[bid];
         visit_term_uses(&bb.term, |u| {
             live.insert(u);
+            if matches!(u, Reg::Virt(_)) {
+                *vreg_hotness.entry(u).or_insert(0.0) += bw;
+            }
         });
-        let bw = block_weights[bid];
         for idx in (0..bb.insts.len()).rev() {
             let inst = &bb.insts[idx];
             let (uses_buf, defs_buf) = collect_uses_defs(&inst.kind);
@@ -1099,9 +1129,15 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
                 if let Reg::Phys(p) = u {
                     let _ = p;
                 }
+                if matches!(*u, Reg::Virt(_)) {
+                    *vreg_hotness.entry(*u).or_insert(0.0) += bw;
+                }
                 *spill_cost.entry(*u).or_insert(0.0) += bw;
             }
             for d in defs {
+                if matches!(*d, Reg::Virt(_)) {
+                    *vreg_hotness.entry(*d).or_insert(0.0) += bw;
+                }
                 *spill_cost.entry(*d).or_insert(0.0) += bw;
                 *def_count.entry(*d).or_insert(0) += 1;
                 if let Reg::Phys(p) = d {
@@ -1241,6 +1277,20 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         let rep = graph.resolve(r);
         *rep_cost.entry(rep).or_insert(0.0) += c;
     }
+    let mut rep_hotness: HashMap<Reg, f64> = HashMap::new();
+    for (&r, &h) in &vreg_hotness {
+        let rep = graph.resolve(r);
+        *rep_hotness.entry(rep).or_insert(0.0) += h;
+    }
+    let hot_avg = {
+        let total: f64 = rep_hotness.values().sum();
+        let cnt = rep_hotness.len().max(1) as f64;
+        if total > 0.0 {
+            total / cnt
+        } else {
+            0.0
+        }
+    };
     let mut rep_cross_cost: HashMap<Reg, f64> = HashMap::new();
     for (&r, &c) in &call_cross_cost {
         let rep = graph.resolve(r);
@@ -1268,7 +1318,19 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         .collect();
     let spill_score = |r: Reg, deg: usize| {
         let d = deg.max(1) as f64;
-        rep_cost.get(&r).copied().unwrap_or(1.0) / d
+        let base = rep_cost.get(&r).copied().unwrap_or(1.0) / d;
+        // Hotness multiplier: hot values get a larger score (popped later =
+        // spilled less eagerly), cold values a smaller score (spilled first).
+        // Thresholds are relative to the function's average vreg hotness so
+        // the policy is independent of loop-depth/absolute block weights.
+        if hot_avg <= 0.0 {
+            return base;
+        }
+        if !hotness_spill_enabled() {
+            return base;
+        }
+        let h = rep_hotness.get(&r).copied().unwrap_or(0.0);
+        base * hotness_spill_factor(h, hot_avg)
     };
     // Low-degree set is ordered exactly like `remaining`; spill heap entries
     // are updated lazily whenever a neighbour removal changes their degree.
@@ -1701,5 +1763,18 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         live_intervals,
         block_weights,
         call_masks: group_call_masks,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hotness_spill_factor;
+
+    #[test]
+    fn hotness_spill_factor_protects_hot_values() {
+        assert_eq!(hotness_spill_factor(0.0, 0.0), 1.0);
+        assert_eq!(hotness_spill_factor(2.0, 2.0), 1.0);
+        assert!(hotness_spill_factor(10.0, 2.0) > 1.0);
+        assert!(hotness_spill_factor(0.5, 2.0) < 1.0);
     }
 }
