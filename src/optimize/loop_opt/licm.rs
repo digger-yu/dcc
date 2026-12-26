@@ -1,6 +1,6 @@
 use crate::ast::TyBox;
 use crate::ast::{
-    ArraySize, BinOp, Block, BlockItem, Decl, Expr, FuncDecl, Ident, Program, Stmt, Type,
+    ArraySize, BinOp, Block, BlockItem, Decl, Expr, FuncDecl, Ident, Program, QualType, Stmt, Type,
 };
 use crate::const_eval;
 use crate::diagnostics::Span;
@@ -74,7 +74,26 @@ pub fn run_with_target(
                     if std::env::var("DCC_LOOP_PEEL").is_ok_and(|v| v == "1") {
                         peel_block(body);
                     }
-                    vectorize_block(body, has_vnni, vec_bits);
+                    let restrict_ptrs: HashSet<String> = f
+                        .params
+                        .iter()
+                        .filter_map(|p| {
+                            let ptr_restrict = p.quals.is_restrict()
+                                || matches!(
+                                    &p.ty,
+                                    Type::Ptr(q) if q.quals.is_restrict()
+                                );
+                            let arr_restrict = matches!(
+                                &p.ty,
+                                Type::Ptr(q)
+                                    if matches!(&q.base, Type::Array(e, _) if e.quals.is_restrict())
+                            );
+                            (ptr_restrict || arr_restrict)
+                                .then(|| p.name.as_ref().map(|n| n.name.to_string()))
+                                .flatten()
+                        })
+                        .collect();
+                    vectorize_block(body, has_vnni, vec_bits, &restrict_ptrs);
                     // 完美两层嵌套的 ts×ts 分块 (逐字保留循环体)。
                     let mut tile_names: u32 = 0;
                     tile_block(body, 4, &mut tile_names);

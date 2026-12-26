@@ -1719,7 +1719,7 @@ pub fn specialize(module: &mut Module, level: u8) -> bool {
                     // in the body: substitution is only valid for a read-only
                     // formal with no competing local binding.
                     !local_decls.contains(n)
-                        && is_integer_specializable(&p.ty)
+                        && (is_integer_specializable(&p.ty) || matches!(p.ty, Type::Ptr(_)))
                         && cond_params.contains(n)
                         && !writes.contains_key(n)
                         && !incdec.contains(n)
@@ -1779,7 +1779,7 @@ pub fn specialize(module: &mut Module, level: u8) -> bool {
             let mut any = false;
             for (i, a) in args.iter().enumerate() {
                 let v = if t.specializable[i] {
-                    const_literal_value(a)
+                    specializable_arg_value(a, &t.param_tys[i])
                 } else {
                     None
                 };
@@ -1883,14 +1883,24 @@ pub fn specialize(module: &mut Module, level: u8) -> bool {
             if let Some(val) = v {
                 if let Some(Some(pname)) = t.params.get(i) {
                     let ty = t.param_tys[i].clone();
-                    subst.insert(
-                        pname.clone(),
+                    let expr = if matches!(ty, Type::Ptr(_)) && *val == 0 {
+                        Expr::Cast {
+                            ty: ty.clone(),
+                            e: Box::new(Expr::Int {
+                                v: 0,
+                                span: orig.span.clone(),
+                                ty: Type::Int,
+                            }),
+                            span: orig.span.clone(),
+                        }
+                    } else {
                         Expr::Int {
                             v: *val,
                             span: orig.span.clone(),
                             ty,
-                        },
-                    );
+                        }
+                    };
+                    subst.insert(pname.clone(), expr);
                 }
             }
         }
@@ -1932,7 +1942,7 @@ pub fn specialize(module: &mut Module, level: u8) -> bool {
             let mut key: Vec<Option<i128>> = Vec::with_capacity(t.params.len());
             for (i, a) in args.iter().enumerate() {
                 key.push(if t.specializable[i] {
-                    const_literal_value(a)
+                    specializable_arg_value(a, &t.param_tys[i])
                 } else {
                     None
                 });
@@ -2141,6 +2151,27 @@ fn is_integer_specializable(ty: &Type) -> bool {
             | Type::BitInt { .. }
             | Type::Enum(..)
     )
+}
+
+/// Null pointer literals (including the usual `(void *)0` cast from `NULL`)
+/// are safe and profitable to specialize for pointer parameters that control
+/// a branch.  Non-zero pointer constants are intentionally not specialized.
+fn const_null_pointer_value(e: &Expr) -> Option<i128> {
+    match e {
+        Expr::Int { v: 0, .. } => Some(0),
+        Expr::Cast { e, .. } => const_null_pointer_value(e),
+        _ => None,
+    }
+}
+
+fn specializable_arg_value(e: &Expr, ty: &Type) -> Option<i128> {
+    if matches!(ty, Type::Ptr(_)) {
+        const_null_pointer_value(e)
+    } else if is_integer_specializable(ty) {
+        const_literal_value(e)
+    } else {
+        None
+    }
 }
 
 /// Delete discarded calls to `removable_unused` functions.

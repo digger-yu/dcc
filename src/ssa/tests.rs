@@ -2017,6 +2017,13 @@ fn const_int_ty_table_records_literal_signedness() {
     f.note_const_int_ty(8, &Type::LongLong);
     assert_eq!(f.const_int_ty(8), Some(Type::LongLong), "一个值的歧义不得传染给别的值");
     assert_eq!(f.const_int_ty(9), None, "没记过的值不得凭空给出类型");
+    // 指针转换字面量不得污染按值索引的整型表：否则 `(void*)0` 会把同函数里
+    // `i = 1` 隐式产生的 `Int(0)` 推成指针，MIR 把 `Add(1, 0)` 当指针缩放成 8。
+    let ptr_ty = Type::Ptr(crate::ast::TyBox::new(crate::ast::QualType::new(Type::Int)));
+    f.note_const_int_ty(0, &ptr_ty);
+    assert_eq!(f.const_int_ty(0), None, "指针类型不得写入整型字面量类型表");
+    f.note_const_int_ty(0, &Type::Int);
+    assert_eq!(f.const_int_ty(0), Some(Type::Int), "指针记录不得把真正的整型 0 弄成歧义");
 
     // —— 真前端：`0xffffffffUL` 走完整条降级后, 函数里应带着 ULong ——
     let src = "int f(long x){ unsigned long u = 0xffffffffUL; return (unsigned long)x > u; }\n";

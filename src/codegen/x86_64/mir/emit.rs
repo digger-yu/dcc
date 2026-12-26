@@ -1333,25 +1333,40 @@ fn emit_float_alu(cg: &mut Codegen, op: FloatAluOp, dst: Reg, src: Reg, width: u
     let (Some(d), Some(s)) = (xmm_of(dst), xmm_of(src)) else {
         return;
     };
-    let opc = match op {
-        FloatAluOp::Add => 0x58,
-        FloatAluOp::Mul => 0x59,
-        FloatAluOp::Sub => 0x5C,
-        FloatAluOp::Div => 0x5E,
-        FloatAluOp::And => 0x54,
-        FloatAluOp::Xor => 0x57,
-        FloatAluOp::Sqrt => 0x51,
-        FloatAluOp::Min => 0x5D,
-        FloatAluOp::Max => 0x5F,
+    let (prefix, opc) = match op {
+        FloatAluOp::Add => (Some(if width == 4 { 0xF3 } else { 0xF2 }), 0x58),
+        FloatAluOp::Mul => (Some(if width == 4 { 0xF3 } else { 0xF2 }), 0x59),
+        FloatAluOp::Sub => (Some(if width == 4 { 0xF3 } else { 0xF2 }), 0x5C),
+        FloatAluOp::Div => (Some(if width == 4 { 0xF3 } else { 0xF2 }), 0x5E),
+        FloatAluOp::And => (if width == 8 { Some(0x66) } else { None }, 0x54),
+        FloatAluOp::Xor => (if width == 8 { Some(0x66) } else { None }, 0x57),
+        FloatAluOp::Sqrt => (Some(if width == 4 { 0xF3 } else { 0xF2 }), 0x51),
+        FloatAluOp::Min => (Some(if width == 4 { 0xF3 } else { 0xF2 }), 0x5D),
+        FloatAluOp::Max => (Some(if width == 4 { 0xF3 } else { 0xF2 }), 0x5F),
+        // Packed 128-bit SSE2 forms.
+        FloatAluOp::PaddB => (Some(0x66), 0xFC),
+        FloatAluOp::PaddW => (Some(0x66), 0xFD),
+        FloatAluOp::PaddD => (Some(0x66), 0xFE),
+        FloatAluOp::PaddQ => (Some(0x66), 0xD4),
+        FloatAluOp::PsubB => (Some(0x66), 0xF8),
+        FloatAluOp::PsubW => (Some(0x66), 0xF9),
+        FloatAluOp::PsubD => (Some(0x66), 0xFA),
+        FloatAluOp::PsubQ => (Some(0x66), 0xFB),
+        FloatAluOp::Pand => (Some(0x66), 0xDB),
+        FloatAluOp::Por => (Some(0x66), 0xEB),
+        FloatAluOp::Pxor => (Some(0x66), 0xEF),
+        FloatAluOp::AddPs => (None, 0x58),
+        FloatAluOp::SubPs => (None, 0x5C),
+        FloatAluOp::MulPs => (None, 0x59),
+        FloatAluOp::DivPs => (None, 0x5E),
+        FloatAluOp::AddPd => (Some(0x66), 0x58),
+        FloatAluOp::SubPd => (Some(0x66), 0x5C),
+        FloatAluOp::MulPd => (Some(0x66), 0x59),
+        FloatAluOp::DivPd => (Some(0x66), 0x5E),
     };
     let mut out = Vec::new();
-    match op {
-        FloatAluOp::And | FloatAluOp::Xor => {
-            if width == 8 {
-                out.push(0x66);
-            }
-        },
-        _ => out.push(if width == 4 { 0xF3 } else { 0xF2 }),
+    if let Some(p) = prefix {
+        out.push(p);
     }
     push_rex(&mut out, false, d, 0, s, false);
     out.extend_from_slice(&[0x0F, opc, modrm_reg(d, s)]);
@@ -2118,6 +2133,114 @@ fn tail_call_parts(
     }
 }
 
+/// Outermost natural-loop headers (targets of DFS back edges).  Inner-loop
+/// headers are intentionally left unaligned: their padding executes on every
+/// outer iteration when entered by fallthrough, costing more than the
+/// alignment saves on small loops.
+fn mir_loop_headers(mir: &MirFunction) -> Vec<bool> {
+    let n = mir.blocks.len();
+    let mut headers = vec![false; n];
+    if n == 0 || (mir.entry as usize) >= n {
+        return headers;
+    }
+    let mut color = vec![0u8; n];
+    let mut back_edges: Vec<(u32, u32)> = Vec::new();
+    fn dfs(u: u32, mir: &MirFunction, color: &mut [u8], back_edges: &mut Vec<(u32, u32)>) {
+        color[u as usize] = 1;
+        for v in mir.succs(u) {
+            if (v as usize) >= color.len() {
+                continue;
+            }
+            match color[v as usize] {
+                0 => dfs(v, mir, color, back_edges),
+                1 => back_edges.push((u, v)),
+                _ => {},
+            }
+        }
+        color[u as usize] = 2;
+    }
+    dfs(mir.entry, mir, &mut color, &mut back_edges);
+    let mut all: Vec<u32> = back_edges.iter().map(|&(_, h)| h).collect();
+    all.sort_unstable();
+    all.dedup();
+    if all.len() <= 1 {
+        for h in all {
+            if (h as usize) < n {
+                headers[h as usize] = true;
+            }
+        }
+        return headers;
+    }
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for b in 0..n {
+        for s in mir.succs(b as u32) {
+            if (s as usize) < n {
+                preds[s as usize].push(b as u32);
+            }
+        }
+    }
+    for &h in &all {
+        if (h as usize) < n {
+            headers[h as usize] = true;
+        }
+    }
+    for &(latch, header) in &back_edges {
+        let mut seen = vec![false; n];
+        seen[header as usize] = true;
+        if latch != header {
+            seen[latch as usize] = true;
+            let mut stack = vec![latch];
+            while let Some(b) = stack.pop() {
+                if (b as usize) >= n {
+                    continue;
+                }
+                for &p in &preds[b as usize] {
+                    if (p as usize) < n && !seen[p as usize] {
+                        seen[p as usize] = true;
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+        for &h2 in &all {
+            if h2 != header && seen[h2 as usize] {
+                headers[h2 as usize] = false;
+            }
+        }
+    }
+    headers
+}
+
+/// Emit x86 multi-byte NOPs so alignment padding costs one decode slot per
+/// 9 bytes instead of one per byte.
+fn emit_align_nops(cg: &mut Codegen, alignment: u32) {
+    if alignment <= 1 {
+        return;
+    }
+    let pos = cg.code.len();
+    let misalign = pos % alignment as usize;
+    if misalign == 0 {
+        return;
+    }
+    let mut pad = alignment as usize - misalign;
+    while pad > 0 {
+        let n = pad.min(9);
+        let seq: &[u8] = match n {
+            1 => &[0x90],
+            2 => &[0x66, 0x90],
+            3 => &[0x0F, 0x1F, 0x00],
+            4 => &[0x0F, 0x1F, 0x40, 0x00],
+            5 => &[0x0F, 0x1F, 0x44, 0x00, 0x00],
+            6 => &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+            7 => &[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00],
+            8 => &[0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+            _ => &[0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        };
+        cg.code.extend_from_slice(seq);
+        pad -= n;
+    }
+}
+
 fn emit_function_body(
     cg: &mut Codegen,
     mir: &MirFunction,
@@ -2126,6 +2249,30 @@ fn emit_function_body(
 ) -> u64 {
     let mut prologue_end = 0u64;
     let order = &layout.emit_order;
+    let loop_headers = mir_loop_headers(mir);
+    static ALIGN_ENV: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let env_align = *ALIGN_ENV.get_or_init(|| {
+        std::env::var("DCC_MIR_ALIGN_LOOPS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+    });
+    let loop_align: u32 = if cg.target.align_loops > 1 {
+        cg.target.align_loops
+    } else if let Some(a) = env_align {
+        if a <= 1 {
+            1
+        } else {
+            a.min(32).next_power_of_two()
+        }
+    } else if cg.opt_level >= 2 && cg.debug_level == 0 && mir.blocks.len() >= 256 {
+        // Default-align loop headers only in large dispatch functions; in
+        // small functions the layout/alignment perturbation can cost more
+        // than the padding saves, and `-falign-loops` remains the explicit
+        // per-TU override.
+        16
+    } else {
+        1
+    };
     if mir.is_naked {
         for &bid in order {
             let bb = &mir.blocks[bid as usize];
@@ -2154,6 +2301,14 @@ fn emit_function_body(
     };
     for (order_idx, &bid) in order.iter().enumerate() {
         let bb = &mir.blocks[bid as usize];
+        if loop_align > 1
+            && loop_headers.get(bid as usize).copied().unwrap_or(false)
+            && bid != mir.entry
+            && layout.prologue_block != Some(bid)
+            && !layout.restore_blocks.contains(&bid)
+        {
+            emit_align_nops(cg, loop_align);
+        }
         cg.label(&bb.label);
         // Source-level label blocks (`label.<name>` after SSA linearisation) may
         // be referenced from static jump tables via `&&label` (pre-registered

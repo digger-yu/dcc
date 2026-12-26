@@ -1708,7 +1708,49 @@ fn fold_mem_use_lea(
     index: Option<(Reg, u8)>,
     off: i64,
 ) -> bool {
-    let fits = |d: i64| d >= i32::MIN as i64 && d <= i32::MAX as i64;
+    fn fits(d: i64) -> bool {
+        d >= i32::MIN as i64 && d <= i32::MAX as i64
+    }
+    fn fold(
+        b: &mut Reg,
+        idx: &mut Option<(Reg, u8)>,
+        disp: &mut i64,
+        prev: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        off: i64,
+    ) -> bool {
+        if *b == prev && !idx.is_some_and(|(r, _)| r == prev) && fits(*disp + off) {
+            if index.is_some() {
+                if idx.is_some() {
+                    return false;
+                }
+                *idx = index;
+            }
+            *b = base;
+            *disp += off;
+            return true;
+        }
+        // A single-use address `lea t, [base + off]` consumed as a scaled
+        // index (`[x + t*scale]`) can be rewritten to `[x + base*scale +
+        // off*scale]` when scale is a legal SIB scale and the scaled offset
+        // still fits the displacement.  This folds `a[i + 1]` and similar
+        // index arithmetic into the memory operand without a separate LEA.
+        if index.is_none() && base != prev {
+            if let Some((ir, scale)) = *idx {
+                if ir == prev && matches!(scale, 1 | 2 | 4 | 8) {
+                    if let Some(delta) = off.checked_mul(scale as i64) {
+                        if fits(*disp + delta) {
+                            *idx = Some((base, scale));
+                            *disp += delta;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
     let ok_index = match index {
         None => true,
         Some((r, scale)) => matches!(scale, 1 | 2 | 4 | 8) && r != prev,
@@ -1734,34 +1776,12 @@ fn fold_mem_use_lea(
             index: idx,
             disp,
             ..
-        } if *b == prev && !idx.is_some_and(|(r, _)| r == prev) && fits(*disp + off) => {
-            if index.is_some() {
-                if idx.is_some() {
-                    return false;
-                }
-                *idx = index;
-            }
-            *b = base;
-            *disp += off;
-            true
-        },
+        } => fold(b, idx, disp, prev, base, index, off),
         MirInstKind::AluMem { mem, .. }
         | MirInstKind::MemAlu { mem, .. }
         | MirInstKind::CmpSetMem { mem, .. }
-        | MirInstKind::CmovMem { mem, .. }
-            if mem.base == prev
-                && !mem.index.is_some_and(|(r, _)| r == prev)
-                && fits(mem.disp + off) =>
-        {
-            if index.is_some() {
-                if mem.index.is_some() {
-                    return false;
-                }
-                mem.index = index;
-            }
-            mem.base = base;
-            mem.disp += off;
-            true
+        | MirInstKind::CmovMem { mem, .. } => {
+            fold(&mut mem.base, &mut mem.index, &mut mem.disp, prev, base, index, off)
         },
         _ => false,
     }
@@ -2684,6 +2704,31 @@ fn inst_uses_count(mir: &MirFunction) -> HashMap<Reg, usize> {
 ///   * fold `Mov d, base; Alu Add/Sub d, imm|idx` into a single safe LEA
 ///     (width 4/8, GP operands, non-RSP index, i32 displacement only).
 fn select_instructions(mir: &mut MirFunction) {
+    // `x & 0xffffffff` on a 64-bit GP value is exactly a 32-bit operation:
+    // both truncate to 32 bits and zero-extend the upper half while setting
+    // identical ZF/SF/PF/CF/OF flags.  Keeping it at width 4 avoids a
+    // movabs 0xffffffff + and sequence (the 32-bit immediate form encodes the
+    // same mask directly).
+    for bb in &mut mir.blocks {
+        for inst in &mut bb.insts {
+            if let MirInstKind::Alu {
+                op: AluOp::And,
+                dst,
+                src: Value::Imm(k),
+                width: 8,
+            } = &inst.kind
+            {
+                if (*k as u64) == u32::MAX as u64 {
+                    inst.kind = MirInstKind::Alu {
+                        op: AluOp::And,
+                        dst: *dst,
+                        src: Value::Imm(*k),
+                        width: 4,
+                    };
+                }
+            }
+        }
+    }
     let uses = inst_uses_count(mir);
     let mut gp_index_ok: HashSet<Reg> = HashSet::default();
     for (i, info) in mir.vregs.iter().enumerate() {
@@ -4035,10 +4080,15 @@ fn simplify_compare_truth(mir: &mut MirFunction) -> bool {
                 d.iter().copied().collect()
             })
             .collect();
-        let mut cmp_defs: HashMap<Reg, (usize, MirInstKind)> = HashMap::default();
+        // `(defining index, comparison kind, origin boolean register)`.
+        // Integer Mov/Convert chains preserve the 0/1 truth value of a
+        // CmpSet, so a truth comparison can look through them; only
+        // single-definition/single-use alias steps are removable.
+        let mut cmp_defs: HashMap<Reg, (usize, MirInstKind, Reg)> = HashMap::default();
+        let mut alias_step: HashMap<Reg, (usize, Reg)> = HashMap::default();
         let mut remove: Vec<usize> = Vec::new();
         for (idx, inst) in bb.insts.iter_mut().enumerate() {
-            let mut transformed: Option<(MirInstKind, usize)> = None;
+            let mut transformed: Option<(MirInstKind, usize, Reg, Reg)> = None;
             if let MirInstKind::CmpSet {
                 dst,
                 lhs: Value::Reg(src),
@@ -4049,11 +4099,11 @@ fn simplify_compare_truth(mir: &mut MirFunction) -> bool {
                 cc,
             } = &inst.kind
             {
-                if def_count.get(src).copied() == Some(1)
+                if matches!(cc, Cc::Ne | Cc::E)
+                    && def_count.get(src).copied() == Some(1)
                     && use_count.get(src).copied() == Some(1)
-                    && matches!(cc, Cc::Ne | Cc::E)
                 {
-                    if let Some((def_idx, first)) = cmp_defs.get(src).cloned() {
+                    if let Some((def_idx, first, origin)) = cmp_defs.get(src).cloned() {
                         if def_idx < idx {
                             if let MirInstKind::CmpSet {
                                 lhs: flhs,
@@ -4082,6 +4132,8 @@ fn simplify_compare_truth(mir: &mut MirFunction) -> bool {
                                             cc: new_cc,
                                         },
                                         def_idx,
+                                        origin,
+                                        *src,
                                     ));
                                 }
                             }
@@ -4089,25 +4141,82 @@ fn simplify_compare_truth(mir: &mut MirFunction) -> bool {
                     }
                 }
             }
-            if let Some((kind, def_idx)) = transformed {
+            if let Some((kind, def_idx, origin, src)) = transformed {
                 let dst = match &kind {
                     MirInstKind::CmpSet { dst, .. } => *dst,
                     _ => continue,
                 };
                 inst.kind = kind.clone();
                 inst.remat = None;
-                cmp_defs.insert(dst, (idx, kind));
-                remove.push(def_idx);
+                cmp_defs.insert(dst, (idx, kind, origin));
+                // Remove the alias chain feeding this truth compare only from
+                // the tail: an alias whose result is used elsewhere (or a
+                // source that also feeds such an alias) must stay alive.
+                let mut removable: Vec<usize> = Vec::new();
+                let mut cur = src;
+                let mut fully_dead = true;
+                while let Some(&(aidx, prev)) = alias_step.get(&cur) {
+                    if def_count.get(&cur).copied() == Some(1)
+                        && use_count.get(&cur).copied() == Some(1)
+                        && aidx > def_idx
+                        && aidx < idx
+                    {
+                        removable.push(aidx);
+                        cur = prev;
+                    } else {
+                        fully_dead = false;
+                        break;
+                    }
+                }
+                if fully_dead
+                    && cur == origin
+                    && def_count.get(&origin).copied() == Some(1)
+                    && use_count.get(&origin).copied() == Some(1)
+                {
+                    remove.push(def_idx);
+                }
+                remove.extend(removable);
                 changed = true;
                 continue;
             }
-            if let MirInstKind::CmpSet {
-                dst,
-                is_float: false,
-                ..
-            } = &inst.kind
-            {
-                cmp_defs.insert(*dst, (idx, inst.kind.clone()));
+            match &inst.kind {
+                MirInstKind::CmpSet {
+                    dst,
+                    is_float: false,
+                    ..
+                } => {
+                    cmp_defs.insert(*dst, (idx, inst.kind.clone(), *dst));
+                },
+                // Boolean value copy/widening/narrowing inside integer
+                // registers preserves 0/1 truth semantics.
+                MirInstKind::Mov {
+                    dst,
+                    src: Value::Reg(s),
+                    ..
+                } if def_count.get(dst).copied() == Some(1)
+                    && use_count.get(dst).copied() == Some(1) =>
+                {
+                    if let Some((def_idx, kind, origin)) = cmp_defs.get(s).cloned() {
+                        alias_step.insert(*dst, (idx, *s));
+                        cmp_defs.insert(*dst, (def_idx, kind, origin));
+                    }
+                },
+                MirInstKind::Convert {
+                    dst,
+                    src: Value::Reg(s),
+                    from,
+                    to,
+                } if !from.is_float
+                    && !to.is_float
+                    && def_count.get(dst).copied() == Some(1)
+                    && use_count.get(dst).copied() == Some(1) =>
+                {
+                    if let Some((def_idx, kind, origin)) = cmp_defs.get(s).cloned() {
+                        alias_step.insert(*dst, (idx, *s));
+                        cmp_defs.insert(*dst, (def_idx, kind, origin));
+                    }
+                },
+                _ => {},
             }
         }
         if !remove.is_empty() {

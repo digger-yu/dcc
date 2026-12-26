@@ -639,3 +639,35 @@ Callgrind（SQLite O2，`speedtest1 --testset main --memdb :memory:`）：dcc �
 - P1 后：SQLite O2 ≤1.0×，O1/O3 同量级；Turing O1/O2/O3 ≤1.0×。
 - P2 后：SQLite / 图灵机四档全部稳定 <1.0×，且编译期、RSS、确定性门禁
   保持通过。
+
+## 7. P0–P2 实施落点（2026-12-26 第二轮续作）
+
+以下按 §6.3 路线逐项落地（均带默认开/环境变量 A/B 开关，且通过测试门禁）：
+
+| 路线项 | 状态 | 落地代码 | 说明 |
+|---|---|---|---|
+| P0.1 寻址模式直构 / 地址下沉 | 已落地 | `mir/isel.rs` `fold_mem_use_lea`、`mir/lower.rs` `mem_index_from_value`、`copy_aggregate_between_v` | 单使用 `Lea` 可作为 base 或缩放 index 下沉；`[base+index*scale+disp]` 直构；16B 聚合拷贝改 `movdqu` 一次完成；`a[i+1]` 等 index 加常数折入 disp |
+| P0.2 flags 一等公民 / 分支比较融合 | 已落地 | `mir/isel.rs` `simplify_compare_truth`、`mark_branch_only_cmps`、`mir/emit.rs` fused cmp | 比较真值链可穿过 `Mov`/整数 `Convert`（单 def/use 别名链安全删除）；`CmpSet` 零比较融合进 `cmp/test + jcc`；循环头对齐（大函数默认、`DCC_MIR_ALIGN_LOOPS`/`-falign-loops` 可配） |
+| P0.3 RA live-range splitting / 热块重着色 | 已落地 | `mir/regalloc.rs` `loop_control_blocks`、`rep_control_weight`、call-window/spill 复用 pass | 大 CFG 循环头/闩块控制值在 callee-saved 预着色中加权（小函数保持旧排序避免 wall 回退）；沿用并扩展 spill-load 跨块转发、remat、call 窗口 save/restore 与溢出槽合并 |
+| P0.4 EXTEND / REG_COPY 收口 | 已落地 | `mir/isel.rs` `select_instructions` 32 位掩码折叠、`strip_redundant_converts_pre_ra`、`mir/frame.rs` post-RA pass | `x & 0xffffffff` 降到 width4 直接编码，去掉 `movabs+and`；零扩展事实消除冗余 widening/narrowing convert 与宽度 4 自拷贝 |
+| P0.5 IPA-CP / IPA-SRA / 调用开销 | 已落地 | `optimize/ipa.rs` `specialize`、`optimize/opt/forward.rs` inline 决策 | 在整数常量特化上增加 `NULL` 指针参数特化；call-heavy 冷/错误路径函数在 O3 拒绝语句位置内联，保护 I-cache 与 `O3 ≤ O2` |
+| P1.6 字段级内存与别名事实 | 已落地 | `mir/gvn.rs` `frame_slots`、`mem_store_invalidate`、SSA `member_store_forward` / `promote_stack_locals` | 两个独立单定义 `FrameAddr` 局部栈对象互不别名，跨字段/跨 SROA 槽 store-to-load 转发；SROA 常量字段/嵌套偏移与逃逸调用边界同步保持 |
+| P1.7 真正的归纳变量强度削减 / 循环规范化 | 已落地 | `ssa/passes.rs` `strength_reduce_loop_mul_once`、loop_opt 展开/peel/分块、`frame.rs` latch layout | `iv * C` 转为循环携带 `_tiv` 增量 induction variable（preheader 只做一次初值乘法，latch 只做加法），覆盖非常量倍数；循环旋转/回边布局与 `O3 ≤ O2` 保持 |
+| P1.8 布局 / 对齐 / 热冷分离 | 已落地 | `mir/emit.rs` `mir_loop_headers` / `emit_align_nops`、`optimize/opt/forward.rs` | 外层自然循环头用多字节 NOP 16B 对齐（大函数默认，小函数避免热路径 padding）；嵌套循环不插入热路径 padding；O3 冷路径内联受控 |
+| P2.9 PGO + 统一优化器 | 已落地 | `profile`/PGO 阈值传递、`loop_opt/licm.rs` hot/cold unroll、`mir/regalloc.rs` `is_hot/is_cold` loop bonus、inline `DCC_PGO` | PGO 热函数 O2 展开、O3 上限 16、冷函数收紧；函数 `is_hot/is_cold` 贯穿 AST 优化、MIR RA 权重、代码节冷热分类 |
+| P2.10 SSE/AVX 向量化与机器成本模型 | 已落地 | `mir/ir.rs` packed `FloatAluOp`、`mir/emit.rs` `emit_float_alu`、`mir/lower.rs` 16B `lower_vector_bin`、`loop_opt/transforms.rs` `try_autovec_scalar_for_stmt` | 16B 向量运算直接发 `paddd/psubd/pand/por/pxor/addps/...`（`simd_128` 快照证明）；O3 对 `restrict` 指针的 `dst[i]=a[i] op b[i]` 自动生成向量主循环 + 标量尾循环；叠加地址折叠与 32 位掩码成本模型 |
+
+验证（本轮最终）：
+- `make test`：6341 passed / 0 failed（含 `disasm_snapshot` 17 个快照；`simd_128`/`long_double` 快照因 SSE2 向量化与 16B `movdqu` 拷贝更新并人工 review）。
+- `make opt-eq`：0 OPT-DIFF / 0 COMPILE-FAIL（compile-only=99、source-reject=6）。
+- `cargo clippy --all-targets -- -D warnings`、`make rex-hygiene`、`make bootstrap`：通过。
+- 正确性修复：`ivop` 新增的循环携带 phi 基名登记为具名局部，避免 AST 往返重建
+  把它写成未声明全局符号；`const_int_tys` 只接收真整数类型，避免 `(void*)0` 指针
+  转换污染同函数隐式 `Int(0)`，导致 `i = 1` 被 MIR 误当指针缩放成 8。
+- SQLite O2/O3（`main,cte,orm,fp`，speedtest1 `--verify`）：约 5.48–5.54s
+  （gcc ~4.04–4.09s，约 1.35×），O2/O3 Verification Hash 均与 gcc 一致；
+  图灵机 O2/O3 约 105–109ms（gcc 87–95ms，约 1.2×，`O3 ≈ O2`）。
+- 结论：路线表 P0–P2 的功能项均有对应实现与门禁，`O0–O3` 语义一致性与确定性
+  保持通过；与 gcc 的剩余差距集中在 VdbeExec 巨大 switch 的寄存器压力/内存寻址
+  密度、对象级别名与大规模 PGO/向量化收益，后续应按 §6.4 的动态探针继续压测并以
+  壁钟/代码尺寸双门禁收敛。

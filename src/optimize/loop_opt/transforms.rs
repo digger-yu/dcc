@@ -314,7 +314,12 @@ fn is_inc_step(step: &Expr, ivar: &str) -> bool {
 
 // 向量循环向量化
 
-fn vectorize_block(block: &mut Block, has_vnni: bool, vec_bits: u32) {
+fn vectorize_block(
+    block: &mut Block,
+    has_vnni: bool,
+    vec_bits: u32,
+    restrict_ptrs: &HashSet<String>,
+) {
     let mut out = Vec::new();
     for item in block.items.drain(..) {
         match item {
@@ -338,6 +343,19 @@ fn vectorize_block(block: &mut Block, has_vnni: bool, vec_bits: u32) {
                         continue;
                     }
                 }
+                // Auto-vectorize the common scalar elementwise loop
+                // `for (int i=0; i<n; i++) dst[i] = a[i] op b[i];` when all
+                // pointer parameters carry `restrict` (no alias hazard).
+                if let Some(vec_block) = try_autovec_scalar_for_stmt(
+                    init.as_deref(),
+                    cond.as_deref(),
+                    step.as_deref(),
+                    body.as_ref(),
+                    restrict_ptrs,
+                ) {
+                    out.push(vec_block);
+                    continue;
+                }
                 if let Some(vec_stmt) = try_vectorize_for_stmt(
                     init.as_deref(),
                     cond.as_deref(),
@@ -346,7 +364,7 @@ fn vectorize_block(block: &mut Block, has_vnni: bool, vec_bits: u32) {
                 ) {
                     out.push(vec_stmt);
                 } else {
-                    vectorize_in_stmt(body.as_mut(), has_vnni, vec_bits);
+                    vectorize_in_stmt(body.as_mut(), has_vnni, vec_bits, restrict_ptrs);
                     out.push(BlockItem::Stmt(Stmt::For {
                         init,
                         cond,
@@ -357,7 +375,7 @@ fn vectorize_block(block: &mut Block, has_vnni: bool, vec_bits: u32) {
                 }
             },
             BlockItem::Stmt(Stmt::Block { mut b, span }) => {
-                vectorize_block(&mut b, has_vnni, vec_bits);
+                vectorize_block(&mut b, has_vnni, vec_bits, restrict_ptrs);
                 out.push(BlockItem::Stmt(Stmt::Block { b, span }));
             },
             other => out.push(other),
@@ -366,10 +384,253 @@ fn vectorize_block(block: &mut Block, has_vnni: bool, vec_bits: u32) {
     block.items = out;
 }
 
-fn vectorize_in_stmt(body: &mut Stmt, has_vnni: bool, vec_bits: u32) {
+fn vectorize_in_stmt(
+    body: &mut Stmt,
+    has_vnni: bool,
+    vec_bits: u32,
+    restrict_ptrs: &HashSet<String>,
+) {
     if let Stmt::Block { b, .. } = body {
-        vectorize_block(b, has_vnni, vec_bits);
+        vectorize_block(b, has_vnni, vec_bits, restrict_ptrs);
     }
+}
+
+fn auto_vec_array_ident(e: &Expr) -> Option<(String, Type)> {
+    let Expr::Ident { name, ty, .. } = e else {
+        return None;
+    };
+    Some((name.name.to_string(), ty.clone()))
+}
+
+/// Auto-vectorize a single-statement elementwise counted loop over restrict
+/// pointer parameters into a 16-byte vector loop plus scalar tail loop.
+fn try_autovec_scalar_for_stmt(
+    init: Option<&Stmt>,
+    cond: Option<&Expr>,
+    step: Option<&Expr>,
+    body: &Stmt,
+    restrict_ptrs: &HashSet<String>,
+) -> Option<BlockItem> {
+    let decl = match init? {
+        Stmt::Block { b, .. } if b.items.len() == 1 => match &b.items[0] {
+            BlockItem::Decl(Decl::Var(v)) => v.clone(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if !matches!(decl.init, Some(Expr::Int { v: 0, .. }))
+        || decl.is_static
+        || decl.is_extern
+        || decl.is_thread_local
+    {
+        return None;
+    }
+    let iv = decl.name.name.to_string();
+    let iv_ty = decl.ty.clone();
+    if !matches!(
+        iv_ty,
+        Type::Int | Type::UInt | Type::Long | Type::ULong | Type::LongLong | Type::ULongLong
+    ) {
+        return None;
+    }
+    let (bound_name, bound_ty, bound_span) = match cond? {
+        Expr::Binop {
+            op: BinOp::Lt,
+            l,
+            r,
+            span: cspan,
+            ..
+        } => {
+            let Expr::Ident { name: ln, .. } = l.as_ref() else {
+                return None;
+            };
+            if ln.name != iv {
+                return None;
+            }
+            let Expr::Ident { name: rn, ty, .. } = r.as_ref() else {
+                return None;
+            };
+            (rn.name.to_string(), ty.clone(), cspan.clone())
+        },
+        _ => return None,
+    };
+    if !is_inc_step(step?, &iv) {
+        return None;
+    }
+    let stmt = loop_body_single_stmt(body)?;
+    let Stmt::Expr { e, span } = stmt else {
+        return None;
+    };
+    let Expr::Assign { l, r, .. } = e else {
+        return None;
+    };
+    let Expr::Index {
+        arr: dst_arr,
+        idx: dst_idx,
+        ty: elem_ty,
+        ..
+    } = l.as_ref()
+    else {
+        return None;
+    };
+    if !matches!(dst_idx.as_ref(), Expr::Ident { name, .. } if name.name == iv) {
+        return None;
+    }
+    let Expr::Binop {
+        op, l: ma, r: mb, ..
+    } = r.as_ref()
+    else {
+        return None;
+    };
+    let Expr::Index {
+        arr: arr_a,
+        idx: idx_a,
+        ..
+    } = ma.as_ref()
+    else {
+        return None;
+    };
+    let Expr::Index {
+        arr: arr_b,
+        idx: idx_b,
+        ..
+    } = mb.as_ref()
+    else {
+        return None;
+    };
+    if !matches!(idx_a.as_ref(), Expr::Ident { name, .. } if name.name == iv)
+        || !matches!(idx_b.as_ref(), Expr::Ident { name, .. } if name.name == iv)
+    {
+        return None;
+    }
+    let (dst_name, dst_ty) = auto_vec_array_ident(dst_arr.as_ref())?;
+    let (a_name, a_ty) = auto_vec_array_ident(arr_a.as_ref())?;
+    let (b_name, b_ty) = auto_vec_array_ident(arr_b.as_ref())?;
+    if dst_name == a_name || dst_name == b_name || a_name == b_name {
+        return None;
+    }
+    if !restrict_ptrs.contains(&dst_name)
+        || !restrict_ptrs.contains(&a_name)
+        || !restrict_ptrs.contains(&b_name)
+    {
+        return None;
+    }
+    let elem_size = elem_ty.size();
+    if !matches!(elem_size, 1 | 2 | 4 | 8) || 16 % elem_size != 0 {
+        return None;
+    }
+    let lanes = 16 / elem_size;
+    if lanes < 2 {
+        return None;
+    }
+    let scalar_kind = matches!(
+        elem_ty,
+        Type::Char
+            | Type::SChar
+            | Type::UChar
+            | Type::Char8
+            | Type::Short
+            | Type::UShort
+            | Type::Int
+            | Type::UInt
+            | Type::Float
+            | Type::Double
+    );
+    let op_ok = if matches!(elem_ty, Type::Float | Type::Double) {
+        matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+    } else {
+        matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor)
+    };
+    if !scalar_kind || !op_ok {
+        return None;
+    }
+    let sp = span.clone();
+    let elem_ty = elem_ty.clone();
+    let vec_ty = Type::Vector(TyBox::new(QualType::new(elem_ty.clone())), lanes);
+    let vec_ptr_ty = Type::Ptr(TyBox::new(QualType::new(vec_ty.clone())));
+    let ident = |name: &str, ty: &Type| Expr::Ident {
+        name: Ident {
+            name: name.to_string().into(),
+            span: sp.clone(),
+        },
+        span: sp.clone(),
+        ty: ty.clone(),
+    };
+    let lit = |v: i128, ty: &Type| Expr::Int {
+        v,
+        span: sp.clone(),
+        ty: ty.clone(),
+    };
+    let bin = |op: BinOp, l: Expr, r: Expr, ty: &Type| Expr::Binop {
+        op,
+        l: Box::new(l),
+        r: Box::new(r),
+        span: sp.clone(),
+        ty: ty.clone(),
+    };
+    let vec_access = |name: &str, ty: &Type| -> Expr {
+        let addr = bin(BinOp::Add, ident(name, ty), ident(&iv, &iv_ty), ty);
+        let cast = Expr::Cast {
+            ty: vec_ptr_ty.clone(),
+            e: Box::new(addr),
+            span: sp.clone(),
+        };
+        Expr::Deref {
+            e: Box::new(cast),
+            span: sp.clone(),
+            ty: vec_ty.clone(),
+        }
+    };
+    let vec_body = Stmt::Expr {
+        e: Expr::Assign {
+            op: BinOp::Add,
+            l: Box::new(vec_access(&dst_name, &dst_ty)),
+            r: Box::new(bin(*op, vec_access(&a_name, &a_ty), vec_access(&b_name, &b_ty), &vec_ty)),
+            span: sp.clone(),
+            ty: vec_ty.clone(),
+        },
+        span: sp.clone(),
+    };
+    let vec_step = Expr::Assign {
+        op: BinOp::Add,
+        l: Box::new(ident(&iv, &iv_ty)),
+        r: Box::new(bin(BinOp::Add, ident(&iv, &iv_ty), lit(lanes as i128, &iv_ty), &iv_ty)),
+        span: sp.clone(),
+        ty: iv_ty.clone(),
+    };
+    let vec_cond = bin(
+        BinOp::Le,
+        bin(BinOp::Add, ident(&iv, &iv_ty), lit(lanes as i128, &iv_ty), &iv_ty),
+        ident(&bound_name, &bound_ty),
+        &iv_ty,
+    );
+    let _ = bound_span;
+    let vec_loop = Stmt::For {
+        init: None,
+        cond: Some(Box::new(vec_cond)),
+        step: Some(Box::new(vec_step)),
+        body: Box::new(vec_body),
+        span: sp.clone(),
+    };
+    let tail_loop = Stmt::For {
+        init: None,
+        cond: cond.cloned().map(Box::new),
+        step: step.cloned().map(Box::new),
+        body: Box::new(body.clone()),
+        span: sp.clone(),
+    };
+    let block = Stmt::Block {
+        b: Block {
+            items: vec![
+                BlockItem::Decl(Decl::Var(decl)),
+                BlockItem::Stmt(vec_loop),
+                BlockItem::Stmt(tail_loop),
+            ],
+            span: sp.clone(),
+        },
+        span: sp,
+    };
+    Some(BlockItem::Stmt(block))
 }
 
 fn try_vectorize_for_stmt(

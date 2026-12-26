@@ -972,6 +972,45 @@ pub(crate) fn compute_block_weights(mir: &MirFunction) -> Vec<f64> {
     weights
 }
 
+/// Blocks that are headers or latches of natural loops discovered by DFS
+/// back edges.  Used as a targeted bonus for loop-carried values: a value
+/// touched on every loop-control edge is far more valuable in a callee-saved
+/// register than its static use count across many mutually exclusive switch
+/// cases suggests, without perturbing the general block layout weights.
+fn loop_control_blocks(mir: &MirFunction) -> Vec<bool> {
+    let n = mir.blocks.len();
+    let mut control = vec![false; n];
+    if n == 0 || (mir.entry as usize) >= n {
+        return control;
+    }
+    let mut color = vec![0u8; n];
+    let mut back_edges: Vec<(u32, u32)> = Vec::new();
+    fn dfs(u: u32, mir: &MirFunction, color: &mut [u8], back_edges: &mut Vec<(u32, u32)>) {
+        color[u as usize] = 1;
+        for v in mir.succs(u) {
+            if (v as usize) >= color.len() {
+                continue;
+            }
+            match color[v as usize] {
+                0 => dfs(v, mir, color, back_edges),
+                1 => back_edges.push((u, v)),
+                _ => {},
+            }
+        }
+        color[u as usize] = 2;
+    }
+    dfs(mir.entry, mir, &mut color, &mut back_edges);
+    for (latch, header) in back_edges {
+        if (header as usize) < n {
+            control[header as usize] = true;
+        }
+        if latch != header && (latch as usize) < n {
+            control[latch as usize] = true;
+        }
+    }
+    control
+}
+
 /// Hotness-based spill-score multiplier.
 ///
 /// `spill_score` is popped smallest-first (spilled first), so hot values get
@@ -998,6 +1037,7 @@ fn hotness_spill_factor(hotness: f64, avg: f64) -> f64 {
 pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult {
     let nblocks = mir.blocks.len();
     let block_weights = compute_block_weights(mir);
+    let control_blocks = loop_control_blocks(mir);
     let nv = mir.vregs.len();
     let mut block_use: Vec<LiveSet> = (0..nblocks).map(|_| LiveSet::new(nv)).collect();
     let mut block_def: Vec<LiveSet> = (0..nblocks).map(|_| LiveSet::new(nv)).collect();
@@ -1193,6 +1233,11 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
     // extra weight, so this identifies values touched by loop control blocks
     // even when their total static use count across huge switch cases is low.
     let mut vreg_max_weight: HashMap<Reg, f64> = HashMap::default();
+    // Weight of touches on natural-loop control blocks (header/latch).  A
+    // separate map lets the callee-saved precolor pass prioritise values
+    // touched on every iteration without changing spill costs or block layout
+    // for unrelated switch-case values.
+    let mut vreg_control_weight: HashMap<Reg, f64> = HashMap::default();
     for bid in (0..nblocks).rev() {
         let bb = &mir.blocks[bid];
         let mut live = live_out[bid].clone();
@@ -1200,6 +1245,7 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         // block; seed the backward walk with them so definitions in the block
         // interfere with values consumed by branch/ret.
         let bw = block_weights[bid];
+        let ctrl = control_blocks[bid];
         visit_term_uses(&bb.term, |u| {
             live.insert(u);
             if matches!(u, Reg::Virt(_)) {
@@ -1207,6 +1253,9 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
                 let e = vreg_max_weight.entry(u).or_insert(0.0);
                 if bw > *e {
                     *e = bw;
+                }
+                if ctrl {
+                    *vreg_control_weight.entry(u).or_insert(0.0) += bw;
                 }
             }
         });
@@ -1225,6 +1274,9 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
                     if bw > *e {
                         *e = bw;
                     }
+                    if ctrl {
+                        *vreg_control_weight.entry(*u).or_insert(0.0) += bw;
+                    }
                 }
                 *spill_cost.entry(*u).or_insert(0.0) += bw;
             }
@@ -1234,6 +1286,9 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
                     let e = vreg_max_weight.entry(*d).or_insert(0.0);
                     if bw > *e {
                         *e = bw;
+                    }
+                    if ctrl {
+                        *vreg_control_weight.entry(*d).or_insert(0.0) += bw;
                     }
                 }
                 *spill_cost.entry(*d).or_insert(0.0) += bw;
@@ -1428,6 +1483,11 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         if w > *e {
             *e = w;
         }
+    }
+    let mut rep_control_weight: HashMap<Reg, f64> = HashMap::default();
+    for (&r, &w) in &vreg_control_weight {
+        let rep = graph.resolve(r);
+        *rep_control_weight.entry(rep).or_insert(0.0) += w;
     }
 
     // Move-related nodes: biased colouring gives them the partner's colour
@@ -1624,12 +1684,24 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
                         .unwrap_or(4.0)
                 });
                 let maxw = rep_max_weight.get(&r).copied().unwrap_or(0.0);
+                let ctrl = rep_control_weight.get(&r).copied().unwrap_or(0.0);
+                static CTRL_MULT: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+                let ctrl_mult = CTRL_MULT
+                    .get_or_init(|| {
+                        std::env::var("DCC_MIR_RA_CTRL_BONUS")
+                            .ok()
+                            .and_then(|v| v.parse::<f64>().ok())
+                    })
+                    .unwrap_or(if nblocks >= 256 { 8.0 } else { 0.0 });
                 // Benefit of having a callee-saved colour = cost of the best
                 // alternative (spill/reload vs save/restore around calls),
                 // plus a bonus for loop-header/latch-carried values whose
                 // static use count across switch cases under-represents their
-                // dynamic dispatch frequency.
-                (spill.min(cross) + maxw * hdr, r)
+                // dynamic dispatch frequency.  The control bonus is reserved
+                // for very large dispatch CFGs: on small functions the regular
+                // hotness/weight model already ranks loop-carried values and
+                // extra churn can evict a hotter field value.
+                (spill.min(cross) + maxw * hdr + ctrl * ctrl_mult, r)
             })
             .collect();
         candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));

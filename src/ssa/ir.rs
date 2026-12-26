@@ -947,7 +947,14 @@ impl Function {
     }
 
     /// 记录一个整型字面量的**原始**类型；同值异型 ⇒ 标为歧义（`None`），不据此推类型。
+    ///
+    /// 指针转换字面量（如 `(void*)0` / `SQLITE_STATIC`）不是整型字面量：若把它的
+    /// `Ptr` 类型记进按**值**索引的这张表，同函数里 `i = 1` 隐式产生的 `Int(0)`
+    /// 会被误判成指针，进而把 `Add(1, 0)` 降成指针缩放 `base + 8`。只接受真整型。
     pub fn note_const_int_ty(&mut self, v: i128, ty: &Type) {
+        if !ty.is_int() {
+            return;
+        }
         use std::collections::hash_map::Entry;
         match self.const_int_tys.entry(v) {
             Entry::Vacant(e) => {
@@ -963,7 +970,11 @@ impl Function {
 
     /// 该整型常量是否有**无歧义**的原始字面量类型。
     pub fn const_int_ty(&self, v: i128) -> Option<Type> {
-        self.const_int_tys.get(&v).cloned().flatten()
+        self.const_int_tys
+            .get(&v)
+            .cloned()
+            .flatten()
+            .filter(|ty| ty.is_int())
     }
 
     pub fn add_block(&mut self, name: String) -> String {

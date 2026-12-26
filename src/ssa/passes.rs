@@ -828,6 +828,237 @@ fn ivop_temp(
     }
 }
 
+/// Strength-reduce loop-body `iv * C` into a loop-carried scaled induction
+/// variable.  Common counted loops (`for (i = 0; i < n; i++) a[i * C]`)
+/// otherwise keep an IMUL inside the loop; the scaled variable advances by
+/// `step * C` each iteration and the initial `init * C` moves to the preheader.
+fn strength_reduce_loop_mul_once(
+    func: &mut Function,
+    used_bases: &mut HashSet<String>,
+    temp_uid: &mut u32,
+) -> bool {
+    use crate::ssa::ir::Phi;
+    fn int_const(o: &Operand) -> Option<i128> {
+        match o {
+            Operand::Int(v) | Operand::IntTy(v, _) => Some(*v),
+            _ => None,
+        }
+    }
+    fn linear_delta(
+        defs: &HashMap<String, InstKind>,
+        name: &str,
+        iv: &str,
+        seen: &mut HashSet<String>,
+        depth: u32,
+    ) -> Option<i128> {
+        if name == iv {
+            return Some(0);
+        }
+        if depth == 0 || !seen.insert(name.to_string()) {
+            return None;
+        }
+        let kind = defs.get(name)?;
+        let res = match kind {
+            InstKind::Bin { op, l, r } => {
+                let (var, c, var_on_lhs) = match (l, r) {
+                    (Operand::Var(v), other) if int_const(other).is_some() => {
+                        (v, int_const(other)?, true)
+                    },
+                    (other, Operand::Var(v)) if int_const(other).is_some() => {
+                        (v, int_const(other)?, false)
+                    },
+                    _ => {
+                        seen.remove(name);
+                        return None;
+                    },
+                };
+                let base = linear_delta(defs, &var.name(), iv, seen, depth - 1)?;
+                match (op, var_on_lhs) {
+                    (BinOp::Add, _) => Some(base + c),
+                    (BinOp::Sub, true) => Some(base - c),
+                    (BinOp::Sub, false) if base == 0 => Some(c),
+                    _ => None,
+                }
+            },
+            InstKind::Cast { e, .. } => {
+                if let Operand::Var(v) = e {
+                    linear_delta(defs, &v.name(), iv, seen, depth - 1)
+                } else {
+                    None
+                }
+            },
+            _ => None,
+        };
+        seen.remove(name);
+        res
+    }
+    let named = local_object_names(func);
+    let doms = crate::ssa::dominators(func);
+    let mut headers: Vec<String> = func.blocks.keys().cloned().collect();
+    headers.sort();
+    for header in headers {
+        let Some((latches, body)) = super::loop_exit::loop_shape(func, &header, &doms) else {
+            continue;
+        };
+        let [latch] = latches.as_slice() else {
+            continue;
+        };
+        let Some(hbb) = func.blocks.get(&header) else {
+            continue;
+        };
+        for phi in hbb.phis.clone() {
+            if phi.incoming.len() != 2 {
+                continue;
+            }
+            let mut outside: Option<(SsaVar, String)> = None;
+            let mut back: Option<(SsaVar, String)> = None;
+            for (v, p) in &phi.incoming {
+                if body.contains(p) {
+                    back = Some((v.clone(), p.clone()));
+                } else {
+                    outside = Some((v.clone(), p.clone()));
+                }
+            }
+            let (Some((init_var, pre)), Some((back_var, back_pred))) = (outside, back) else {
+                continue;
+            };
+            if &back_pred != latch || pre == header || body.contains(&pre) {
+                continue;
+            }
+            let latch_insts = func.blocks.get(latch).map(|b| &b.insts);
+            let Some(latch_insts) = latch_insts else {
+                continue;
+            };
+            let mut defs: HashMap<String, InstKind> = HashMap::default();
+            for inst in latch_insts {
+                if let Some(d) = &inst.dest {
+                    defs.insert(d.name(), inst.kind.clone());
+                }
+            }
+            let mut seen = HashSet::default();
+            let Some(delta) =
+                linear_delta(&defs, &back_var.name(), &phi.dest.name(), &mut seen, 32)
+            else {
+                continue;
+            };
+            if delta == 0 {
+                continue;
+            }
+            // Collect `Mul(iv, C)` / `Mul(C, iv)` in the loop body.
+            let mut body_names: Vec<String> = body.iter().cloned().collect();
+            body_names.sort();
+            let mut groups: Vec<(i128, Vec<(SsaVar, Type, Span)>)> = Vec::new();
+            for bn in &body_names {
+                let Some(bb) = func.blocks.get(bn) else {
+                    continue;
+                };
+                for inst in &bb.insts {
+                    let Some(dest) = &inst.dest else { continue };
+                    if named.contains(&dest.base) {
+                        continue;
+                    }
+                    let c = match &inst.kind {
+                        InstKind::Bin {
+                            op: BinOp::Mul,
+                            l: Operand::Var(v),
+                            r,
+                        } if v.name() == phi.dest.name() => int_const(r),
+                        InstKind::Bin {
+                            op: BinOp::Mul,
+                            r: Operand::Var(v),
+                            l,
+                        } if v.name() == phi.dest.name() => int_const(l),
+                        _ => None,
+                    };
+                    let Some(c) = c else { continue };
+                    if c == 0 || c == 1 {
+                        continue;
+                    }
+                    if let Some(g) = groups.iter_mut().find(|(gc, _)| *gc == c) {
+                        g.1.push((dest.clone(), dest.ty.clone(), inst.span.clone()));
+                    } else {
+                        groups.push((c, vec![(dest.clone(), dest.ty.clone(), inst.span.clone())]));
+                    }
+                }
+            }
+            if groups.is_empty() {
+                continue;
+            }
+            groups.sort_by_key(|(c, _)| *c);
+            let mut rename_map: HashMap<String, SsaVar> = HashMap::default();
+            let mut dead_muls: HashSet<String> = HashSet::default();
+            for (c, muls) in groups {
+                let (_, ty, span) = muls[0].clone();
+                let scaled_phi = ivop_temp(used_bases, temp_uid, &ty, &span);
+                let scaled_init = ivop_temp(used_bases, temp_uid, &ty, &span);
+                let scaled_next = ivop_temp(used_bases, temp_uid, &ty, &span);
+                let init_inst = Inst {
+                    dest: Some(scaled_init.clone()),
+                    kind: InstKind::Bin {
+                        op: BinOp::Mul,
+                        l: Operand::Var(init_var.clone()),
+                        r: Operand::Int(c),
+                    },
+                    span: span.clone(),
+                };
+                let step = delta.checked_mul(c).unwrap_or(0);
+                let step_inst = Inst {
+                    dest: Some(scaled_next.clone()),
+                    kind: InstKind::Bin {
+                        op: if step >= 0 { BinOp::Add } else { BinOp::Sub },
+                        l: Operand::Var(scaled_phi.clone()),
+                        r: Operand::Int(step.abs()),
+                    },
+                    span: span.clone(),
+                };
+                if step == 0 {
+                    continue;
+                }
+                // The rebuilt AST expresses a loop-carried phi as a mutable local
+                // with the phi destination's base name.  Register the synthetic phi
+                // base as a named local so SSA->AST rebuild declares it; otherwise
+                // the rebuilt AST writes/reads it as an undeclared global symbol.
+                func.original_locals.insert(scaled_phi.base.clone());
+                func.local_types.insert(scaled_phi.base.clone(), ty.clone());
+                let Some(pre_bb) = func.blocks.get_mut(&pre) else {
+                    continue;
+                };
+                pre_bb.insts.push(init_inst);
+                let Some(latch_bb) = func.blocks.get_mut(latch) else {
+                    continue;
+                };
+                latch_bb.insts.push(step_inst);
+                let Some(hbb) = func.blocks.get_mut(&header) else {
+                    continue;
+                };
+                hbb.phis.push(Phi {
+                    dest: scaled_phi.clone(),
+                    incoming: vec![(scaled_init, pre.clone()), (scaled_next, latch.clone())],
+                });
+                for (dest, _, _) in muls {
+                    rename_map.insert(dest.name(), scaled_phi.clone());
+                    dead_muls.insert(dest.name());
+                }
+            }
+            if rename_map.is_empty() {
+                continue;
+            }
+            rename_uses(func, &rename_map);
+            for bn in &body_names {
+                if let Some(bb) = func.blocks.get_mut(bn) {
+                    bb.insts.retain(|i| {
+                        !i.dest
+                            .as_ref()
+                            .is_some_and(|d| dead_muls.contains(&d.name()))
+                    });
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
 pub fn ivop(func: &mut Function) -> bool {
     fn int_bits(ty: &Type) -> Option<u32> {
         match ty {
@@ -838,11 +1069,11 @@ pub fn ivop(func: &mut Function) -> bool {
             _ => None,
         }
     }
-    let ivs = find_induction_vars(func);
-    if ivs.is_empty() {
-        return false;
-    }
     let mut used_bases: HashSet<String> = HashSet::default();
+    used_bases.extend(func.original_locals.iter().cloned());
+    used_bases.extend(func.local_types.keys().cloned());
+    used_bases.extend(func.params.iter().map(|p| p.base.clone()));
+    used_bases.extend(func.globals.keys().cloned());
     for (name, b) in &func.blocks {
         used_bases.insert(name.clone());
         for phi in &b.phis {
@@ -856,6 +1087,16 @@ pub fn ivop(func: &mut Function) -> bool {
     }
     let mut temp_uid: u32 = 0;
     let mut changed = false;
+    for _ in 0..8 {
+        if !strength_reduce_loop_mul_once(func, &mut used_bases, &mut temp_uid) {
+            break;
+        }
+        changed = true;
+    }
+    let ivs = find_induction_vars(func);
+    if ivs.is_empty() {
+        return changed;
+    }
     for b in func.blocks.values_mut() {
         if b.insts.is_empty() {
             continue;
@@ -12867,9 +13108,11 @@ void cast_ge_reachable(unsigned int s)
         // 三处都只读、不生产 `IntTy`，仍走 `int_operand_val` 同一座读者。
         // 53：`ivop` 的 `Mul(iv, C)` 两形同读（左/右操作数各一枚模式）也是只读，
         // 常量实参分解不生产新的 `IntTy`。
+        // 54：`strength_reduce_loop_mul_once::int_const` 的只读常量读取
+        // （`Int | IntTy` 两形同读），同样不生产新的 `IntTy`。
         assert_eq!(
             code_only.matches("Operand::IntTy(").count(),
-            53,
+            54,
             "带类型那形的出现次数变了 ⇒ 逐枚点名重核（不留没量到的读者）"
         );
         // 分裂拼接：这一枚针自己就带着被寻的那串字面，写成一句会自我命中（🟢 `D966` 那轮的课）

@@ -712,6 +712,36 @@ impl<'a> Lowerer<'a> {
             return;
         }
         let mut off = 0i64;
+        // 16-byte chunks use one unaligned SSE move pair instead of two GP
+        // 64-bit load/store pairs.  movdqu has no alignment requirement, so
+        // this is safe for arbitrary aggregate alignment.
+        while off + 16 <= size {
+            let tmp = self.tmp_reg(RegClass::Xmm, 16);
+            self.emit(
+                MirInstKind::Load {
+                    dst: tmp,
+                    base: src_base,
+                    index: None,
+                    disp: src_disp + off,
+                    width: 16,
+                    signed: false,
+                    volatile,
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Store {
+                    base: dst_base,
+                    index: None,
+                    disp: dst_disp + off,
+                    src: Value::Reg(tmp),
+                    width: 16,
+                    volatile,
+                },
+                span,
+            );
+            off += 16;
+        }
         for (w, _) in [(8i64, ()), (4, ()), (2, ()), (1, ())] {
             while off + w <= size {
                 let tmp = self.tmp_reg(RegClass::Gp, w as u8);
@@ -991,13 +1021,7 @@ impl<'a> Lowerer<'a> {
             },
             Operand::Int(v) => {
                 let sc = expected
-                    .or_else(|| {
-                        self.ssa
-                            .const_int_tys
-                            .get(v)
-                            .and_then(|o| o.as_ref())
-                            .and_then(scalar_of)
-                    })
+                    .or_else(|| self.ssa.const_int_ty(*v).and_then(|t| scalar_of(&t)))
                     .unwrap_or(Scalar {
                         is_bool: false,
                         is_float: false,
@@ -2558,12 +2582,7 @@ impl<'a> Lowerer<'a> {
 
     fn operand_type_hint(&self, op: &Operand) -> Option<Type> {
         match op {
-            Operand::Int(v) => self
-                .ssa
-                .const_int_tys
-                .get(v)
-                .and_then(|o| o.clone())
-                .or_else(|| operand_type(op)),
+            Operand::Int(v) => self.ssa.const_int_ty(*v).or_else(|| operand_type(op)),
             _ => operand_type(op),
         }
     }
@@ -11816,6 +11835,95 @@ impl<'a> Lowerer<'a> {
             None
         };
         let dst_addr = self.aggregate_dest_addr(dest, &dest.ty, span)?;
+        // 16-byte vector fast path: load both vector operands into XMM and
+        // emit one packed SSE2 ALU instruction instead of scalarising lane by
+        // lane.  Unsupported element/op combinations fall through to the
+        // existing scalar path.
+        let elem_sc = scalar_of(&elem_ty)?;
+        if !is_128_ty(&elem_ty)
+            && elem_sc.width <= 8
+            && elem_ty.size() * count == 16
+            && l_vec
+            && r_vec
+        {
+            let packed = if elem_sc.is_float {
+                match (elem_sc.width, op) {
+                    (4, BinOp::Add) => Some(FloatAluOp::AddPs),
+                    (4, BinOp::Sub) => Some(FloatAluOp::SubPs),
+                    (4, BinOp::Mul) => Some(FloatAluOp::MulPs),
+                    (4, BinOp::Div) => Some(FloatAluOp::DivPs),
+                    (8, BinOp::Add) => Some(FloatAluOp::AddPd),
+                    (8, BinOp::Sub) => Some(FloatAluOp::SubPd),
+                    (8, BinOp::Mul) => Some(FloatAluOp::MulPd),
+                    (8, BinOp::Div) => Some(FloatAluOp::DivPd),
+                    _ => None,
+                }
+            } else {
+                match (elem_sc.width, op) {
+                    (1, BinOp::Add) => Some(FloatAluOp::PaddB),
+                    (1, BinOp::Sub) => Some(FloatAluOp::PsubB),
+                    (2, BinOp::Add) => Some(FloatAluOp::PaddW),
+                    (2, BinOp::Sub) => Some(FloatAluOp::PsubW),
+                    (4, BinOp::Add) => Some(FloatAluOp::PaddD),
+                    (4, BinOp::Sub) => Some(FloatAluOp::PsubD),
+                    (8, BinOp::Add) => Some(FloatAluOp::PaddQ),
+                    (8, BinOp::Sub) => Some(FloatAluOp::PsubQ),
+                    (_, BinOp::And) => Some(FloatAluOp::Pand),
+                    (_, BinOp::Or) => Some(FloatAluOp::Por),
+                    (_, BinOp::Xor) => Some(FloatAluOp::Pxor),
+                    _ => None,
+                }
+            };
+            if let (Some(pop), Some(la), Some(ra)) = (packed, laddr, raddr) {
+                let lv = self.tmp_reg(RegClass::Xmm, 16);
+                let rv = self.tmp_reg(RegClass::Xmm, 16);
+                self.emit(
+                    MirInstKind::Load {
+                        dst: lv,
+                        base: la,
+                        index: None,
+                        disp: 0,
+                        width: 16,
+                        signed: false,
+                        volatile: false,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Load {
+                        dst: rv,
+                        base: ra,
+                        index: None,
+                        disp: 0,
+                        width: 16,
+                        signed: false,
+                        volatile: false,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::FloatAlu {
+                        op: pop,
+                        dst: lv,
+                        src: rv,
+                        width: 16,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Store {
+                        base: dst_addr,
+                        index: None,
+                        disp: 0,
+                        src: Value::Reg(lv),
+                        width: 16,
+                        volatile: false,
+                    },
+                    span,
+                );
+                return Some(());
+            }
+        }
         if is_128_ty(&elem_ty) {
             let lp = if l_vec {
                 None

@@ -377,6 +377,26 @@ pub enum FloatAluOp {
     Sqrt,
     Min,
     Max,
+    // Packed SSE2 vector operations (128-bit XMM operands).
+    PaddB,
+    PaddW,
+    PaddD,
+    PaddQ,
+    PsubB,
+    PsubW,
+    PsubD,
+    PsubQ,
+    Pand,
+    Por,
+    Pxor,
+    AddPs,
+    SubPs,
+    MulPs,
+    DivPs,
+    AddPd,
+    SubPd,
+    MulPd,
+    DivPd,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

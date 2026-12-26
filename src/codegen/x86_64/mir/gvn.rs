@@ -625,6 +625,25 @@ fn float_alu_tag(op: FloatAluOp) -> u8 {
         FloatAluOp::Sqrt => 6,
         FloatAluOp::Min => 7,
         FloatAluOp::Max => 8,
+        FloatAluOp::PaddB => 9,
+        FloatAluOp::PaddW => 10,
+        FloatAluOp::PaddD => 11,
+        FloatAluOp::PaddQ => 12,
+        FloatAluOp::PsubB => 13,
+        FloatAluOp::PsubW => 14,
+        FloatAluOp::PsubD => 15,
+        FloatAluOp::PsubQ => 16,
+        FloatAluOp::Pand => 17,
+        FloatAluOp::Por => 18,
+        FloatAluOp::Pxor => 19,
+        FloatAluOp::AddPs => 20,
+        FloatAluOp::SubPs => 21,
+        FloatAluOp::MulPs => 22,
+        FloatAluOp::DivPs => 23,
+        FloatAluOp::AddPd => 24,
+        FloatAluOp::SubPd => 25,
+        FloatAluOp::MulPd => 26,
+        FloatAluOp::DivPd => 27,
     }
 }
 
@@ -2910,10 +2929,27 @@ fn mem_store_invalidate(
     index: Option<(Reg, u8)>,
     disp: i64,
     width: u8,
+    frame_slots: &HashMap<Reg, u32>,
 ) {
+    let store_slot = if index.is_none() {
+        frame_slots.get(&base).copied()
+    } else {
+        None
+    };
     let mut different_location = false;
     for k in state.keys() {
-        if k.base != base || k.index != index {
+        if k.base == base && k.index == index {
+            continue;
+        }
+        // Two distinct non-escaping local stack slots are independent
+        // objects: a store to one must not invalidate a forwarded load from
+        // another (field-disjoint forwarding across SROA frame slots).
+        let key_slot = if store_slot.is_some() && k.index.is_none() {
+            frame_slots.get(&k.base).copied()
+        } else {
+            None
+        };
+        if !(store_slot.is_some() && key_slot.is_some() && store_slot != key_slot) {
             different_location = true;
             break;
         }
@@ -2925,6 +2961,9 @@ fn mem_store_invalidate(
     let lo = disp;
     let hi = disp + width as i64;
     state.retain(|k, _| {
+        if k.base != base || k.index != index {
+            return true;
+        }
         let klo = k.disp;
         let khi = k.disp + k.width as i64;
         !(klo < hi && lo < khi)
@@ -3019,6 +3058,7 @@ fn mem_step(
     kind: &MirInstKind,
     state: &mut MemState,
     no_write_calls: &crate::common::fast_hash::FastSet<String>,
+    frame_slots: &HashMap<Reg, u32>,
 ) {
     use MirInstKind::*;
     match kind {
@@ -3066,11 +3106,11 @@ fn mem_step(
                 state.clear();
                 return;
             }
-            mem_store_invalidate(state, *base, *index, *disp, *width);
+            mem_store_invalidate(state, *base, *index, *disp, *width, frame_slots);
             mem_insert_store_facts(vmeta, state, *base, *index, *disp, *width, src);
         },
         MemAlu { mem, .. } => {
-            mem_store_invalidate(state, mem.base, mem.index, mem.disp, mem.width);
+            mem_store_invalidate(state, mem.base, mem.index, mem.disp, mem.width, frame_slots);
         },
         Call { .. }
         | CallRaw { .. }
@@ -3117,6 +3157,33 @@ fn forward_memory_ops(mir: &mut MirFunction) -> bool {
         return false;
     }
     let vmeta: Vec<(RegClass, u8)> = mir.vregs.iter().map(|i| (i.class, i.width)).collect();
+    // Single-definition FrameAddr virtual registers identify independent
+    // local stack slots.  Two different slots cannot alias even though their
+    // register bases differ, so field-disjoint stores stay independent.
+    let mut frame_slots: HashMap<Reg, u32> = HashMap::default();
+    let mut multi_def: HashSet<Reg> = HashSet::default();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            let (_u, defs) = inst_uses_defs_raw(inst);
+            for d in defs {
+                if let MirInstKind::FrameAddr { slot, .. } = &inst.kind {
+                    if matches!(d, Reg::Virt(_))
+                        && !multi_def.contains(&d)
+                        && !frame_slots.contains_key(&d)
+                    {
+                        frame_slots.insert(d, *slot);
+                    } else {
+                        multi_def.insert(d);
+                        frame_slots.remove(&d);
+                    }
+                } else if frame_slots.contains_key(&d) || multi_def.contains(&d) {
+                    multi_def.insert(d);
+                    frame_slots.remove(&d);
+                }
+            }
+        }
+    }
+    frame_slots.retain(|r, _| !multi_def.contains(r));
     let mut block_in: Vec<Option<MemState>> = vec![None; nblocks];
     if (mir.entry as usize) < nblocks {
         block_in[mir.entry as usize] = Some(MemState::default());
@@ -3130,7 +3197,7 @@ fn forward_memory_ops(mir: &mut MirFunction) -> bool {
             };
             let mut out = entry;
             for inst in &mir.blocks[bid].insts {
-                mem_step(&vmeta, &inst.kind, &mut out, &mir.no_write_calls);
+                mem_step(&vmeta, &inst.kind, &mut out, &mir.no_write_calls, &frame_slots);
             }
             for succ in mir.succs(bid as u32) {
                 let si = succ as usize;
@@ -3205,7 +3272,7 @@ fn forward_memory_ops(mir: &mut MirFunction) -> bool {
                     }
                 }
             }
-            mem_step(&vmeta, &orig, &mut state, &mir.no_write_calls);
+            mem_step(&vmeta, &orig, &mut state, &mir.no_write_calls, &frame_slots);
         }
     }
     changed

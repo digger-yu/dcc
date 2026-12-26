@@ -1,25 +1,20 @@
 ld_identity:
 sub $0x18,%rsp
-lea (%rsp),%rcx
-mov 0x20(%rsp),%rax
-mov %rax,(%rcx)
-mov 0x28(%rsp),%rax
-mov %rax,0x8(%rcx)
-fldt (%rcx)
+lea (%rsp),%rax
+movdqu 0x20(%rsp),%xmm0
+movdqu %xmm0,(%rax)
+fldt (%rax)
 add $0x18,%rsp
 ret
+<nop padding>
 ld_add:
 sub $0x38,%rsp
 lea 0x20(%rsp),%rdx
-mov 0x40(%rsp),%rax
-mov %rax,(%rdx)
-mov 0x48(%rsp),%rax
-mov %rax,0x8(%rdx)
+movdqu 0x40(%rsp),%xmm0
+movdqu %xmm0,(%rdx)
 lea 0x10(%rsp),%rcx
-mov 0x50(%rsp),%rax
-mov %rax,(%rcx)
-mov 0x58(%rsp),%rax
-mov %rax,0x8(%rcx)
+movdqu 0x50(%rsp),%xmm0
+movdqu %xmm0,(%rcx)
 lea (%rsp),%rax
 fldt (%rdx)
 fldt (%rcx)
@@ -32,15 +27,11 @@ ret
 ld_mul:
 sub $0x38,%rsp
 lea 0x20(%rsp),%rdx
-mov 0x40(%rsp),%rax
-mov %rax,(%rdx)
-mov 0x48(%rsp),%rax
-mov %rax,0x8(%rdx)
+movdqu 0x40(%rsp),%xmm0
+movdqu %xmm0,(%rdx)
 lea 0x10(%rsp),%rcx
-mov 0x50(%rsp),%rax
-mov %rax,(%rcx)
-mov 0x58(%rsp),%rax
-mov %rax,0x8(%rcx)
+movdqu 0x50(%rsp),%xmm0
+movdqu %xmm0,(%rcx)
 lea (%rsp),%rax
 fldt (%rdx)
 fldt (%rcx)

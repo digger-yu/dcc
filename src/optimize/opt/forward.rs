@@ -3606,6 +3606,24 @@ fn body_has_undefined_direct_call(body: &Block, funcs: &InlineTable) -> bool {
         .any(|name| !name.starts_with("__builtin_") && funcs.get(name).is_none())
 }
 
+/// Count call expressions in a body (recursively through nested statements).
+/// Used as an O3 code-growth guard: splicing a call-heavy cold/error helper
+/// such as `print_usage` into several call sites bloats the caller and pushes
+/// hot loops out of I-cache without buying runtime.
+fn body_call_count(body: &Block) -> usize {
+    let mut n = 0usize;
+    for item in &body.items {
+        if let BlockItem::Stmt(s) = item {
+            walk_stmt_ref(s, &mut |e| {
+                if matches!(e, Expr::Call { .. }) {
+                    n += 1;
+                }
+            });
+        }
+    }
+    n
+}
+
 pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
     use gates::*;
     let f = req.callee;
@@ -3885,6 +3903,13 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
             "cost {cost} > {limit}（{} 个调用点）",
             req.call_sites
         ));
+    }
+    if g.has(COST)
+        && !forced
+        && body.is_some_and(|b| body_call_count(b) > 6)
+        && req.position != InlinePos::Expr
+    {
+        return InlineVerdict::Reject("call-heavy body at statement position");
     }
     if g.has(NEEDS_RV_VOID) && req.dest == DestShape::NeedsRv && matches!(f.ret_ty, Type::Void) {
         return InlineVerdict::Reject("需要结果临时量却返 void");
