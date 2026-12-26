@@ -1233,6 +1233,7 @@ pub(crate) fn select(mir: &mut MirFunction, _frame_pointer: bool, preserve_debug
     timed_pass!("lower_calls", lower_calls(mir));
     timed_pass!("select_instructions", select_instructions(mir));
     timed_pass!("promote_locals", promote_stack_locals(mir, preserve_debug));
+    timed_pass!("frame_memory", optimize_frame_memory(mir, preserve_debug));
     timed_pass!("cleanup_pre_gvn", cleanup_machine(mir));
     let gvn_changed = timed_pass!("gvn", gvn::optimize(mir));
     let licm_changed = timed_pass!("licm", licm::optimize(mir));
@@ -1417,6 +1418,445 @@ fn fold_mov_lea_pairs(mir: &mut MirFunction) {
         insts.retain(|i| !matches!(i.kind, MirInstKind::Nop));
         bb.insts = insts;
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum MemSlotKey {
+    Frame { slot: u32, off: i64 },
+    Ptr { base: Reg, disp: i64 },
+}
+
+#[derive(Clone, Copy)]
+struct CachedMem {
+    key: MemSlotKey,
+    width: u8,
+    src: Reg,
+}
+
+/// Collect the single-definition FrameAddr-derived address registers and the
+/// stack slots whose addresses never escape.  Only those slots are eligible
+/// for local store-to-load forwarding and dead-store removal.
+fn collect_frame_addr_info(
+    mir: &MirFunction,
+    preserve_debug: bool,
+) -> (HashMap<Reg, (u32, i64)>, HashSet<u32>) {
+    let mut def_count: HashMap<Reg, usize> = HashMap::default();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            let (_, defs) = super::regalloc::inst_uses_defs_raw(inst);
+            for d in defs.iter() {
+                if matches!(d, Reg::Virt(_)) {
+                    *def_count.entry(*d).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let mut debug_slots: HashSet<u32> = HashSet::default();
+    if preserve_debug {
+        for &(_, _, slot) in &mir.debug_slots {
+            debug_slots.insert(slot);
+        }
+    }
+    let mut slots_all: HashSet<u32> = HashSet::default();
+    let mut unsafe_slots: HashSet<u32> = HashSet::default();
+    let mut addr_of: HashMap<Reg, (u32, i64)> = HashMap::default();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            if let MirInstKind::FrameAddr {
+                dst: Reg::Virt(_),
+                slot,
+                addend,
+            } = &inst.kind
+            {
+                slots_all.insert(*slot);
+                let slot_ok = mir
+                    .stack_slots
+                    .get(*slot as usize)
+                    .is_some_and(|s| s.kind == StackObjectKind::Local)
+                    && !debug_slots.contains(slot)
+                    && def_count
+                        .get(&Reg::Virt(match &inst.kind {
+                            MirInstKind::FrameAddr {
+                                dst: Reg::Virt(v), ..
+                            } => *v,
+                            _ => unreachable!(),
+                        }))
+                        .copied()
+                        .unwrap_or(0)
+                        == 1;
+                if !slot_ok {
+                    unsafe_slots.insert(*slot);
+                    continue;
+                }
+                let dst = match &inst.kind {
+                    MirInstKind::FrameAddr { dst, .. } => *dst,
+                    _ => unreachable!(),
+                };
+                addr_of.insert(dst, (*slot, *addend));
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for bb in &mir.blocks {
+            for inst in &bb.insts {
+                match &inst.kind {
+                    MirInstKind::Mov {
+                        dst: Reg::Virt(d),
+                        src: Value::Reg(Reg::Virt(s)),
+                        width: 8,
+                    } if !addr_of.contains_key(&Reg::Virt(*d))
+                        && def_count.get(&Reg::Virt(*d)).copied() == Some(1) =>
+                    {
+                        if let Some(&(slot, off)) = addr_of.get(&Reg::Virt(*s)) {
+                            addr_of.insert(Reg::Virt(*d), (slot, off));
+                            changed = true;
+                        }
+                    },
+                    MirInstKind::Lea {
+                        dst: Reg::Virt(d),
+                        base: Reg::Virt(b),
+                        index: None,
+                        disp,
+                        width: 8,
+                    } if !addr_of.contains_key(&Reg::Virt(*d))
+                        && def_count.get(&Reg::Virt(*d)).copied() == Some(1) =>
+                    {
+                        if let Some(&(slot, off)) = addr_of.get(&Reg::Virt(*b)) {
+                            addr_of.insert(Reg::Virt(*d), (slot, off + *disp));
+                            changed = true;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Check every use of an address register: it must be a direct base of a
+    // non-volatile Load/Store (no index, not the stored value) or an address
+    // propagation instruction that kept the derived register in `addr_of`.
+    // Instructions that reference a slot id directly (atomics, inline asm,
+    // spills) bypass FrameAddr completely and therefore disable the slot.
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            match &inst.kind {
+                MirInstKind::AtomicRmw {
+                    addr_slot,
+                    rhs_slot,
+                    ..
+                } => {
+                    unsafe_slots.insert(*addr_slot);
+                    unsafe_slots.insert(*rhs_slot);
+                },
+                MirInstKind::AtomicCas {
+                    addr_slot,
+                    expected_slot,
+                    desired_slot,
+                    ..
+                } => {
+                    unsafe_slots.insert(*addr_slot);
+                    unsafe_slots.insert(*expected_slot);
+                    unsafe_slots.insert(*desired_slot);
+                },
+                MirInstKind::InlineAsm(ia) => {
+                    for op in ia.outputs.iter().chain(ia.inputs.iter()) {
+                        unsafe_slots.insert(op.slot);
+                        if let Some(s) = op.init_slot {
+                            unsafe_slots.insert(s);
+                        }
+                        if let Some(s) = op.init_addr_slot {
+                            unsafe_slots.insert(s);
+                        }
+                    }
+                },
+                MirInstKind::SpillLoad { slot, .. } | MirInstKind::SpillStore { slot, .. } => {
+                    unsafe_slots.insert(*slot);
+                },
+                _ => {},
+            }
+            let (uses, _) = super::regalloc::inst_uses_defs_raw(inst);
+            for u in uses.iter() {
+                let Some(&(slot, _)) = addr_of.get(u) else {
+                    continue;
+                };
+                let legal = match &inst.kind {
+                    MirInstKind::Load {
+                        base,
+                        index,
+                        volatile: false,
+                        ..
+                    } => *base == *u && index.is_none(),
+                    MirInstKind::Store {
+                        base,
+                        index,
+                        src,
+                        volatile: false,
+                        ..
+                    } => {
+                        *base == *u && index.is_none() && !matches!(src, Value::Reg(r) if *r == *u)
+                    },
+                    MirInstKind::Mov {
+                        dst,
+                        src: Value::Reg(s),
+                        width: 8,
+                    } => *s == *u && addr_of.contains_key(dst),
+                    MirInstKind::Lea {
+                        dst,
+                        base,
+                        index: None,
+                        width: 8,
+                        ..
+                    } => *base == *u && addr_of.contains_key(dst),
+                    _ => false,
+                };
+                if !legal {
+                    unsafe_slots.insert(slot);
+                }
+            }
+        }
+        super::regalloc::visit_term_uses(&bb.term, |u| {
+            if let Some(&(slot, _)) = addr_of.get(&u) {
+                unsafe_slots.insert(slot);
+            }
+        });
+    }
+    for slot in &unsafe_slots {
+        slots_all.remove(slot);
+    }
+    (addr_of, slots_all)
+}
+
+fn canonical_mem_key(
+    base: Reg,
+    index: Option<(Reg, u8)>,
+    disp: i64,
+    addr_of: &HashMap<Reg, (u32, i64)>,
+    safe_slots: &HashSet<u32>,
+) -> Option<MemSlotKey> {
+    if index.is_some() {
+        return None;
+    }
+    if let Some(&(slot, addend)) = addr_of.get(&base) {
+        if safe_slots.contains(&slot) {
+            return Some(MemSlotKey::Frame {
+                slot,
+                off: addend + disp,
+            });
+        }
+        return None;
+    }
+    match base {
+        Reg::Virt(_) => Some(MemSlotKey::Ptr { base, disp }),
+        _ => None,
+    }
+}
+
+fn forward_memory_loads(mir: &mut MirFunction, preserve_debug: bool) -> bool {
+    let (addr_of, safe_slots) = collect_frame_addr_info(mir, preserve_debug);
+    let vreg_meta: Vec<(RegClass, u8)> = mir.vregs.iter().map(|v| (v.class, v.width)).collect();
+    let mut changed = false;
+    for bb in &mut mir.blocks {
+        let mut cache: HashMap<MemSlotKey, CachedMem> = HashMap::default();
+        for idx in 0..bb.insts.len() {
+            // 1) Store-to-load forwarding for an exact matching memory key.
+            let mut replacement: Option<(Reg, Reg, u8)> = None;
+            if let MirInstKind::Load {
+                dst,
+                base,
+                index,
+                disp,
+                width,
+                volatile: false,
+                ..
+            } = &bb.insts[idx].kind
+            {
+                if let Some(key) = canonical_mem_key(*base, *index, *disp, &addr_of, &safe_slots) {
+                    if let Some(entry) = cache.get(&key).copied() {
+                        if entry.width == *width {
+                            let dm = match dst {
+                                Reg::Virt(v) => vreg_meta.get(*v as usize).copied(),
+                                _ => None,
+                            };
+                            let sm = match entry.src {
+                                Reg::Virt(v) => vreg_meta.get(v as usize).copied(),
+                                _ => None,
+                            };
+                            if let (Some((dc, dw)), Some((sc, sw))) = (dm, sm) {
+                                let ok = dc == sc
+                                    && match *width {
+                                        16 => dc == RegClass::Xmm && dw >= 16 && sw >= 16,
+                                        8 => dw >= 8 && sw >= 8,
+                                        _ => false,
+                                    };
+                                if ok {
+                                    replacement = Some((*dst, entry.src, *width));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((dst, src, width)) = replacement {
+                if dst == src {
+                    bb.insts[idx].kind = MirInstKind::Nop;
+                } else {
+                    bb.insts[idx].kind = MirInstKind::Mov {
+                        dst,
+                        src: Value::Reg(src),
+                        width,
+                    };
+                    bb.insts[idx].remat = None;
+                    bb.insts[idx].phi_copy = false;
+                    bb.insts[idx].branch_only = false;
+                }
+                changed = true;
+            }
+            // 2) Maintain the block-local store cache.
+            if matches!(bb.insts[idx].kind, MirInstKind::Store { .. }) {
+                let (volatile, key, src_virt, width, base, index) = match &bb.insts[idx].kind {
+                    MirInstKind::Store {
+                        base,
+                        index,
+                        disp,
+                        src,
+                        width,
+                        volatile,
+                    } => (
+                        *volatile,
+                        canonical_mem_key(*base, *index, *disp, &addr_of, &safe_slots),
+                        match src {
+                            Value::Reg(Reg::Virt(v)) => Some(Reg::Virt(*v)),
+                            _ => None,
+                        },
+                        *width,
+                        *base,
+                        *index,
+                    ),
+                    _ => (false, None, None, 0, Reg::Virt(0), None),
+                };
+                if volatile {
+                    cache.clear();
+                } else if let Some(key) = key {
+                    match key {
+                        MemSlotKey::Frame { slot, .. } => {
+                            cache.retain(|k, _| {
+                                !matches!(k, MemSlotKey::Frame { slot: s, .. } if *s == slot)
+                            });
+                            if matches!(width, 8 | 16) {
+                                if let Some(src) = src_virt {
+                                    cache.insert(key, CachedMem { key, width, src });
+                                }
+                            }
+                        },
+                        MemSlotKey::Ptr { .. } => {
+                            cache.retain(|k, _| matches!(k, MemSlotKey::Frame { .. }));
+                            if matches!(width, 8 | 16) {
+                                if let Some(src) = src_virt {
+                                    cache.insert(key, CachedMem { key, width, src });
+                                }
+                            }
+                        },
+                    }
+                } else if index.is_some() || addr_of.contains_key(&base) {
+                    cache.clear();
+                } else {
+                    cache.retain(|k, _| matches!(k, MemSlotKey::Frame { .. }));
+                }
+                continue;
+            }
+            // 3) Calls, atomics, asm, fused memory RMW and barriers invalidate
+            // all cached memory facts.  (Frame slots are non-escaping, but
+            // clearing everything keeps this pass trivially conservative.)
+            let fe = bb.insts[idx].kind.flag_effect();
+            if fe.writes_memory || fe.memory_barrier {
+                cache.clear();
+            }
+            let (_, defs) = super::regalloc::inst_uses_defs_raw(&bb.insts[idx]);
+            if !defs.is_empty() {
+                for d in defs.iter() {
+                    if d.virt().is_none() {
+                        continue;
+                    }
+                    let d = *d;
+                    cache.retain(|k, e| {
+                        if e.src == d {
+                            return false;
+                        }
+                        if let MemSlotKey::Ptr { base, .. } = k {
+                            if *base == d {
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn remove_dead_frame_slot_stores(mir: &mut MirFunction, preserve_debug: bool) -> bool {
+    let (addr_of, safe_slots) = collect_frame_addr_info(mir, preserve_debug);
+    if safe_slots.is_empty() {
+        return false;
+    }
+    let mut loads: HashMap<u32, usize> = HashMap::default();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            if let MirInstKind::Load {
+                base, index: None, ..
+            } = &inst.kind
+            {
+                if let Some(&(slot, _)) = addr_of.get(base) {
+                    if safe_slots.contains(&slot) {
+                        *loads.entry(slot).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+    let dead: HashSet<u32> = safe_slots
+        .iter()
+        .copied()
+        .filter(|s| loads.get(s).copied().unwrap_or(0) == 0)
+        .collect();
+    if dead.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for bb in &mut mir.blocks {
+        for inst in &mut bb.insts {
+            if let MirInstKind::Store {
+                base,
+                index: None,
+                volatile: false,
+                ..
+            } = &inst.kind
+            {
+                if let Some(&(slot, _)) = addr_of.get(base) {
+                    if dead.contains(&slot) {
+                        inst.kind = MirInstKind::Nop;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn optimize_frame_memory(mir: &mut MirFunction, preserve_debug: bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DCC_MIR_MEM_FWD").as_deref() != Ok("0")) {
+        return false;
+    }
+    let a = forward_memory_loads(mir, preserve_debug);
+    let b = remove_dead_frame_slot_stores(mir, preserve_debug);
+    a || b
 }
 
 fn cleanup_machine(mir: &mut MirFunction) {
@@ -2312,6 +2752,7 @@ fn fuse_memory_ops(mir: &mut MirFunction) {
                                     tail_call: false,
                                     branch_only: false,
                                     keep_diamond: false,
+                                    phi_copy: false,
                                     flags: Default::default(),
                                 });
                             }
@@ -5916,5 +6357,222 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn forwards_16byte_frame_store_load_and_drops_dead_store() {
+        let mut f = MirFunction::new("t".to_string(), Type::Void, Vec::new(), false);
+        let slot = f.new_stack_slot(16, 16, Some("vec_tmp".into()));
+        let a = f.new_vreg(RegClass::Gp, 8, None);
+        let b = f.new_vreg(RegClass::Gp, 8, None);
+        let v0 = f.new_vreg(RegClass::Xmm, 16, None);
+        let v1 = f.new_vreg(RegClass::Xmm, 16, None);
+        let mut bb = MirBlock::new(0, "entry".into(), ".L0".into());
+        bb.insts = vec![
+            MirInst::new(
+                MirInstKind::FrameAddr {
+                    dst: a,
+                    slot,
+                    addend: 0,
+                },
+                sp(),
+            ),
+            MirInst::new(
+                MirInstKind::Store {
+                    base: a,
+                    index: None,
+                    disp: 0,
+                    src: Value::Reg(v0),
+                    width: 16,
+                    volatile: false,
+                },
+                sp(),
+            ),
+            MirInst::new(
+                MirInstKind::FrameAddr {
+                    dst: b,
+                    slot,
+                    addend: 0,
+                },
+                sp(),
+            ),
+            MirInst::new(
+                MirInstKind::Load {
+                    dst: v1,
+                    base: b,
+                    index: None,
+                    disp: 0,
+                    width: 16,
+                    signed: false,
+                    volatile: false,
+                },
+                sp(),
+            ),
+        ];
+        bb.term = MirTerm::Ret {
+            val: Some(Value::Reg(v1)),
+            ret_ty: Type::Void,
+        };
+        f.blocks = vec![bb];
+        f.entry = 0;
+        assert!(optimize_frame_memory(&mut f, false));
+        let insts = &f.blocks[0].insts;
+        assert!(
+            insts.iter().any(|i| matches!(
+                i.kind,
+                MirInstKind::Mov {
+                    dst,
+                    src: Value::Reg(s),
+                    width: 16
+                } if dst == v1 && s == v0
+            )),
+            "expected forwarded 16-byte mov: {insts:?}"
+        );
+        assert!(
+            !insts
+                .iter()
+                .any(|i| matches!(i.kind, MirInstKind::Load { .. })),
+            "all loads from the dead slot should be forwarded: {insts:?}"
+        );
+        assert!(
+            insts.iter().any(|i| matches!(i.kind, MirInstKind::Nop)),
+            "store into a slot with no remaining loads must be removed: {insts:?}"
+        );
+    }
+
+    #[test]
+    fn does_not_forward_or_drop_escaped_slot() {
+        let mut f = MirFunction::new("t".to_string(), Type::Void, Vec::new(), false);
+        let slot = f.new_stack_slot(16, 16, Some("escaped".into()));
+        let a = f.new_vreg(RegClass::Gp, 8, None);
+        let b = f.new_vreg(RegClass::Gp, 8, None);
+        let p = f.new_vreg(RegClass::Gp, 8, None);
+        let v0 = f.new_vreg(RegClass::Xmm, 16, None);
+        let v1 = f.new_vreg(RegClass::Xmm, 16, None);
+        let mut bb = MirBlock::new(0, "entry".into(), ".L0".into());
+        bb.insts = vec![
+            MirInst::new(
+                MirInstKind::FrameAddr {
+                    dst: a,
+                    slot,
+                    addend: 0,
+                },
+                sp(),
+            ),
+            // Pass the frame address as a stored value: the slot escapes.
+            MirInst::new(
+                MirInstKind::Store {
+                    base: p,
+                    index: None,
+                    disp: 0,
+                    src: Value::Reg(a),
+                    width: 8,
+                    volatile: false,
+                },
+                sp(),
+            ),
+            MirInst::new(
+                MirInstKind::Store {
+                    base: a,
+                    index: None,
+                    disp: 0,
+                    src: Value::Reg(v0),
+                    width: 16,
+                    volatile: false,
+                },
+                sp(),
+            ),
+            MirInst::new(
+                MirInstKind::FrameAddr {
+                    dst: b,
+                    slot,
+                    addend: 0,
+                },
+                sp(),
+            ),
+            MirInst::new(
+                MirInstKind::Load {
+                    dst: v1,
+                    base: b,
+                    index: None,
+                    disp: 0,
+                    width: 16,
+                    signed: false,
+                    volatile: false,
+                },
+                sp(),
+            ),
+        ];
+        bb.term = MirTerm::Ret {
+            val: Some(Value::Reg(v1)),
+            ret_ty: Type::Void,
+        };
+        f.blocks = vec![bb];
+        f.entry = 0;
+        assert!(!optimize_frame_memory(&mut f, false));
+        let insts = &f.blocks[0].insts;
+        assert!(insts
+            .iter()
+            .any(|i| matches!(i.kind, MirInstKind::Load { .. })));
+        assert_eq!(
+            insts
+                .iter()
+                .filter(|i| matches!(i.kind, MirInstKind::Store { width: 16, .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn atomic_slot_use_keeps_frame_stores() {
+        let mut f = MirFunction::new("t".to_string(), Type::Void, Vec::new(), false);
+        let slot = f.new_stack_slot(8, 8, Some("atom".into()));
+        let other = f.new_stack_slot(8, 8, Some("rhs".into()));
+        let a = f.new_vreg(RegClass::Gp, 8, None);
+        let v = f.new_vreg(RegClass::Gp, 8, None);
+        let dst = f.new_vreg(RegClass::Gp, 8, None);
+        let mut bb = MirBlock::new(0, "entry".into(), ".L0".into());
+        bb.insts = vec![
+            MirInst::new(
+                MirInstKind::FrameAddr {
+                    dst: a,
+                    slot,
+                    addend: 0,
+                },
+                sp(),
+            ),
+            MirInst::new(
+                MirInstKind::Store {
+                    base: a,
+                    index: None,
+                    disp: 0,
+                    src: Value::Reg(v),
+                    width: 8,
+                    volatile: false,
+                },
+                sp(),
+            ),
+            MirInst::new(
+                MirInstKind::AtomicRmw {
+                    op: AtomicRmwOp::Add,
+                    dst,
+                    addr_slot: slot,
+                    rhs_slot: other,
+                    width: 8,
+                },
+                sp(),
+            ),
+        ];
+        bb.term = MirTerm::Ret {
+            val: Some(Value::Reg(dst)),
+            ret_ty: Type::Void,
+        };
+        f.blocks = vec![bb];
+        f.entry = 0;
+        assert!(!optimize_frame_memory(&mut f, false));
+        assert!(f.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i.kind, MirInstKind::Store { .. })));
     }
 }

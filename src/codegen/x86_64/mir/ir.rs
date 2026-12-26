@@ -386,6 +386,7 @@ pub enum FloatAluOp {
     PsubW,
     PsubD,
     PsubQ,
+    Pmullw,
     Pand,
     Por,
     Pxor,
@@ -900,6 +901,10 @@ pub struct MirInst {
     /// operands would allow a branchless `Cmov` (the if-conversion whitelist
     /// rejected the original conditional expression).
     pub keep_diamond: bool,
+    /// Copy emitted by SSA phi-edge lowering.  The allocator coalesces and
+    /// biases these moves ahead of ordinary copies because every iteration of
+    /// the surrounding loop/edge pays for them.
+    pub phi_copy: bool,
 }
 
 impl MirInst {
@@ -913,6 +918,7 @@ impl MirInst {
             tail_call: false,
             call_group: None,
             keep_diamond: false,
+            phi_copy: false,
         }
     }
 

@@ -4643,3 +4643,62 @@ fn loop_cond_cfg_emits_tail_once() {
         "loop tail emitted more than once: {stdout}"
     );
 }
+
+/// 扩大后的自动向量化：多语句、标量广播、16-bit 整数乘与 float 标量缩放，
+/// 在 -O3 下与 gcc -O0 结果逐字节一致。
+#[test]
+#[cfg(unix)]
+fn opt_autovec_broadcast_multistmt_o3() {
+    let source = r#"
+void addv(int * restrict d, const int * restrict a, const int * restrict b, int n) {
+    for (int i = 0; i < n; i++) d[i] = a[i] + b[i];
+}
+void addc(int * restrict d, const int * restrict a, int c, int n) {
+    for (int i = 0; i < n; i++) d[i] = a[i] + c;
+}
+void two(int * restrict d, int * restrict e, const int * restrict a,
+         const int * restrict b, int n) {
+    for (int i = 0; i < n; i++) { d[i] = a[i] + b[i]; e[i] = a[i] - b[i]; }
+}
+void scale(float * restrict d, const float * restrict a, int n) {
+    for (int i = 0; i < n; i++) d[i] = a[i] * 2.5f;
+}
+void mul16(short * restrict d, const short * restrict a,
+           const short * restrict b, int n) {
+    for (int i = 0; i < n; i++) d[i] = a[i] * b[i];
+}
+void fill(int * restrict d, int v, int n) {
+    for (int i = 0; i < n; i++) d[i] = v;
+}
+int main(void) {
+    int a[40], b[40], d[40], e[40], f[40];
+    short sa[40], sb[40], sd[40];
+    float fa[40], fd[40];
+    for (int n = 0; n <= 35; n++) {
+        for (int i = 0; i < 40; i++) {
+            a[i] = i - 7;
+            b[i] = 3 * i + 1;
+            sa[i] = (short)(i * 13 - 100);
+            sb[i] = (short)(i * 7 + 5);
+            fa[i] = (float)i * 0.5f;
+        }
+        addv(d, a, b, n);
+        addc(e, a, 7, n);
+        two(d, e, a, b, n);
+        fill(f, 9, n);
+        scale(fd, fa, n);
+        mul16(sd, sa, sb, n);
+        for (int i = 0; i < n; i++) {
+            if (d[i] != (i - 7) + (3 * i + 1)) return 1;
+            if (e[i] != (i - 7) - (3 * i + 1)) return 2;
+            if (f[i] != 9) return 3;
+            if (fd[i] != (float)(i * 0.5f) * 2.5f) return 4;
+            if (sd[i] != (short)((short)(i * 13 - 100) * (short)(i * 7 + 5))) return 5;
+        }
+    }
+    return 0;
+}
+"#;
+    let rc = run_gcc_cross_check_opt("opt-autovec-broadcast-multistmt", source, &["-O3"]);
+    assert_eq!(rc, 0, "autovec broadcast/multi-stmt return code should be 0, got {rc}");
+}

@@ -193,9 +193,18 @@ fn emit_mov_xmm_rr(cg: &mut Codegen, dst: u8, src: u8, width: u8) {
         return;
     }
     let mut out = Vec::new();
-    out.push(if width == 4 { 0xF3 } else { 0xF2 });
+    if width == 16 {
+        // MOVDQU xmm, xmm (F3 0F 6F /r) copies a full 128-bit vector.
+        out.push(0xF3);
+    } else {
+        out.push(if width == 4 { 0xF3 } else { 0xF2 });
+    }
     push_rex(&mut out, false, dst, 0, src, false);
-    out.extend_from_slice(&[0x0F, 0x10, modrm_reg(dst, src)]);
+    out.extend_from_slice(&[
+        0x0F,
+        if width == 16 { 0x6F } else { 0x10 },
+        modrm_reg(dst, src),
+    ]);
     emit(cg, &out);
 }
 
@@ -1352,6 +1361,7 @@ fn emit_float_alu(cg: &mut Codegen, op: FloatAluOp, dst: Reg, src: Reg, width: u
         FloatAluOp::PsubW => (Some(0x66), 0xF9),
         FloatAluOp::PsubD => (Some(0x66), 0xFA),
         FloatAluOp::PsubQ => (Some(0x66), 0xFB),
+        FloatAluOp::Pmullw => (Some(0x66), 0xD5),
         FloatAluOp::Pand => (Some(0x66), 0xDB),
         FloatAluOp::Por => (Some(0x66), 0xEB),
         FloatAluOp::Pxor => (Some(0x66), 0xEF),
@@ -2264,11 +2274,15 @@ fn emit_function_body(
         } else {
             a.min(32).next_power_of_two()
         }
-    } else if cg.opt_level >= 2 && cg.debug_level == 0 && mir.blocks.len() >= 256 {
-        // Default-align loop headers only in large dispatch functions; in
-        // small functions the layout/alignment perturbation can cost more
-        // than the padding saves, and `-falign-loops` remains the explicit
-        // per-TU override.
+    } else if cg.opt_level >= 2
+        && cg.debug_level == 0
+        && !mir.is_cold
+        && (mir.blocks.len() >= 256 || mir.is_hot)
+    {
+        // Default-align loop headers in large dispatch functions and in
+        // PGO-hot functions.  In small unprofiled functions the layout and
+        // padding perturbation can cost more than it saves; cold functions
+        // stay compact.  `-falign-loops` remains the explicit per-TU override.
         16
     } else {
         1

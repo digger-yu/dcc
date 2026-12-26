@@ -987,7 +987,8 @@ fn inline_forced_call_as_stmt_expr(
         None,
         &span,
     ))))];
-    if !try_static_inline_general(&mut s, funcs, level, depth, allow_effectful_args) {
+    if !try_static_inline_general(&mut s, funcs, level, caller_is_hot, depth, allow_effectful_args)
+    {
         trace_inline_decision(callee, "REJECT", "expr-inline: 借道语句被通用臂拒了");
         return None;
     }
@@ -1108,7 +1109,7 @@ fn inline_discarded_call_expr(
         e: e.clone(),
         span: span.clone(),
     };
-    if !try_static_inline_general(&mut s, funcs, level, depth, false) {
+    if !try_static_inline_general(&mut s, funcs, level, caller_is_hot, depth, false) {
         return None;
     }
     let Stmt::Block { b, .. } = s else {
@@ -1153,12 +1154,12 @@ fn inline_calls_in_stmt(
 ) {
     // always_inline / flatten 且函数体含局部声明: 语句级展开.
     // 成功后调用点已被替换为展开后的块, 无需再做表达式级内联.
-    if try_stmt_inline_call(s, funcs, level, caller_flatten, depth, walk_arms) {
+    if try_stmt_inline_call(s, funcs, level, caller_flatten, caller_is_hot, depth, walk_arms) {
         return;
     }
     // -O2 起的小 `static` 函数体（带控制流）成本模型内联。展开后立刻
     // 递归走进新块（实参里可能还有可调用的直接调用），深度 +1 兜底。
-    if try_static_inline_general(s, funcs, level, depth, false) {
+    if try_static_inline_general(s, funcs, level, caller_is_hot, depth, false) {
         inline_calls_in_stmt(
             s,
             funcs,

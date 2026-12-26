@@ -319,6 +319,7 @@ fn vectorize_block(
     has_vnni: bool,
     vec_bits: u32,
     restrict_ptrs: &HashSet<String>,
+    next_vec_id: &mut u32,
 ) {
     let mut out = Vec::new();
     for item in block.items.drain(..) {
@@ -352,6 +353,7 @@ fn vectorize_block(
                     step.as_deref(),
                     body.as_ref(),
                     restrict_ptrs,
+                    next_vec_id,
                 ) {
                     out.push(vec_block);
                     continue;
@@ -364,7 +366,13 @@ fn vectorize_block(
                 ) {
                     out.push(vec_stmt);
                 } else {
-                    vectorize_in_stmt(body.as_mut(), has_vnni, vec_bits, restrict_ptrs);
+                    vectorize_in_stmt(
+                        body.as_mut(),
+                        has_vnni,
+                        vec_bits,
+                        restrict_ptrs,
+                        next_vec_id,
+                    );
                     out.push(BlockItem::Stmt(Stmt::For {
                         init,
                         cond,
@@ -375,7 +383,7 @@ fn vectorize_block(
                 }
             },
             BlockItem::Stmt(Stmt::Block { mut b, span }) => {
-                vectorize_block(&mut b, has_vnni, vec_bits, restrict_ptrs);
+                vectorize_block(&mut b, has_vnni, vec_bits, restrict_ptrs, next_vec_id);
                 out.push(BlockItem::Stmt(Stmt::Block { b, span }));
             },
             other => out.push(other),
@@ -389,9 +397,10 @@ fn vectorize_in_stmt(
     has_vnni: bool,
     vec_bits: u32,
     restrict_ptrs: &HashSet<String>,
+    next_vec_id: &mut u32,
 ) {
     if let Stmt::Block { b, .. } = body {
-        vectorize_block(b, has_vnni, vec_bits, restrict_ptrs);
+        vectorize_block(b, has_vnni, vec_bits, restrict_ptrs, next_vec_id);
     }
 }
 
@@ -402,14 +411,263 @@ fn auto_vec_array_ident(e: &Expr) -> Option<(String, Type)> {
     Some((name.name.to_string(), ty.clone()))
 }
 
-/// Auto-vectorize a single-statement elementwise counted loop over restrict
-/// pointer parameters into a 16-byte vector loop plus scalar tail loop.
+#[derive(Clone, PartialEq, Eq)]
+enum AutoVecScalarKey {
+    Ident(String),
+    Int(i128),
+    Char(i128),
+    Float(u64),
+}
+
+struct AutoVecBroadcast {
+    key: AutoVecScalarKey,
+    name: String,
+    init: Expr,
+    vec_ty: Type,
+}
+
+fn autovec_elem_is_scalar(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Char
+            | Type::SChar
+            | Type::UChar
+            | Type::Char8
+            | Type::Short
+            | Type::UShort
+            | Type::Int
+            | Type::UInt
+            | Type::Long
+            | Type::ULong
+            | Type::LongLong
+            | Type::ULongLong
+            | Type::Float
+            | Type::Double
+    )
+}
+
+fn autovec_scalar_key(
+    e: &Expr,
+    iv: &str,
+    elem_ty: &Type,
+    span: &Span,
+) -> Option<(AutoVecScalarKey, Expr)> {
+    let same_ty = |t: &Type| crate::ast::type_equal(t, elem_ty);
+    match e {
+        Expr::Ident { name, ty, .. } => {
+            if name.name == iv || !autovec_elem_is_scalar(ty) || !same_ty(ty) {
+                return None;
+            }
+            Some((AutoVecScalarKey::Ident(name.name.to_string()), e.clone()))
+        },
+        Expr::Int { v, ty, .. } => {
+            if !matches!(
+                elem_ty,
+                Type::Char
+                    | Type::SChar
+                    | Type::UChar
+                    | Type::Char8
+                    | Type::Short
+                    | Type::UShort
+                    | Type::Int
+                    | Type::UInt
+                    | Type::Long
+                    | Type::ULong
+                    | Type::LongLong
+                    | Type::ULongLong
+                    | Type::Float
+                    | Type::Double
+            ) {
+                return None;
+            }
+            let val = if same_ty(ty) {
+                e.clone()
+            } else {
+                Expr::Cast {
+                    ty: elem_ty.clone(),
+                    e: Box::new(e.clone()),
+                    span: span.clone(),
+                }
+            };
+            Some((AutoVecScalarKey::Int(*v), val))
+        },
+        Expr::Char { v, ty, .. } => {
+            if !autovec_elem_is_scalar(elem_ty) {
+                return None;
+            }
+            let val = if same_ty(ty) {
+                e.clone()
+            } else {
+                Expr::Cast {
+                    ty: elem_ty.clone(),
+                    e: Box::new(e.clone()),
+                    span: span.clone(),
+                }
+            };
+            Some((AutoVecScalarKey::Char(*v), val))
+        },
+        Expr::Float { c, ty, .. } => {
+            if !matches!(elem_ty, Type::Float | Type::Double) {
+                return None;
+            }
+            let val = if same_ty(ty) {
+                e.clone()
+            } else {
+                Expr::Cast {
+                    ty: elem_ty.clone(),
+                    e: Box::new(e.clone()),
+                    span: span.clone(),
+                }
+            };
+            Some((AutoVecScalarKey::Float(c.as_f64().to_bits()), val))
+        },
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_autovec_expr(
+    e: &Expr,
+    iv: &str,
+    iv_ty: &Type,
+    elem_ty: &Type,
+    elem_size: usize,
+    restrict_ptrs: &HashSet<String>,
+    span: &Span,
+    vec_ty: &Type,
+    vec_ptr_ty: &Type,
+    lanes: usize,
+    broadcasts: &mut Vec<AutoVecBroadcast>,
+    next_vec_id: &mut u32,
+) -> Option<Expr> {
+    let ident = |name: &str, ty: &Type| Expr::Ident {
+        name: Ident {
+            name: name.to_string().into(),
+            span: span.clone(),
+        },
+        span: span.clone(),
+        ty: ty.clone(),
+    };
+    // Loop-invariant scalar leaf -> broadcast vector declared before the loop.
+    if let Some((key, scalar)) = autovec_scalar_key(e, iv, elem_ty, span) {
+        if let Some(b) = broadcasts.iter().find(|b| b.key == key) {
+            return Some(ident(&b.name, &b.vec_ty));
+        }
+        let name = format!("__dcc_vecb_{}", *next_vec_id);
+        *next_vec_id += 1;
+        let inits = (0..lanes)
+            .map(|_| crate::ast::InitItem::Expr(scalar.clone()))
+            .collect();
+        let init = Expr::InitList {
+            inits,
+            span: span.clone(),
+            ty: vec_ty.clone(),
+        };
+        broadcasts.push(AutoVecBroadcast {
+            key,
+            name: name.clone(),
+            init,
+            vec_ty: vec_ty.clone(),
+        });
+        return Some(ident(&name, vec_ty));
+    }
+    match e {
+        Expr::Index { arr, idx, ty, .. } => {
+            if !matches!(idx.as_ref(), Expr::Ident { name, .. } if name.name == iv)
+                || !crate::ast::type_equal(ty, elem_ty)
+            {
+                return None;
+            }
+            let Expr::Ident {
+                name, ty: arr_ty, ..
+            } = arr.as_ref()
+            else {
+                return None;
+            };
+            if !matches!(arr_ty, Type::Ptr(_)) || !restrict_ptrs.contains(&name.name.to_string()) {
+                return None;
+            }
+            let addr = Expr::Binop {
+                op: BinOp::Add,
+                l: Box::new(ident(&name.name, arr_ty)),
+                r: Box::new(ident(iv, iv_ty)),
+                span: span.clone(),
+                ty: arr_ty.clone(),
+            };
+            let cast = Expr::Cast {
+                ty: vec_ptr_ty.clone(),
+                e: Box::new(addr),
+                span: span.clone(),
+            };
+            Some(Expr::Deref {
+                e: Box::new(cast),
+                span: span.clone(),
+                ty: vec_ty.clone(),
+            })
+        },
+        Expr::Binop { op, l, r, .. } => {
+            let op_ok = if matches!(elem_ty, Type::Float | Type::Double) {
+                matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+            } else {
+                matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor)
+                    || (*op == BinOp::Mul && elem_size == 2)
+            };
+            if !op_ok {
+                return None;
+            }
+            let lv = build_autovec_expr(
+                l,
+                iv,
+                iv_ty,
+                elem_ty,
+                elem_size,
+                restrict_ptrs,
+                span,
+                vec_ty,
+                vec_ptr_ty,
+                lanes,
+                broadcasts,
+                next_vec_id,
+            )?;
+            let rv = build_autovec_expr(
+                r,
+                iv,
+                iv_ty,
+                elem_ty,
+                elem_size,
+                restrict_ptrs,
+                span,
+                vec_ty,
+                vec_ptr_ty,
+                lanes,
+                broadcasts,
+                next_vec_id,
+            )?;
+            Some(Expr::Binop {
+                op: *op,
+                l: Box::new(lv),
+                r: Box::new(rv),
+                span: span.clone(),
+                ty: vec_ty.clone(),
+            })
+        },
+        _ => None,
+    }
+}
+
+/// Auto-vectorize elementwise counted loops over restrict pointer parameters
+/// into a 16-byte vector loop plus scalar tail loop.
+///
+/// Supports one or more straight-line elementwise assignments in the body,
+/// pure scalar operands broadcast outside the vector loop, and packed
+/// SSE2/float operations supported by the MIR vector lowering.
 fn try_autovec_scalar_for_stmt(
     init: Option<&Stmt>,
     cond: Option<&Expr>,
     step: Option<&Expr>,
     body: &Stmt,
     restrict_ptrs: &HashSet<String>,
+    next_vec_id: &mut u32,
 ) -> Option<BlockItem> {
     let decl = match init? {
         Stmt::Block { b, .. } if b.items.len() == 1 => match &b.items[0] {
@@ -457,64 +715,56 @@ fn try_autovec_scalar_for_stmt(
     if !is_inc_step(step?, &iv) {
         return None;
     }
-    let stmt = loop_body_single_stmt(body)?;
-    let Stmt::Expr { e, span } = stmt else {
-        return None;
-    };
-    let Expr::Assign { l, r, .. } = e else {
-        return None;
-    };
-    let Expr::Index {
-        arr: dst_arr,
-        idx: dst_idx,
-        ty: elem_ty,
-        ..
-    } = l.as_ref()
-    else {
-        return None;
-    };
-    if !matches!(dst_idx.as_ref(), Expr::Ident { name, .. } if name.name == iv) {
+    let items = loop_body_items(body)?;
+    if items.is_empty() || items.len() > 8 {
         return None;
     }
-    let Expr::Binop {
-        op, l: ma, r: mb, ..
-    } = r.as_ref()
-    else {
-        return None;
-    };
-    let Expr::Index {
-        arr: arr_a,
-        idx: idx_a,
-        ..
-    } = ma.as_ref()
-    else {
-        return None;
-    };
-    let Expr::Index {
-        arr: arr_b,
-        idx: idx_b,
-        ..
-    } = mb.as_ref()
-    else {
-        return None;
-    };
-    if !matches!(idx_a.as_ref(), Expr::Ident { name, .. } if name.name == iv)
-        || !matches!(idx_b.as_ref(), Expr::Ident { name, .. } if name.name == iv)
-    {
-        return None;
+    let mut parsed: Vec<(&Expr, &Expr)> = Vec::with_capacity(items.len());
+    let mut elem_ty: Option<Type> = None;
+    for item in &items {
+        let BlockItem::Stmt(Stmt::Expr {
+            e: Expr::Assign { l, r, .. },
+            ..
+        }) = item
+        else {
+            return None;
+        };
+        let Expr::Index {
+            arr: dst_arr,
+            idx: dst_idx,
+            ty: dst_elem_ty,
+            ..
+        } = l.as_ref()
+        else {
+            return None;
+        };
+        if !matches!(dst_idx.as_ref(), Expr::Ident { name, .. } if name.name == iv) {
+            return None;
+        }
+        let Expr::Ident {
+            name: dst_name,
+            ty: dst_arr_ty,
+            ..
+        } = dst_arr.as_ref()
+        else {
+            return None;
+        };
+        if !matches!(dst_arr_ty, Type::Ptr(_))
+            || !restrict_ptrs.contains(&dst_name.name.to_string())
+        {
+            return None;
+        }
+        if !autovec_elem_is_scalar(dst_elem_ty) {
+            return None;
+        }
+        match &elem_ty {
+            Some(prev) if !crate::ast::type_equal(prev, dst_elem_ty) => return None,
+            None => elem_ty = Some(dst_elem_ty.clone()),
+            _ => {},
+        }
+        parsed.push((l.as_ref(), r.as_ref()));
     }
-    let (dst_name, dst_ty) = auto_vec_array_ident(dst_arr.as_ref())?;
-    let (a_name, a_ty) = auto_vec_array_ident(arr_a.as_ref())?;
-    let (b_name, b_ty) = auto_vec_array_ident(arr_b.as_ref())?;
-    if dst_name == a_name || dst_name == b_name || a_name == b_name {
-        return None;
-    }
-    if !restrict_ptrs.contains(&dst_name)
-        || !restrict_ptrs.contains(&a_name)
-        || !restrict_ptrs.contains(&b_name)
-    {
-        return None;
-    }
+    let elem_ty = elem_ty?;
     let elem_size = elem_ty.size();
     if !matches!(elem_size, 1 | 2 | 4 | 8) || 16 % elem_size != 0 {
         return None;
@@ -523,29 +773,10 @@ fn try_autovec_scalar_for_stmt(
     if lanes < 2 {
         return None;
     }
-    let scalar_kind = matches!(
-        elem_ty,
-        Type::Char
-            | Type::SChar
-            | Type::UChar
-            | Type::Char8
-            | Type::Short
-            | Type::UShort
-            | Type::Int
-            | Type::UInt
-            | Type::Float
-            | Type::Double
-    );
-    let op_ok = if matches!(elem_ty, Type::Float | Type::Double) {
-        matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
-    } else {
-        matches!(op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor)
+    let sp = match step {
+        Some(step) => stmt_span_expr(step, cond),
+        None => bound_span.clone(),
     };
-    if !scalar_kind || !op_ok {
-        return None;
-    }
-    let sp = span.clone();
-    let elem_ty = elem_ty.clone();
     let vec_ty = Type::Vector(TyBox::new(QualType::new(elem_ty.clone())), lanes);
     let vec_ptr_ty = Type::Ptr(TyBox::new(QualType::new(vec_ty.clone())));
     let ident = |name: &str, ty: &Type| Expr::Ident {
@@ -568,29 +799,59 @@ fn try_autovec_scalar_for_stmt(
         span: sp.clone(),
         ty: ty.clone(),
     };
-    let vec_access = |name: &str, ty: &Type| -> Expr {
-        let addr = bin(BinOp::Add, ident(name, ty), ident(&iv, &iv_ty), ty);
-        let cast = Expr::Cast {
-            ty: vec_ptr_ty.clone(),
-            e: Box::new(addr),
-            span: sp.clone(),
+    let mut broadcasts: Vec<AutoVecBroadcast> = Vec::new();
+    let mut vec_stmts: Vec<Stmt> = Vec::with_capacity(parsed.len());
+    for (l, r) in parsed {
+        let Expr::Index { arr: dst_arr, .. } = l else {
+            return None;
         };
-        Expr::Deref {
-            e: Box::new(cast),
+        let Expr::Ident {
+            name: dst_name,
+            ty: dst_arr_ty,
+            ..
+        } = dst_arr.as_ref()
+        else {
+            return None;
+        };
+        let vec_l = {
+            let addr =
+                bin(BinOp::Add, ident(&dst_name.name, dst_arr_ty), ident(&iv, &iv_ty), dst_arr_ty);
+            let cast = Expr::Cast {
+                ty: vec_ptr_ty.clone(),
+                e: Box::new(addr),
+                span: sp.clone(),
+            };
+            Expr::Deref {
+                e: Box::new(cast),
+                span: sp.clone(),
+                ty: vec_ty.clone(),
+            }
+        };
+        let vec_r = build_autovec_expr(
+            r,
+            &iv,
+            &iv_ty,
+            &elem_ty,
+            elem_size,
+            restrict_ptrs,
+            &sp,
+            &vec_ty,
+            &vec_ptr_ty,
+            lanes,
+            &mut broadcasts,
+            next_vec_id,
+        )?;
+        vec_stmts.push(Stmt::Expr {
+            e: Expr::Assign {
+                op: BinOp::Add,
+                l: Box::new(vec_l),
+                r: Box::new(vec_r),
+                span: sp.clone(),
+                ty: vec_ty.clone(),
+            },
             span: sp.clone(),
-            ty: vec_ty.clone(),
-        }
-    };
-    let vec_body = Stmt::Expr {
-        e: Expr::Assign {
-            op: BinOp::Add,
-            l: Box::new(vec_access(&dst_name, &dst_ty)),
-            r: Box::new(bin(*op, vec_access(&a_name, &a_ty), vec_access(&b_name, &b_ty), &vec_ty)),
-            span: sp.clone(),
-            ty: vec_ty.clone(),
-        },
-        span: sp.clone(),
-    };
+        });
+    }
     let vec_step = Expr::Assign {
         op: BinOp::Add,
         l: Box::new(ident(&iv, &iv_ty)),
@@ -605,6 +866,17 @@ fn try_autovec_scalar_for_stmt(
         &iv_ty,
     );
     let _ = bound_span;
+    let vec_body = if vec_stmts.len() == 1 {
+        vec_stmts.pop().unwrap()
+    } else {
+        Stmt::Block {
+            b: Block {
+                items: vec_stmts.into_iter().map(BlockItem::Stmt).collect(),
+                span: sp.clone(),
+            },
+            span: sp.clone(),
+        }
+    };
     let vec_loop = Stmt::For {
         init: None,
         cond: Some(Box::new(vec_cond)),
@@ -619,18 +891,52 @@ fn try_autovec_scalar_for_stmt(
         body: Box::new(body.clone()),
         span: sp.clone(),
     };
+    let mut items: Vec<BlockItem> = vec![BlockItem::Decl(Decl::Var(decl))];
+    for b in broadcasts {
+        let mut vd = match &items[0] {
+            BlockItem::Decl(Decl::Var(v)) => (**v).clone(),
+            _ => unreachable!(),
+        };
+        vd.ty = b.vec_ty;
+        vd.name = Ident {
+            name: b.name.into(),
+            span: sp.clone(),
+        };
+        vd.init = Some(b.init);
+        vd.span = sp.clone();
+        vd.is_static = false;
+        vd.is_extern = false;
+        vd.is_thread_local = false;
+        items.push(BlockItem::Decl(Decl::Var(Box::new(vd))));
+    }
+    items.push(BlockItem::Stmt(vec_loop));
+    items.push(BlockItem::Stmt(tail_loop));
     let block = Stmt::Block {
         b: Block {
-            items: vec![
-                BlockItem::Decl(Decl::Var(decl)),
-                BlockItem::Stmt(vec_loop),
-                BlockItem::Stmt(tail_loop),
-            ],
+            items,
             span: sp.clone(),
         },
         span: sp,
     };
     Some(BlockItem::Stmt(block))
+}
+
+fn stmt_span_expr(step: &Expr, cond: Option<&Expr>) -> Span {
+    // The loop step expression carries the loop's source span; fall back to
+    // the condition where available so synthetic broadcast declarations point
+    // at real source lines for diagnostics.
+    match step {
+        Expr::PostInc { span, .. }
+        | Expr::PreInc { span, .. }
+        | Expr::PostDec { span, .. }
+        | Expr::PreDec { span, .. }
+        | Expr::Assign { span, .. }
+        | Expr::Binop { span, .. } => span.clone(),
+        _ => match cond {
+            Some(Expr::Binop { span, .. }) => span.clone(),
+            _ => crate::diagnostics::Span::point("loop", 1, 1),
+        },
+    }
 }
 
 fn try_vectorize_for_stmt(

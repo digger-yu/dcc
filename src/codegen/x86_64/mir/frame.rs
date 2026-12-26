@@ -1772,10 +1772,15 @@ fn layout_block_order(
         order.push(mir.entry);
     }
     let mut cur = order.last().copied();
+    // PGO-hot functions place the higher-frequency branch target as the
+    // fallthrough even when the other target has a single predecessor; cold
+    // and unprofiled functions keep the compact single-predecessor-first
+    // heuristic.
+    let weight_first = mir.is_hot;
     while order.len() < all_set.len() {
         let mut next: Option<u32> = None;
         if let Some(b) = cur {
-            let mut best: Option<(u8, i64, u8, std::cmp::Reverse<u32>, u32)> = None;
+            let mut best: Option<(i64, i64, u8, std::cmp::Reverse<u32>, u32)> = None;
             for s in mir.succs(b) {
                 if !all_set.contains(&s) || placed.contains(&s) {
                     continue;
@@ -1799,7 +1804,11 @@ fn layout_block_order(
                 };
                 let single = u8::from(pred_count.get(&s).copied().unwrap_or(0) == 1);
                 let wq = (weights.get(s as usize).copied().unwrap_or(1.0) * 100.0) as i64;
-                let key = (single, wq, pref, std::cmp::Reverse(s), s);
+                let key = if weight_first {
+                    (wq, i64::from(single), pref, std::cmp::Reverse(s), s)
+                } else {
+                    (i64::from(single), wq, pref, std::cmp::Reverse(s), s)
+                };
                 if best.as_ref().is_none_or(|b| key > *b) {
                     best = Some(key);
                 }
@@ -6379,5 +6388,31 @@ mod copy_prop_tests {
         eliminate_redundant_extensions(&mut f);
         assert_eq!(f.blocks[0].insts.len(), 2);
         assert!(matches!(f.blocks[0].insts[1].kind, MirInstKind::Convert { .. }));
+    }
+    #[test]
+    fn pgo_hot_function_prefers_weighted_branch_fallthrough() {
+        let mut f = func(vec![
+            {
+                let mut b = MirBlock::new(0, "entry".into(), ".L0".into());
+                b.term = MirTerm::Branch {
+                    cond: Reg::Phys(PhysReg::gp(0)),
+                    width: 4,
+                    t: 1,
+                    f: 2,
+                };
+                b
+            },
+            block(1, vec![], ret()),
+            block(2, vec![], ret()),
+            block(3, vec![], MirTerm::Jmp(2)),
+        ]);
+        let alias: HashMap<u32, u32> = HashMap::default();
+        let weights = [1.0, 1.0, 100.0, 1.0];
+        f.is_hot = true;
+        let hot = layout_block_order(&f, &[0], &weights, &alias);
+        assert_eq!(hot[1], 2, "hot layout should prefer the heavy successor: {hot:?}");
+        f.is_hot = false;
+        let cold = layout_block_order(&f, &[0], &weights, &alias);
+        assert_eq!(cold[1], 1, "unprofiled layout keeps single-pred preference: {cold:?}");
     }
 }

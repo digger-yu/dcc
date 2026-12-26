@@ -650,10 +650,18 @@ impl Ord for SpillKey {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MoveEdge {
+    a: Reg,
+    b: Reg,
+    weight: f64,
+    phi: bool,
+}
+
 struct Graph {
     nodes: HashSet<Reg>,
     adj: HashMap<Reg, HashSet<Reg>>,
-    moves: Vec<(Reg, Reg)>,
+    moves: Vec<MoveEdge>,
     alias: HashMap<Reg, Reg>,
 }
 
@@ -753,9 +761,9 @@ impl Graph {
             let mut changed = false;
             let mut idx = 0usize;
             while idx < self.moves.len() {
-                let (raw_a, raw_b) = self.moves[idx];
-                let a = self.resolve(raw_a);
-                let b = self.resolve(raw_b);
+                let edge = self.moves[idx];
+                let a = self.resolve(edge.a);
+                let b = self.resolve(edge.b);
                 if a == b {
                     idx += 1;
                     continue;
@@ -823,13 +831,14 @@ impl Graph {
                     // Allow a tunable slack for copy-related loop/phi values
                     // whose coalescing saves hot register copies even if their
                     // combined degree is slightly above K.
-                    static EXTRA: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-                    let extra = *EXTRA.get_or_init(|| {
-                        std::env::var("DCC_MIR_RA_COALESCE_EXTRA")
-                            .ok()
-                            .and_then(|v| v.parse::<usize>().ok())
-                            .unwrap_or(if mir.blocks.len() >= 256 { 64 } else { 0 })
-                    });
+                    static EXTRA: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+                    let extra = EXTRA
+                        .get_or_init(|| {
+                            std::env::var("DCC_MIR_RA_COALESCE_EXTRA")
+                                .ok()
+                                .and_then(|v| v.parse::<usize>().ok())
+                        })
+                        .unwrap_or(if mir.blocks.len() >= 256 { 64 } else { 0 });
                     let mut sig: HashSet<Reg> = HashSet::default();
                     if let Some(ns) = self.adj.get(&a) {
                         for n in ns {
@@ -1398,7 +1407,12 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
                 let d = *dst;
                 let s = *s;
                 if d != s {
-                    graph.moves.push((d, s));
+                    graph.moves.push(MoveEdge {
+                        a: d,
+                        b: s,
+                        weight: bw,
+                        phi: inst.phi_copy,
+                    });
                 }
             }
             // Record per-call live window before updating liveness.
@@ -1427,6 +1441,19 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         // with every def inside that block.
         let _ = live_in[bid].len();
     }
+    // SSA phi-edge copies execute on every loop/edge traversal and are the
+    // highest-value coalescing targets.  Sort them ahead of ordinary copies
+    // and within each group by block hotness so early merges protect the hot
+    // backedge copies instead of spending coalescing slack on cold moves.
+    graph.moves.sort_by(|x, y| {
+        y.phi.cmp(&x.phi).then_with(|| {
+            if x.phi {
+                y.weight.total_cmp(&x.weight)
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+    });
     // Cost of keeping a value in a caller-saved register across each call
     // window: two memory operations (save and restore) per crossed call,
     // weighted like the spill cost.  The colour selection below compares this
@@ -1444,8 +1471,13 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
             }
         }
     }
-    graph.moves.sort();
-    graph.moves.dedup();
+    // Keep the highest-priority copy when the same undirected pair appears
+    // more than once, preserving the phi/hot-first ordering above.
+    let mut seen_moves: HashSet<(Reg, Reg)> = HashSet::default();
+    graph.moves.retain(|e| {
+        let key = if e.a <= e.b { (e.a, e.b) } else { (e.b, e.a) };
+        seen_moves.insert(key)
+    });
     // Multi-definition virtual registers (phi copies) are allowed to take
     // part in coalescing: the interference graph already adds an edge between
     // every definition point and the values live across it, so a merged node
@@ -1553,9 +1585,9 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
     // when it is available and non-interfering, eliminating phi/copy moves
     // even when conservative coalescing refused to merge high-degree nodes.
     let mut move_partners: HashMap<Reg, Vec<Reg>> = HashMap::default();
-    for &(a, b) in &graph.moves {
-        let ra = graph.resolve(a);
-        let rb = graph.resolve(b);
+    for edge in &graph.moves {
+        let ra = graph.resolve(edge.a);
+        let rb = graph.resolve(edge.b);
         if ra != rb {
             move_partners.entry(ra).or_default().push(rb);
             move_partners.entry(rb).or_default().push(ra);

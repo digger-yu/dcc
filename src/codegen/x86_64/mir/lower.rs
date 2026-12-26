@@ -11868,6 +11868,7 @@ impl<'a> Lowerer<'a> {
                     (4, BinOp::Sub) => Some(FloatAluOp::PsubD),
                     (8, BinOp::Add) => Some(FloatAluOp::PaddQ),
                     (8, BinOp::Sub) => Some(FloatAluOp::PsubQ),
+                    (2, BinOp::Mul) => Some(FloatAluOp::Pmullw),
                     (_, BinOp::And) => Some(FloatAluOp::Pand),
                     (_, BinOp::Or) => Some(FloatAluOp::Por),
                     (_, BinOp::Xor) => Some(FloatAluOp::Pxor),
@@ -17716,6 +17717,15 @@ impl<'a> Lowerer<'a> {
         Some(id)
     }
 
+    fn emit_phi_mov(&mut self, dst: Reg, src: Value, width: u8, span: &Span) {
+        self.emit(MirInstKind::Mov { dst, src, width }, span);
+        if let Some(bb) = self.mir.blocks.get_mut(self.cur_block as usize) {
+            if let Some(inst) = bb.insts.last_mut() {
+                inst.phi_copy = true;
+            }
+        }
+    }
+
     fn emit_parallel_copies(&mut self, copies: &[(Reg, Value)], _fname: &str) {
         let mut pending: Vec<(Reg, Value)> = copies
             .iter()
@@ -17735,14 +17745,7 @@ impl<'a> Lowerer<'a> {
                     .enumerate()
                     .any(|(j, (_, sj))| j != idx && sj.reg() == Some(d));
                 if !d_is_source {
-                    self.emit(
-                        MirInstKind::Mov {
-                            dst: d,
-                            src: s,
-                            width: self.mir.vreg_width(d),
-                        },
-                        &span,
-                    );
+                    self.emit_phi_mov(d, s, self.mir.vreg_width(d), &span);
                     pending.remove(idx);
                     progress = true;
                 } else {
@@ -17760,14 +17763,7 @@ impl<'a> Lowerer<'a> {
             let class = self.mir.vreg_class(d);
             let width = self.mir.vreg_width(d);
             let tmp = self.tmp_reg(class, width);
-            self.emit(
-                MirInstKind::Mov {
-                    dst: tmp,
-                    src: Value::Reg(d),
-                    width,
-                },
-                &span,
-            );
+            self.emit_phi_mov(tmp, Value::Reg(d), width, &span);
             for j in 1..pending.len() {
                 if pending[j].1.reg() == Some(d) {
                     pending[j].1 = Value::Reg(tmp);
@@ -17779,14 +17775,7 @@ impl<'a> Lowerer<'a> {
         // Any leftovers must be emitted in pending order (defensive).
         for (d, s) in pending {
             let width = self.mir.vreg_width(d);
-            self.emit(
-                MirInstKind::Mov {
-                    dst: d,
-                    src: s,
-                    width,
-                },
-                &span,
-            );
+            self.emit_phi_mov(d, s, width, &span);
         }
     }
 }

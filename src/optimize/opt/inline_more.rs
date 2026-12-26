@@ -1004,6 +1004,7 @@ fn try_static_inline_general(
     s: &mut Stmt,
     funcs: &InlineTable,
     level: u8,
+    caller_is_hot: bool,
     depth: u32,
     allow_effectful_args: bool,
 ) -> bool {
@@ -1041,7 +1042,7 @@ fn try_static_inline_general(
         callee: f,
         funcs,
         caller_flatten: false,
-        caller_is_hot: false,
+        caller_is_hot,
         level,
         call_sites: funcs.call_sites(&callee_name),
         args_len: args.len(),
@@ -1494,6 +1495,7 @@ fn try_stmt_inline_call(
     funcs: &InlineTable,
     level: u8,
     caller_flatten: bool,
+    caller_is_hot: bool,
     depth: u32,
     walk_arms: bool,
 ) -> bool {
@@ -1526,7 +1528,7 @@ fn try_stmt_inline_call(
         callee: f,
         funcs,
         caller_flatten,
-        caller_is_hot: false,
+        caller_is_hot,
         level,
         call_sites: funcs.call_sites(&callee_name),
         args_len: args.len(),
@@ -1728,7 +1730,16 @@ fn try_stmt_inline_call(
         // 原 caller 小），每次展开都重新拿一份预算等于给超上限的 caller 开了一个绕过口。
         // 今天这条路径只接平坦体（结构检查在上面），臂体走不到，但下一步放宽平坦限制时
         // 它就会成立，所以现在就把不变式钉住。
-        inline_calls_in_block(b, funcs, level, caller_flatten, false, false, depth + 1, walk_arms);
+        inline_calls_in_block(
+            b,
+            funcs,
+            level,
+            caller_flatten,
+            caller_is_hot,
+            false,
+            depth + 1,
+            walk_arms,
+        );
     }
     note_inline_expanded();
     true

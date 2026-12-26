@@ -2632,3 +2632,44 @@ fn asm_ident_scan_skips_mnemonics_prefixes_and_comments() {
         assert!(out.contains(kept), "{kept} 是符号引用，不能被跳掉：{out:?}");
     }
 }
+
+#[test]
+fn pgo_hot_caller_lifts_multi_site_static_body_inline_cost() {
+    let mut body = String::from("int s = x;");
+    for _ in 0..60 {
+        body.push_str(" s = s + 1;");
+    }
+    body.push_str(" return s;");
+    let src = format!(
+        "static int big(int x) {{ {body} }}\n\
+         int caller(int a) {{ int s = 1; s = big(a); s = big(s); return s; }}\n"
+    );
+    // Cold caller: two call sites push the body over the normal 200-node
+    // statement-inline limit, so the calls remain.
+    let (prog, _) = crate::parser::parse(src.as_bytes(), "pgo-inline.c");
+    let (mut module, _) = ir::lower(prog).expect("lower");
+    optimize(&mut module, 2);
+    let cold_dump = format!("{:?}", func_body(module.source(), "caller"));
+    assert!(
+        cold_dump.contains("Call {"),
+        "cold caller should keep both big() calls: {cold_dump}"
+    );
+
+    // Hot caller: PGO hotness propagation through try_static_inline_general
+    // lifts the limit to INLINE_COST_LIMIT_HOT_STMT (400), so both calls inline.
+    let (prog, _) = crate::parser::parse(src.as_bytes(), "pgo-inline.c");
+    let (mut module, _) = ir::lower(prog).expect("lower");
+    for d in &mut module.source_mut().decls {
+        if let Decl::Func(f) = d {
+            if f.name.name == "caller" {
+                f.is_hot = true;
+            }
+        }
+    }
+    optimize(&mut module, 2);
+    let hot_dump = format!("{:?}", func_body(module.source(), "caller"));
+    assert!(
+        !hot_dump.contains("Call {"),
+        "hot caller should inline multi-site callee under hot cost limit: {hot_dump}"
+    );
+}

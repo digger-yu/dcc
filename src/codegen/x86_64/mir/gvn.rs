@@ -644,6 +644,7 @@ fn float_alu_tag(op: FloatAluOp) -> u8 {
         FloatAluOp::SubPd => 25,
         FloatAluOp::MulPd => 26,
         FloatAluOp::DivPd => 27,
+        FloatAluOp::Pmullw => 28,
     }
 }
 

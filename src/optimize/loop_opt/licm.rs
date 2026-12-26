@@ -93,7 +93,8 @@ pub fn run_with_target(
                                 .flatten()
                         })
                         .collect();
-                    vectorize_block(body, has_vnni, vec_bits, &restrict_ptrs);
+                    let mut next_vec_id = 0u32;
+                    vectorize_block(body, has_vnni, vec_bits, &restrict_ptrs, &mut next_vec_id);
                     // 完美两层嵌套的 ts×ts 分块 (逐字保留循环体)。
                     let mut tile_names: u32 = 0;
                     tile_block(body, 4, &mut tile_names);

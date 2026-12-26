@@ -715,3 +715,68 @@ Callgrind（SQLite O2，`speedtest1 --testset main --memdb :memory:`）：dcc �
   （−3.1%）；`main,cte,orm,fp` 全量约 5.51s → 5.47s（宿主噪声约 ±1%）；
   Verification Hash 与 gcc 一致。
 - 全门禁（`make test`、`make rex-hygiene`、`make bootstrap`、clippy）：通过。
+
+## 9. 第四轮：SSA phi/copy 协同 RA、PGO 内联/布局与自动向量化扩展（2026-12-26）
+
+围绕上一轮剩余的 phi 往返拷贝、PGO 只覆盖函数级段布局、自动向量化形态过窄三个缺口，
+本轮补齐的实现与实测：
+
+- **SSA phi/copy 协同 RA**：
+  - `MirInst` 新增 `phi_copy` 标记，SSA 边 lowering 的并行拷贝（含打破拷贝环的临时
+    拷贝）全部带标记；`regalloc::MoveEdge` 同时记录来源块权重与 phi 标记；
+  - 合并顺序改为 phi 拷贝优先（同组按块热度排序），普通拷贝保持原指令顺序，避免
+    无差别重排把冷代码的 coalescing 决策扰动到热函数；biased-coloring 的
+    `move_partners` 继承同一优先级并通过 alias 图解析到合并后的代表节点；
+  - 仍保留 `DCC_MIR_RA_COALESCE_EXTRA` 的大函数 slack；VdbeExec RA 统计保持
+    `coalesced=864/spilled=87/spill_slots=21`，`balance_nonroot` 等热函数的拷贝/溢出
+    组合得到改善。
+
+- **PGO 驱动的内联/布局**：
+  - `inline_more.rs` 的 `try_static_inline_general` / `try_stmt_inline_call` 之前把
+    `InlineRequest.caller_is_hot` 写死为 `false`，PGO 的 hot-caller 放宽只覆盖了
+    表达式内联；现在从 call graph 外层一路透传 caller 热度（含展开块内的递归遍历），
+    多调用点 hot caller 可享受 `INLINE_COST_LIMIT_HOT_STMT`（400）而不是普通
+    200 节点上限；新增 `pgo_hot_caller_lifts_multi_site_static_body_inline_cost`
+    回归测试，端到端 PGO profraw→profdata→`-fprofile-use` 门禁保持通过；
+  - `layout_block_order` 对 `mir.is_hot` 函数改为权重优先选择 fallthrough（热分支
+    目标即使多前驱也优先直落），cold/unprofiled 函数继续走单前驱优先的紧凑策略；
+  - `emit_function_body` 对 PGO-hot 函数自动启用 16 字节循环头对齐（cold 函数保持
+    紧凑，`-falign-loops`/`DCC_MIR_ALIGN_LOOPS` 仍可显式覆盖）；函数分段
+    `.text.hot`/`.text.unlikely` 与 hot 函数 `-O2` 常量循环展开沿用上一轮。
+
+- **更大范围自动向量化与向量内存收口**：
+  - AST loop-opt 元素级向量化从「单语句二元运算」扩到：
+    * 最多 8 条直线元素赋值共享同一向量循环（保持语句顺序）；
+    * 标量操作数提升为循环外广播向量（`__dcc_vecb_N`），支持
+      `dst[i] = a[i] + c`、`d[i] = a[i] * 2.5f`、`d[i] = v` 等；
+    * 允许同指针原位读写（`a[i] = a[i] op b[i]`），仍要求所有参与的数组参数带
+      `restrict`；校验元素类型一致、RHS 纯运算/无调用、索引只用归纳变量；
+    * 覆盖 `Long/ULong/LongLong/ULongLong` 的位运算/加减；新增 16-bit 整数乘法
+      `Pmullw` packed 指令；
+  - MIR `emit_mov_xmm_rr` 支持 16 字节 XMM 寄存器拷贝（`movdqu xmm,xmm`），供
+    `frame_memory` pass 转发 16B 值；
+  - 新增 `isel::optimize_frame_memory`（`DCC_MIR_MEM_FWD=0` 可 A/B 关闭）：
+    * 在基本块内对非逃逸 `FrameAddr` 槽位和精确指针地址做 `Store → Load`
+      转发（宽度 16/8，类/宽度一致，volatile 与调用/原子/汇编/融合写全部清空缓存）；
+    * 地址逃逸分析把原子槽、内联汇编槽、spill 槽、volatile/带下标访问与
+      `-g` 的 debug 槽全部排除；对完全没有剩余 load 的安全槽删除所有非 volatile
+      store，并清理死 `FrameAddr`/地址计算；
+    * 向量化加法循环的产物从每迭代多次栈槽往返收敛为
+      `movdqu a; movdqu b; paddd; movdqu store` 四指令核心。
+  - 新增/扩展测试：`loop_opt` 多语句+广播/int16 乘/浮点缩放/拒绝非 restrict 与
+    调用体单测，`isel` 帧槽转发/逃逸/原子安全单测，`frame` PGO-hot 分支布局单测，
+    `opt_autovec_broadcast_multistmt_o3` gcc -O0 交叉运行测试。
+
+验证与基准（相对 `0031ad50`，绑核 `taskset -c 2`）：
+- `make test`：6352 passed / 0 failed（含新增 9 个测试与全部 fixtures/selftest）。
+- `make opt-eq`：0 OPT-DIFF / 0 COMPILE-FAIL（compile-only=99、source-reject=6）。
+- `cargo clippy --all-targets -- -D warnings`、`make rex-hygiene`、`make bootstrap`
+  （8 passed / 0 failed）全部通过。
+- Callgrind（SQLite speedtest1 `main`）：总数 Ir 20.213G → 20.195G（−18.4M，
+  −0.09%），其中 `balance_nonroot` 641.3M → 630.7M、`speedtest1_run`
+  532.9M → 487.9M；VdbeExec 基本持平（+0.24%，寄存器颜色/拷贝排序互换）。
+- 绑核 wall 中位数：`main` 5 轮 1.884s → 1.822s（−3.3%）；
+  `main,cte,orm,fp` 3 轮 5.410s → 5.159s（−4.6%，宿主噪声约 ±1–2%）。
+- SQLite O2/O3 `main,cte,orm,fp` `--verify` Hash 均与 gcc 一致：
+  `65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`；
+  图灵机 O0–O3 四个正确性用例 Hash 与 gcc 逐档一致。

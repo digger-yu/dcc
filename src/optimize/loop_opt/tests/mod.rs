@@ -165,3 +165,56 @@ fn pgo_hot_function_unrolls_at_o2() {
     let dump = format!("{body:?}");
     assert!(!dump.contains("For {"), "hot 函数在 -O2 应展开常量 trip 循环: {dump}");
 }
+
+fn autovec_dump(src: &str) -> String {
+    let (prog, diags) = crate::parser::parse(src.as_bytes(), "autovec-test.c");
+    assert!(
+        diags
+            .iter()
+            .all(|d| !matches!(d.sev, crate::diagnostics::Severity::Error)),
+        "parse errors: {diags:?}"
+    );
+    let (mut module, _) = crate::ir::lower(prog).expect("lower");
+    run_with_target(&mut module, 3, false, 0, true);
+    format!("{:?}", module.source())
+}
+
+#[test]
+fn autovec_multi_statement_with_broadcast() {
+    let dump = autovec_dump(
+        "void f(int * restrict d, int * restrict e, const int * restrict a, int b, int n) {\n\
+         for (int i = 0; i < n; i++) { d[i] = a[i] + b; e[i] = a[i] ^ b; }\n\
+         }\n",
+    );
+    assert!(dump.contains("Vector("), "expected vectorized AST: {dump}");
+    assert!(dump.contains("__dcc_vecb_"), "expected hoisted scalar broadcast: {dump}");
+}
+
+#[test]
+fn autovec_int16_mul_and_float_scale() {
+    let mul16 = autovec_dump(
+        "void f(short * restrict d, const short * restrict a, const short * restrict b, int n) {\n\
+         for (int i = 0; i < n; i++) d[i] = a[i] * b[i];\n}\n",
+    );
+    assert!(mul16.contains("Vector("), "expected short mul vectorization: {mul16}");
+    let scale = autovec_dump(
+        "void f(float * restrict d, const float * restrict a, int n) {\n\
+         for (int i = 0; i < n; i++) d[i] = a[i] * 2.5f;\n}\n",
+    );
+    assert!(scale.contains("Vector("), "expected float broadcast vectorization: {scale}");
+    assert!(scale.contains("__dcc_vecb_"), "expected hoisted float broadcast: {scale}");
+}
+
+#[test]
+fn autovec_requires_restrict_and_pure_body() {
+    let alias = autovec_dump(
+        "void f(int *d, int *e, const int *a, int n) {\n\
+         for (int i = 0; i < n; i++) d[i] = a[i] + e[i];\n}\n",
+    );
+    assert!(!alias.contains("Vector("), "non-restrict pointers must not vectorize: {alias}");
+    let impure = autovec_dump(
+        "int g(int);\nvoid f(int * restrict d, const int * restrict a, int n) {\n\
+         for (int i = 0; i < n; i++) d[i] = g(a[i]);\n}\n",
+    );
+    assert!(!impure.contains("Vector("), "calls in body must not vectorize: {impure}");
+}
