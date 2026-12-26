@@ -1901,11 +1901,15 @@ fn run_ssa_passes(
             let Decl::Func(f) = d else { continue };
             let Some(body) = &f.body else { continue };
             let unstructured = crate::ssa::structure::has_unstructured_flow(body);
+            // MIR lowers the SSA CFG directly and never rebuilds C source, so
+            // label/goto/computed-goto blocks (including the synthetic labels
+            // emitted by AST inlining for early returns) are representable and
+            // must stay eligible for the per-function SSA pass pipeline.  The
+            // legacy AST-roundtrip path still needs the structured-only gate.
             if crate::ssa::structure::ssa_admission_reject(f).is_some()
                 || func_has_unsafe_ssa_pattern(f, unstructured)
                 || func_refs_volatile(f, &volatile_globals)
                 || rt_cone.contains(f.name.name.as_str())
-                || unstructured
                 || (!unstructured && crate::ssa::structure::structured_reject(body).is_some())
             {
                 continue;

@@ -449,3 +449,193 @@ Callgrind（SQLite O2，`speedtest1 --testset main --memdb :memory:`）：dcc �
    PGO/压力感知的统一内联器、循环规范化/backedge fallthrough、O3 受控
    unroll/peeling、SSE/AVX 向量化与机器层成本模型尚未全部落地；这正是剩余
    1.2–1.5× 差距的主要来源。
+
+## 6. 第二轮分析（2026-12-26 下午）
+
+### 6.1 新定位到的 SSA → AST → MIR 根因与已落地改动
+
+1. **MIR 路径误把“带标签/goto 的函数”整体排除在 SSA pass 之外**
+   - `src/optimize/opt/pipeline.rs` 的 `mir_owns_ra` 分支仍沿用了旧
+     `run_ssa_passes` 的 `|| unstructured` 拒绝条件。AST 内联器会把被内联函数的
+     提前 return 改写成 `label.__inl*` + `goto`，于是任何内联了带提前返回小
+     helper 的函数（图灵机 `main` 的 `search_card`，以及 SQLite 的大量函数）
+     都被直接跳过全部 per-function SSA pass，只保留 MIR 后端的局部规则。
+   - MIR 路径直接 lower SSA CFG，不经过 AST 重建，label/goto/计算 goto 本来就在
+     `ssa::build` 与 `mir::lower` 的支持范围内。现已在 `mir_owns_ra` 路径移除
+     `unstructured` 拒绝（legacy AST 往返路径保持不变），让这些函数真正进入
+     SCCP / GVN / LICM / DSE 管线。
+2. **空指针 cast 没有作为常量传播，制造全函数常驻的 0 vreg**
+   - 源码 `p != NULL` 在 SSA 里是 `Cast((void*)0)` → `Bin Ne(%p, %cast)`。
+     SCCP 的 `type_bits` 只接受整数类型，指针 cast 不进入常量表；MIR lower
+     于是为每个 `NULL` 生成 `mov $0, vreg`，RA 再把该零值放到 callee-saved
+     寄存器跨调用保活（图灵机里 `%rbp=0` 占掉一个热寄存器），比较也退化成
+     `cmp %rbp,%rbx` 而不是 `test %rbx,%rbx`。
+   - 已修：SSA SCCP 允许 `Type::Ptr(_)` 传播整数常量 0，`replace_op` 同步接受
+     指针零常量；MIR `select_instructions` 把单次使用的立即数 `Mov` 折进
+     `CmpSet` 的任一侧；`emit_cmp` 对 `Imm(0)` 发 `test r,r`。
+3. **纯地址计算没有参与 SSA GVN**
+   - `val_key` 不识别 `MemberAddr` / `IndexAddr`，所以 `card->state[val]` 的
+     基址/下标地址在同一条语句里被重复算出，跨调用也不复用（图灵机热循环
+     出现两次 `imul $12` 和一次值溢出）。
+   - 已修：`ValKey` 增加纯地址形态 `MemberAddr` / `IndexAddr`，地址形成可跨
+     调用、跨基本块做公共子表达式消除；地址计算不读内存，不受内存写屏障影响。
+4. **4 字节自拷贝的零扩展证明不完整**
+   - `remove_redundant_width4_self_moves` 只认 32 位写零扩展，不认
+     `mov64(reg, 0..u32::MAX)` 也已经把高 32 位清零，导致图灵机循环每次迭代
+     残留 2 条 `mov %r15d,%r15d`。
+   - 已修：`phys_def_zeroes_upper32` 识别能容纳于 u32 的 64 位非负立即数。
+5. **两项负收益实验（已回退，供后续避免重走）**
+   - 尝试把 `compute_block_weights` 改为“branch/dispatch 概率 + 环路嵌套权重”。
+     该模型确实把 `sqlite3VdbeExec` 的 `nVmStep` 从栈槽搬进 callee-saved 寄存器，
+     VdbeExec 动态 Ir −192M、全程序 −223M（−1.1%），但 VdbeExec 代码从
+     0x8c32 增到 0x91d3，墙钟反而慢约 1.5%：减少 Ir 不等于减少关键延迟，且
+     改变了当前依赖的块布局/溢出组合。已回退，后续必须用“分支概率 + 布局/对齐 +
+     压力感知 split”整体方案，而不是只改 spill 排序。
+   - 尝试把“源寄存器事实已满足目标规范化形状”的收窄/等宽 `Convert` 也降成
+     `Mov`（hot OP_Column 里的 `movzx eax,sil` 一类）。静态 `movzx/movsx` 有
+     下降，但最终 wall 反而慢约 2%，同样回退。
+6. **结果**
+   - 图灵机 `-O2` 单次约 101–106ms（gcc 85–90ms，约 1.17×，第一轮末为
+     1.25×）；`-O3` 约 108–117ms（gcc 92–98ms，约 1.2×，第一轮末为 1.47×，
+     已回到 `O3 ≈ O2` 附近）。
+   - SQLite O2（`main,cte,orm,fp`）：约 5.35–5.39s（gcc 4.03–4.08s，约
+     1.32×，第一轮末 1.357×）；`Verification Hash` 仍为
+     `65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`。
+   - Callgrind（`--testset main --memdb :memory:`，无 `--verify`）：
+     dcc 总 Ir **20,295,394,651**，gcc **16,711,969,190**（1.214×）；
+     `sqlite3VdbeExec` dcc **6,162,213,460** / gcc **5,352,615,233**。
+     门禁：`cargo test --lib` 4252/0、`disasm_snapshot` 通过、`make opt-eq`
+     0 OPT-DIFF/0 COMPILE-FAIL、`clippy -D warnings` 通过。
+
+### 6.2 当前剩余动态差（dcc − gcc = +3.58G Ir）
+
+按 `ir_category.sh`（同一组无 `--verify` 的 main testset 剖面）：
+
+| 类别 | gcc Ir | dcc Ir | 差值 | 倍数 |
+|---|---:|---:|---:|---:|
+| FIELD_LOAD + FIELD_STORE + EXT_FIELD | 2.65G | 3.76G | **+1.11G** | 1.42× |
+| ADDR_CALC (`lea`) | 0.94G | 1.84G | **+0.90G** | 1.96× |
+| BRANCH + CMP_TEST + SETCC | 4.34G | 5.30G | **+0.96G** | 1.22× |
+| EXTEND | 0.47G | 1.02G | **+0.54G** | 2.15× |
+| REG_COPY | 1.39G | 1.88G | **+0.49G** | 1.35× |
+| STACK+FRAME+EXT/PUSH 合并口径 | 2.15G | 2.63G | **+0.48G** | 1.22× |
+| CALL_RET | 0.41G | 0.68G | +0.27G | 1.66× |
+| ALU | 2.28G | 1.48G | −0.80G | 0.65× |
+
+`sqlite3VdbeExec` 内部局部剖面（与 gcc 对比）仍集中在：
+- `STACK_LOAD/STORE`（+77M/+125M）和 `FIELD_LOAD`（+312M，1.84×）；
+- `EXTEND` +170M、`BRANCH` +264M、`ADDR_CALC` +233M、`SETCC` +38M
+  （gcc 4.6M vs dcc 42.5M，9×）；
+- 典型热形态：`test; setcc; movzx; test; jcc` 的布尔物化、循环
+  `nVmStep`/`pc` 类状态等待 spill/reload、`OP_Column` 解码内循环中重复的
+  `movzx`/`mov`/`and $0xffffffff` 和地址中间值。
+
+### 6.3 第二轮优化路线（目标：先压到 ≤1.15×，再跨过 gcc 线）
+
+#### P0（1–2 周，确定性收益，改动集中在 SSA→MIR 契约与机器层选择）
+
+1. **寻址模式直构 / 地址下沉（针对 ADDR_CALC +0.90G 与 FIELD/EXT_FIELD +1.11G）**
+   - 在 SSA 的 `IndexAddr` / `MemberAddr` / `Load` / `Store` 之间保留
+     `base + index*scale + disp` 形状，`mir::lower` 直接生成 `MemOperand`，
+     不再先物化 `lea` 再访存；扩展 `mem_index_from_value` 支持
+     `index*1/2/4/8 + disp`、无符号 32 位索引和常量下标合并。
+   - 让 `fuse_address_ops` / `fuse_lea_chains` 覆盖 `FrameAddr`、结构体成员链、
+     `IndexAddr` 的单一使用场景；单使用地址结果不允许占寄存器（可重物化，
+     或直接折进内存操作数）。
+   - 验收：VdbeExec `ADDR_CALC` 与 `EXT_FIELD` 至少降 30%；SQLite 总 Ir 再降
+     ≥400M；不得增加 spill/帧访问。
+2. **flags 一等公民：比较直接消费、消除布尔物化与多余分支**
+   - 让 `CmpSet` 到 `Branch`/`Select`/`Cmov` 之间允许经过 `Mov`/`Convert`/
+     `CmpSet(bool != 0)` 与块边界单使用 phi；扩大 `mark_branch_only_cmps` 与
+     `simplify_compare_truth`，把 `setcc+movzx+test` 折成单一 `cmp/test + jcc`。
+   - 对 `int` 布尔临时量在 MIR 建立“仅用于分支”的事实；对 `Branch` 直接
+     从比较条件发 `jcc`，保留 `CmpSetMem` 内存比较。
+   - 循环布局：通用 backedge fallthrough / loop rotation，消除每个 latch 的
+     无条件 `jmp`；块布局让热分支 fallthrough 而不是跳到远端。
+   - 验收：VdbeExec `SETCC` 降到 gcc 的 ≤2×（目前 9×），`BRANCH` 差值降 ≥40%；
+     图灵机热循环每轮指令数再降 1–2 条；SQLite 总 `CMP_TEST+BRANCH+SETCC`
+     降 ≥300M。
+3. **寄存器分配：live-range splitting + 热块局部重着色**
+   - 当前整 vreg 图着色把“在巨大 switch 内跨很多互斥 case 活着的值”按整条
+     live range 决策，导致 `nVmStep`/`pc`/光标指针等状态在栈槽与
+     callee-saved 寄存器之间非此即彼；前一轮实验也证明单改权重会以
+     Ir 换 wall。
+   - 在 CFG/循环边界对跨大 switch/call 的 vreg 做 split：热 header/latch 保留
+     在 callee-saved，冷 case/调用区只保留局部片段；spill 后允许 remat
+     （常量/地址/单次 `Convert`/`Mov`）。扩展 spill-load 融合到 ALU/CMP/
+     CMOV 及 spill-store→load 跨块转发，合并相邻 spill slot。
+   - 代价模型同时计入：动态 use/def、call 窗口 save/restore、spill 槽实际
+     读写宽度、remat 代价、块布局后的代码尺寸；必须同时看 wall 与 `.text`，
+     禁止再出现“Ir 降 1.1% / wall 升 1.5%”的纯排序优化。
+   - 验收：VdbeExec 热循环状态零栈槽往返；VdbeExec `STACK_LOAD/STORE` 降 ≥40%；
+     SQLite wall 降 ≥4%。
+4. **EXTEND / REG_COPY 语义收口（+0.54G / +0.49G）**
+   - 把位宽/符号/known-bits 事实贯穿 load→alu→cmp→store，扩展已有 post-RA
+     事实传播到跨块、跨 Mov/Convert 链；对 32 位写已清零高位的路径去掉
+     `movsxd/movzx`，对已知非负循环索引去掉无谓的 32→64 扩展。
+   - 修正本轮尝试暴露的约束：只在目标表示已规范化且**不增加 Mov/代码尺寸**
+     时消除 Convert；不要用 `mov` 代替 `movzx` 制造额外指令。
+   - post-RA 并行拷贝合并/phi-edge 拷贝消除，调用参数/返回值 move hint 覆盖
+     `%rdi..%r9`/`%rax`；避免二地址 lowering 后残留 `mov rbp,rbx` 类拷贝。
+   - 验收：EXTEND 与 REG_COPY 差值各降 ≥30%，`.text` 不增。
+5. **IPA-CP / IPA-SRA / 调用开销（CALL_RET +0.27G）**
+   - SQLite gcc 参照里大量 `.isra`/`.part` 特化函数，dcc 目前只有少量
+     `__dcc_spec_*`；在现有 `ipa.rs`/`ipa_sra.rs` 上补常量实参/未用形参
+     克隆与 no-write/返回范围事实，优先静态小 helper，并统一进压力感知
+     内联代价模型（调用点热度 × 调用者寄存器压力 × callee 大小）。
+   - 验收：VdbeExec/OP_Column 路径中小 helper 调用直接内联或特化；CALL_RET
+     差值降 ≥30%，编译期不明显回退。
+
+#### P1（4–8 周，中端与内存优化，目标压到 ~1.0×）
+
+6. **字段级内存优化与别名事实**
+   - SROA 扩展到嵌套结构体/数组字段、逃逸分析；`restrict`/`strict_aliasing`/
+     no-write call 事实贯穿 AST→SSA→MIR 的 load-store 转发、DSE、跨块 load
+     CSE；做字段级 store-to-load forwarding 和只读 load CSE，消除
+     FIELD_LOAD/STORE 与 EXT_FIELD 的额外访存。
+7. **真正的归纳变量/循环强度削减与规范化**
+   - 把 `ssa::passes::ivop` 从乘常量替换升级为指针/整数归纳变量
+     strength reduction（`i*C+K` 变加法链、消除循环内 imul/movsxd），
+     配合非负索引证明、loop rotate、latch fallthrough；LICM/lmem 引入
+     别名与压力门，防止把大量地址提升到热头制造 spill。
+   - 验收：图灵机 O1/O2 ≤1.05×；SQLite 循环热点 `ADDR_CALC`/`BRANCH` 再降。
+8. **布局、对齐、热冷分离**
+   - 建立真实块频率（PGO 或静态 + 调用权重），统一驱动 RA/布局/对齐；
+     热循环头 16/32 字节对齐、冷块后置/分节、尾合并、switch 相对跳表；
+     把 `-O3` 的冷错误路径内联（如图灵机 `print_usage` 被内联进 `main` 导致
+     热循环位置漂移）纳入成本门，锁定 `O3 ≤ O2`。
+   - 验收：同代码循环的 wall 不再因函数大小/布局漂移 >2%；`.text` 增长受预算。
+
+#### P2（8 周以上，跨过 gcc 线）
+
+9. **PGO + 统一优化器**
+   - 用 profile 驱动 inline/unroll/peel/block layout/热冷拆分/函数排序；
+     O3 的展开/peeling 只对热循环且在寄存器压力/代码增长预算内开启；
+     消除 O3 代码膨胀和 I-cache 回退。
+10. **SSE/AVX 向量化与机器成本模型**
+    - 为可证明 unit-stride、无别名、可向量化的整数/浮点循环做 SSE2/AVX2
+      向量化；完善 libc memcpy/memset/strlen 小长度内联展开；MIR 指令选择
+      从规则堆叠转为局部成本模型（Lea vs add/shl vs mov、cmov vs branch、
+      短编码、mem operand、三操作数 imul），把 flags/寻址模式/宽度事实显式
+      记录在 MIR。
+    - 验收：SQLite 与图灵机 `-O0..-O3` 全部 <1.0×（目标 0.85–0.95×），同时
+      维持编译期领先、RSS 与确定性门禁。
+
+### 6.4 固定验收探针（建议加入脚本门禁）
+
+- `sqlite3VdbeExec`（callgrind `main` testset）：
+  - 动态 `STACK_LOAD/STORE`（热点状态不得落栈）；
+  - 动态 `ADDR_CALC`（`lea`）与 `EXT_FIELD`；
+  - 动态 `SETCC` 与 `test;setcc;movzx;test;jcc` 模式计数；
+  - 热循环每轮指令数（图灵机 `bb5`）。
+- 每次优化同时记录：总 Ir、SQLite/Turing 交替 A/B wall 中位数、`.text`、
+  编译期、Hash 一致性；IR 下降但 wall/代码尺寸回退的方案不得合入。
+
+### 6.5 里程碑
+
+- 当前：SQLite O2 ~1.32×，Turing O2 ~1.17× / O3 ~1.2×，`O0` 已明显快于 gcc。
+- P0 后：SQLite O2 ≤1.15×，Turing O1/O2 ≤1.05×，`O3 ≤ O2`；VdbeExec 状态
+  零栈往返、SETCC 与 EXT_FIELD 明显收敛。
+- P1 后：SQLite O2 ≤1.0×，O1/O3 同量级；Turing O1/O2/O3 ≤1.0×。
+- P2 后：SQLite / 图灵机四档全部稳定 <1.0×，且编译期、RSS、确定性门禁
+  保持通过。

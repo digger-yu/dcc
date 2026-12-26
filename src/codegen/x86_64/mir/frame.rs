@@ -1906,6 +1906,13 @@ fn phys_def_zeroes_upper32(kind: &MirInstKind, dst: PhysReg) -> bool {
         | MirInstKind::CmovCmp {
             dst: d, width: 4, ..
         } => *d == Reg::Phys(dst),
+        // Loading a non-negative immediate that fits in u32 produces a
+        // canonical zero-extended 64-bit value as well.
+        MirInstKind::Mov {
+            dst: d,
+            src: Value::Imm(x),
+            width: 8,
+        } => *d == Reg::Phys(dst) && (*x as u64) <= u32::MAX as u64,
         MirInstKind::AluMem { dst: d, mem, .. } => *d == Reg::Phys(dst) && mem.width == 4,
         MirInstKind::Load {
             dst: d,

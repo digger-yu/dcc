@@ -2733,6 +2733,10 @@ fn select_instructions(mir: &mut MirFunction) {
             // Rewrite operands with a second match to avoid borrowing the
             // instruction kind while assigning the Value.
             let mut replace: Option<(Reg, i64)> = None;
+            // `(is_lhs, reg, value)` for CmpSet immediate folding.  Keeping a
+            // pointer null-check as `cmp reg, 0` / `test reg, reg` avoids
+            // pinning a zero constant in a callee-saved register across calls.
+            let mut cmp_replace: Option<(bool, Reg, i64)> = None;
             match &inst.kind {
                 MirInstKind::Imul {
                     src: Value::Reg(r),
@@ -2758,6 +2762,32 @@ fn select_instructions(mir: &mut MirFunction) {
                         replace = Some((*r, k));
                     }
                 },
+                MirInstKind::CmpSet {
+                    lhs,
+                    rhs,
+                    width,
+                    is_float: false,
+                    ..
+                } => {
+                    let fits =
+                        |k: i64| *width != 8 || (k >= i32::MIN as i64 && k <= i32::MAX as i64);
+                    if let Value::Reg(r) = lhs {
+                        if let Some(&(k, mw)) = imm_def.get(r) {
+                            if mw == *width && fits(k) {
+                                cmp_replace = Some((true, *r, k));
+                            }
+                        }
+                    }
+                    if cmp_replace.is_none() {
+                        if let Value::Reg(r) = rhs {
+                            if let Some(&(k, mw)) = imm_def.get(r) {
+                                if mw == *width && fits(k) {
+                                    cmp_replace = Some((false, *r, k));
+                                }
+                            }
+                        }
+                    }
+                },
                 _ => {},
             }
             if let Some((r, k)) = replace {
@@ -2770,6 +2800,16 @@ fn select_instructions(mir: &mut MirFunction) {
                         *count = Value::Imm(k);
                     },
                     _ => {},
+                }
+            }
+            if let Some((is_lhs, r, k)) = cmp_replace {
+                consumed_imm.insert(r);
+                if let MirInstKind::CmpSet { lhs, rhs, .. } = &mut inst.kind {
+                    if is_lhs {
+                        *lhs = Value::Imm(k);
+                    } else {
+                        *rhs = Value::Imm(k);
+                    }
                 }
             }
         }

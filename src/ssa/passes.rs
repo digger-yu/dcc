@@ -1987,13 +1987,23 @@ pub fn sparse_conditional_constant_propagation(func: &mut Function) -> bool {
                         // 本表的值是无类型的 i128，只有**整数类**变量能代表它；浮点/
                         // long double 名字一旦入表，后面的替换就把 ABI 类型类换掉了
                         // (见 `replace_op` 的根因说明)。
-                        if type_bits(&d.ty).is_none() {
+                        //
+                        // Null pointer casts (`(void*)0`) are the one pointer
+                        // shape worth propagating: every `p == NULL` would
+                        // otherwise materialise a zero vreg (occupying a
+                        // callee-saved register or forcing a reg-reg compare).
+                        // Only the integer constant 0 is allowed through.
+                        let ptr_ty = matches!(d.ty, Type::Ptr(_));
+                        if type_bits(&d.ty).is_none() && !ptr_ty {
                             continue;
                         }
                         // Mask constant to destination type width to avoid
                         // i128 sign-extension issues (e.g. ~0U must be
                         // 0xFFFFFFFF, not -1 in i128).
                         let cv = mask_to_type(cv, &d.ty);
+                        if ptr_ty && cv != 0 {
+                            continue;
+                        }
                         if consts.get(&d.name()) != Some(&cv) {
                             consts.insert(d.name(), cv);
                             changed = true;
@@ -5514,7 +5524,9 @@ fn int_operand_val(o: &Operand) -> Option<i128> {
 
 fn replace_op(o: &mut Operand, consts: &HashMap<String, i128>) {
     if let Operand::Var(v) = o {
-        if type_bits(&v.ty).is_none() {
+        let is_ptr_zero =
+            matches!(v.ty, Type::Ptr(_)) && consts.get(&v.name()).is_some_and(|c| *c == 0);
+        if type_bits(&v.ty).is_none() && !is_ptr_zero {
             return;
         }
         if let Some(c) = consts.get(&v.name()) {
@@ -6659,6 +6671,12 @@ enum ValKey {
     Load(String),
     Member(String, String, String),
     Index(String, String, String),
+    /// Pure address formation: computing `&obj.field` / `&arr[idx]` never
+    /// reads memory, so identical addresses are common subexpressions even
+    /// across calls and blocks (for example `card->state[val]` used before
+    /// and after a call).
+    MemberAddr(String, String, String, String, bool),
+    IndexAddr(String, String, String),
 }
 
 /// 一个**值身份** = 表达式形状 + 结果的表示。
@@ -7711,6 +7729,24 @@ fn val_key(k: &InstKind, dest_ty: &Type) -> Option<ValKey> {
         InstKind::IndexLoad { arr, idx, ty, .. } => {
             Some(ValKey::Index(operand_identity(arr), operand_identity(idx), type_tag_of(ty)?))
         },
+        InstKind::MemberAddr {
+            obj,
+            obj_ty,
+            field,
+            ty,
+            is_arrow,
+        } => Some(ValKey::MemberAddr(
+            operand_identity(obj),
+            field.clone(),
+            type_tag_of(obj_ty)?,
+            type_tag_of(ty)?,
+            *is_arrow,
+        )),
+        InstKind::IndexAddr { arr, idx, ty } => Some(ValKey::IndexAddr(
+            operand_identity(arr),
+            operand_identity(idx),
+            type_tag_of(ty)?,
+        )),
         _ => None,
     }
 }
