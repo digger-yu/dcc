@@ -149,10 +149,16 @@ macro_rules! p16_rot_split_loads {
         }
         let (kd, kr) = best.expect("函数体里应能找到回边（循环还在）");
         let hits = |r: std::ops::Range<usize>| -> usize {
-            // 指纹取 `movsxd (`：每次下标载入恰好一条（地址形成可被全局值编号
-            // 提升到循环外，因此不能再用 `lea idx(%rip)` 当每次载入的代理；
-            // `movsxd (` 只匹配从内存取下标，寄存器符号扩展不计入）。
-            lines[r].iter().filter(|l| l.contains("movsxd (")).count()
+            // Fingerprint: one scaled-index array load from `idx` per stage.
+            // 32-bit loads now use `mov` (zero-extended) instead of `movsxd`,
+            // so match either mnemonic with a `,4)` SIB index.
+            lines[r]
+                .iter()
+                .filter(|l| {
+                    let t = l.trim_start();
+                    (t.starts_with("mov ") || t.starts_with("movsxd ")) && t.contains(",4),")
+                })
+                .count()
         };
         (hits(0..kd), hits(kd..kr + 1), hits(kr + 1..lines.len()))
     }};

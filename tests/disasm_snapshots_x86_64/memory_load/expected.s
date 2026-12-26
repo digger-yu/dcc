@@ -7,7 +7,7 @@ movswq (%rdi),%rax
 ret
 <nop padding>
 l_i:
-movslq (%rdi),%rax
+mov (%rdi),%eax
 ret
 <nop padding>
 l_l:

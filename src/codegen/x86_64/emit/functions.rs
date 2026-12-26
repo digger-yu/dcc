@@ -126,7 +126,7 @@ impl Codegen {
         // 临时探针（DCC_DUMP_LEFTOVER）：列出「内联之后仍被直接调用」的强制内联函数，
         // 用来定位“某个调用点没能内联、于是要发射一份带 asm goto 的外带副本”的现场。
         if std::env::var_os("DCC_DUMP_LEFTOVER").is_some() {
-            let names: std::collections::HashSet<String> =
+            let names: crate::common::fast_hash::FastStrSet =
                 top_funcs.iter().map(|f| f.name.name.to_string()).collect();
             for f in &top_funcs {
                 let (calls, _) = crate::ssa::passes::collect_func_refs(f, &names);
@@ -145,7 +145,7 @@ impl Codegen {
                 }
             }
         }
-        let auto_mir_parallel = self.opt_level >= 2
+        let auto_mir_parallel = self.opt_level >= 1
             && crate::codegen::x86_64::mir::is_enabled_at(self.opt_level)
             && self.relocatable
             && !self.emit_asm_text

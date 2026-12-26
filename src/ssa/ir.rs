@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{BinOp, Expr, Type, UnOp};
+use crate::common::fast_hash::{FastSet, FastStrBuildHasher, FastStrMap};
 use crate::diagnostics::Span;
 
 use crate::ssa::rebuild::inst_has_side_effect;
@@ -394,6 +395,170 @@ impl Clone for OrderedNameSet {
     }
 }
 
+/// Zero-allocation map keyed by `(SsaVar::base, SsaVar::version)`.
+///
+/// The SSA→AST rebuild path looks up `env`/`subst` for nearly every operand.
+/// `HashMap<String, _>` would require constructing `format!("{base}.{version}")`
+/// on every lookup via `SsaVar::name()`; indexing by base (borrowed `&str`) plus
+/// a small per-base version vector avoids that allocation while preserving the
+/// versioned SSA semantics.
+#[derive(Debug)]
+pub struct SsaMap<V> {
+    names: Vec<String>,
+    index: FastStrMap<u32>,
+    slots: Vec<Vec<Option<V>>>,
+    undo: Vec<(u32, u32, Option<V>)>,
+    scope_depth: u32,
+}
+impl<V> Default for SsaMap<V> {
+    fn default() -> Self {
+        Self {
+            names: Vec::new(),
+            index: FastStrMap::default(),
+            slots: Vec::new(),
+            undo: Vec::new(),
+            scope_depth: 0,
+        }
+    }
+}
+impl<V> Clone for SsaMap<V>
+where
+    V: Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            names: self.names.clone(),
+            index: self.index.clone(),
+            slots: self.slots.clone(),
+            undo: Vec::new(),
+            scope_depth: 0,
+        }
+    }
+}
+impl<V> SsaMap<V> {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+    pub(crate) fn with_capacity(n: usize) -> Self {
+        Self {
+            names: Vec::with_capacity(n),
+            index: HashMap::with_capacity_and_hasher(n, FastStrBuildHasher),
+            slots: Vec::with_capacity(n),
+            undo: Vec::new(),
+            scope_depth: 0,
+        }
+    }
+    /// Begin a rollback scope; insertions while any scope is active are logged.
+    pub(crate) fn scope_enter(&mut self) -> usize {
+        self.scope_depth += 1;
+        self.undo.len()
+    }
+    /// Roll back all inserts after `mark` and leave the scope.
+    pub(crate) fn scope_leave(&mut self, mark: usize) {
+        while self.undo.len() > mark {
+            let (bi, version, old) = self.undo.pop().expect("undo nonempty");
+            match old {
+                Some(v) => {
+                    let _ = self.insert_at(bi, version, v);
+                },
+                None => self.clear_at(bi, version),
+            }
+        }
+        self.scope_depth = self.scope_depth.saturating_sub(1);
+    }
+    fn ensure_base(&mut self, base: &str) -> u32 {
+        if let Some(&i) = self.index.get(base) {
+            return i;
+        }
+        let i = self.names.len() as u32;
+        self.names.push(base.to_owned());
+        self.index.insert(base.to_owned(), i);
+        self.slots.push(Vec::new());
+        i
+    }
+    pub(crate) fn base_index(&mut self, base: &str) -> u32 {
+        self.ensure_base(base)
+    }
+    pub(crate) fn get_at(&self, base_idx: u32, version: u32) -> Option<&V> {
+        self.slots
+            .get(base_idx as usize)?
+            .get(version as usize)?
+            .as_ref()
+    }
+    pub(crate) fn insert_at(&mut self, base_idx: u32, version: u32, val: V) -> Option<V> {
+        let vec = self.slots.get_mut(base_idx as usize)?;
+        let idx = version as usize;
+        if idx >= vec.len() {
+            vec.resize_with(idx + 1, || None);
+        }
+        vec[idx].replace(val)
+    }
+    pub(crate) fn clear_at(&mut self, base_idx: u32, version: u32) {
+        if let Some(vec) = self.slots.get_mut(base_idx as usize) {
+            if let Some(slot) = vec.get_mut(version as usize) {
+                *slot = None;
+            }
+        }
+    }
+    pub(crate) fn clear(&mut self) {
+        self.names.clear();
+        self.index.clear();
+        self.slots.clear();
+    }
+    pub(crate) fn get(&self, v: &SsaVar) -> Option<&V> {
+        let bi = *self.index.get(v.base.as_str())?;
+        self.get_at(bi, v.version)
+    }
+    pub(crate) fn get_mut_or_insert_with(&mut self, v: &SsaVar, f: impl FnOnce() -> V) -> &mut V {
+        let bi = self.ensure_base(v.base.as_str()) as usize;
+        let vec = &mut self.slots[bi];
+        let idx = v.version as usize;
+        if idx >= vec.len() {
+            vec.resize_with(idx + 1, || None);
+        }
+        vec[idx].get_or_insert_with(f)
+    }
+    pub(crate) fn contains_key(&self, v: &SsaVar) -> bool {
+        self.get(v).is_some()
+    }
+    pub(crate) fn insert(&mut self, v: &SsaVar, val: V) {
+        let bi = self.ensure_base(v.base.as_str());
+        let vec = &mut self.slots[bi as usize];
+        let idx = v.version as usize;
+        if idx >= vec.len() {
+            vec.resize_with(idx + 1, || None);
+        }
+        let old = vec[idx].replace(val);
+        if self.scope_depth > 0 {
+            self.undo.push((bi, v.version, old));
+        }
+    }
+    pub(crate) fn get_name(&self, name: &str) -> Option<&V> {
+        let (base, version) = parse_ssa_name(name);
+        let bi = *self.index.get(base)?;
+        self.get_at(bi, version)
+    }
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
+        self.slots
+            .iter()
+            .flat_map(|slots| slots.iter().filter_map(|o| o.as_ref()))
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.values().count()
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.values().next().is_none()
+    }
+}
+fn parse_ssa_name(name: &str) -> (&str, u32) {
+    match name.rsplit_once('.') {
+        Some((base, v)) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => {
+            (base, v.parse::<u32>().unwrap_or(0))
+        },
+        _ => (name, 0),
+    }
+}
+
 impl OrderedNameSet {
     pub fn new() -> Self {
         Self::default()
@@ -458,14 +623,14 @@ pub struct Function {
     pub params: Vec<SsaVar>,
     pub ret_ty: Type,
     pub entry: String,
-    pub blocks: HashMap<String, BasicBlock>,
+    pub blocks: FastStrMap<BasicBlock>,
     /// 顺序遍历的 BB 列表
     pub block_order: Vec<String>,
     /// `unique_bb` 的 next-index cache per prefix, so repeatedly creating
     /// `if.then` / `if.then.0` / ... blocks does not rescan from zero.
-    bb_unique_next: HashMap<String, u32>,
+    bb_unique_next: FastStrMap<u32>,
     /// 全局符号表: 全局变量名 -> SSA 变量 (version=0)
-    pub globals: HashMap<String, SsaVar>,
+    pub globals: FastStrMap<SsaVar>,
     /// 函数是否被标注为 cold
     pub is_cold: bool,
     /// 函数是否被标注为 hot
@@ -484,13 +649,13 @@ pub struct Function {
     /// 必须是保序集合: 迭代序直接决定重建 AST 的声明序, 进而决定栈槽布局。
     pub original_locals: OrderedNameSet,
     /// 原始局部变量的类型 (用于 rebuild_block 保留正确的类型信息)
-    pub local_types: HashMap<String, Type>,
+    pub local_types: FastStrMap<Type>,
     /// 原始局部变量的类型限定符 (volatile/const/restrict),
     /// 用于 SSA→AST 重建时保留 volatile 语义,防止优化器错误移除读写
-    pub local_quals: HashMap<String, crate::ast::QualifierFlags>,
+    pub local_quals: FastStrMap<crate::ast::QualifierFlags>,
     /// 函数参数的类型限定符 (volatile/const/restrict),
     /// 用于别名分析利用 restrict 不别名保证
-    pub param_quals: HashMap<String, crate::ast::QualifierFlags>,
+    pub param_quals: FastStrMap<crate::ast::QualifierFlags>,
     /// 原始局部变量里**用户显式指定了寄存器**的名字：变量名 -> `register asm("...")`
     /// 文本名（只由 `lower::collect_local_decls` 在构建期填写）。
     ///
@@ -501,7 +666,7 @@ pub struct Function {
     /// 换成 RCX 的残值，`get_user_arg_ptr` 给每个 argv 项返回 ERR_PTR(-EFAULT)
     /// （实测：execve 全量 EFAULT）。判据是「函数里出现过这种声明就不进 SSA」，
     /// 本表即该判据的载体，门禁在 `build::build_ssa`。
-    pub local_register_names: HashMap<String, String>,
+    pub local_register_names: FastStrMap<String>,
     /// C++ 零成本异常: 只由 unwinder 进入的落地垫块 (按 lowering 顺序)。
     ///
     /// 它们不在从 entry 可达的正常 CFG 里, `rebuild_block` 的结构化重建走不到;
@@ -586,7 +751,7 @@ pub struct Function {
     ///
     /// 只在两个操作数的 AST 类型**都是整数**时记账（指针算术的 `1` 不该被刷成指针型），
     /// 且只在操作数重建为**裸整常量**时生效 —— 其余形状原本就带着类型，不该被改写。
-    pub bin_operand_tys: HashMap<String, HashMap<u32, (Type, Type)>>,
+    pub bin_operand_tys: FastStrMap<crate::common::fast_hash::FastMap<u32, (Type, Type)>>,
     /// 调用实参在**原始 AST** 里的类型：`dest` 名 -> 各实参类型（只在阶梯会猜错时记）。
     ///
     /// 与 [`Function::bin_operand_tys`] 同源同因：`Operand::Int` 不带类型，重建回 AST
@@ -602,7 +767,7 @@ pub struct Function {
     /// `Operand::Int`，窄化目标类型因此销毁 —— `(unsigned char)0` 重建后成了 `int`，
     /// `__builtin_*_overflow_p` 的第三参数据此把 uchar 目标算成 4 字节）；
     /// 其余情况重建得到的就是真类型，多存一份只会让这张表在改名/克隆后变成噪音。
-    pub call_arg_tys: HashMap<String, Vec<Type>>,
+    pub call_arg_tys: SsaMap<Vec<Type>>,
     /// 旁路分析缓存：支配树 / 后支配 / RPO / 前驱。
     ///
     /// 不参与语义，也不进产物字节。失效协议见 `ssa/analysis.rs`：改写 CFG 的
@@ -618,20 +783,20 @@ impl Function {
             params: Vec::new(),
             ret_ty,
             entry: "entry".to_string(),
-            blocks: HashMap::new(),
+            blocks: FastStrMap::default(),
             block_order: Vec::new(),
-            bb_unique_next: HashMap::new(),
-            globals: HashMap::new(),
+            bb_unique_next: FastStrMap::default(),
+            globals: Default::default(),
             is_cold: false,
             is_hot: false,
             is_noreturn: false,
             fenv_access: false,
             span,
             original_locals: OrderedNameSet::new(),
-            local_types: HashMap::new(),
-            local_quals: HashMap::new(),
-            param_quals: HashMap::new(),
-            local_register_names: HashMap::new(),
+            local_types: Default::default(),
+            local_quals: Default::default(),
+            param_quals: Default::default(),
+            local_register_names: Default::default(),
             eh_unwind_blocks: Vec::new(),
             eh_reentry_labels: Vec::new(),
             goto_labels: Vec::new(),
@@ -640,9 +805,9 @@ impl Function {
             cond_retry: false,
             value_loc: crate::ssa::location::LocMap::empty(),
             local_splits: crate::ssa::location::Splits::default(),
-            const_int_tys: HashMap::new(),
-            bin_operand_tys: HashMap::new(),
-            call_arg_tys: HashMap::new(),
+            const_int_tys: Default::default(),
+            bin_operand_tys: Default::default(),
+            call_arg_tys: SsaMap::new(),
             analysis: RefCell::new(crate::ssa::analysis::AnalysisCache::default()),
         };
         s.add_block("entry".to_string());
@@ -768,12 +933,16 @@ impl Function {
     }
 
     /// 记一笔调用实参在 AST 里的类型（仅 SSA 构建器调用；记账条件见字段注释）。
-    pub fn note_call_arg_tys(&mut self, dest: String, tys: &[Type]) {
+    pub fn note_call_arg_tys(&mut self, dest: &SsaVar, tys: &[Type]) {
         self.call_arg_tys.insert(dest, tys.to_vec());
     }
 
     /// 取回该调用各实参在 AST 里的类型；没记过则 `None` ⇒ 重建保持阶梯行为。
     pub fn call_arg_ty(&self, dest: &str) -> Option<&[Type]> {
+        self.call_arg_tys.get_name(dest).map(|v| v.as_slice())
+    }
+    /// 按 SSA 变量查询调用实参类型，零分配。
+    pub fn call_arg_ty_var(&self, dest: &SsaVar) -> Option<&[Type]> {
         self.call_arg_tys.get(dest).map(|v| v.as_slice())
     }
 
@@ -855,14 +1024,14 @@ pub(crate) fn with_ssa_name<R>(v: &SsaVar, f: impl FnOnce(&str) -> R) -> R {
 /// 为什么住在 `ssa::ir` 而不是各 pass 里各写一份: 这份枚举必须对 `InstKind` **穷举**,
 /// 漏掉一个操作数位置就等于留下一个指向已被删除定义的悬空引用 —— 两处各写一份必然漂移。
 /// `map` 以「旧 SSA 名 → 新 SSA 变量」为键, 只对完全相同的版本生效。
-pub(crate) fn rename_var_ssa(v: &mut SsaVar, map: &HashMap<String, SsaVar>) {
+pub(crate) fn rename_var_ssa(v: &mut SsaVar, map: &FastStrMap<SsaVar>) {
     let replacement = with_ssa_name(v, |name| map.get(name).cloned());
     if let Some(n) = replacement {
         *v = n;
     }
 }
 
-pub(crate) fn rename_operand(o: &mut Operand, map: &HashMap<String, SsaVar>) {
+pub(crate) fn rename_operand(o: &mut Operand, map: &FastStrMap<SsaVar>) {
     if let Operand::Var(v) = o {
         rename_var_ssa(v, map);
     }
@@ -938,7 +1107,7 @@ pub(crate) fn map_term_vars_mut(t: &mut Terminator, f: &mut dyn FnMut(&mut SsaVa
 }
 
 /// 穷举: 新增 `InstKind` 形态时本函数编译失败, 强制同步。
-pub(crate) fn rename_kind_uses(k: &mut InstKind, map: &HashMap<String, SsaVar>) {
+pub(crate) fn rename_kind_uses(k: &mut InstKind, map: &FastStrMap<SsaVar>) {
     match k {
         InstKind::VaArg { ap, .. } => rename_operand(ap, map),
         InstKind::Bin { l, r, .. } => {
@@ -1001,7 +1170,7 @@ pub(crate) fn rename_kind_uses(k: &mut InstKind, map: &HashMap<String, SsaVar>) 
     }
 }
 
-pub(crate) fn rename_term_uses(t: &mut Terminator, map: &HashMap<String, SsaVar>) {
+pub(crate) fn rename_term_uses(t: &mut Terminator, map: &FastStrMap<SsaVar>) {
     match t {
         Terminator::Ret { val: Some(v) } => rename_operand(v, map),
         Terminator::Ret { val: None } => {},
@@ -1023,8 +1192,8 @@ pub(crate) fn rename_term_uses(t: &mut Terminator, map: &HashMap<String, SsaVar>
 ///     (标准 SSA 重命名是按前驱边做的, 这里用「入边前驱是否在体内」等价地做。)
 pub(crate) fn rename_uses_in(
     func: &mut Function,
-    blocks: &HashSet<String>,
-    map: &HashMap<String, SsaVar>,
+    blocks: &FastSet<String>,
+    map: &FastStrMap<SsaVar>,
 ) {
     if map.is_empty() {
         return;
@@ -1120,7 +1289,7 @@ pub(super) fn collect_uses_operand(o: &Operand) -> Vec<String> {
 }
 
 /// Collect SSA variables used by an instruction, keyed by base name.
-fn collect_var_uses_inst(kind: &InstKind, out: &mut HashMap<String, SsaVar>) {
+fn collect_var_uses_inst(kind: &InstKind, out: &mut FastStrMap<SsaVar>) {
     match kind {
         InstKind::Bin { l, r, .. } => {
             collect_var_uses_op(l, out);
@@ -1170,7 +1339,7 @@ fn collect_var_uses_inst(kind: &InstKind, out: &mut HashMap<String, SsaVar>) {
     }
 }
 
-fn collect_var_uses_op(o: &Operand, out: &mut HashMap<String, SsaVar>) {
+fn collect_var_uses_op(o: &Operand, out: &mut FastStrMap<SsaVar>) {
     if let Operand::Var(v) = o {
         out.entry(v.base.clone())
             .and_modify(|existing| {
@@ -1230,37 +1399,62 @@ pub(crate) fn for_each_inst_operand<'a>(kind: &'a InstKind, mut f: impl FnMut(&'
 }
 
 /// 一条指令的**全部操作数** (含 Store 的 src、Call 的参数), 按 IR 结构穷举。
-fn kind_operands(kind: &InstKind) -> Vec<&Operand> {
+pub(crate) fn for_each_operand(kind: &InstKind, mut f: impl FnMut(&Operand)) {
     match kind {
-        InstKind::VaArg { ap, .. } => vec![ap],
-        InstKind::Bin { l, r, .. } => vec![l, r],
-        InstKind::Un { e, .. } | InstKind::Cast { e, .. } | InstKind::Load { e, .. } => vec![e],
-        InstKind::Store { e, src, .. } | InstKind::MemberStore { obj: e, src, .. } => vec![e, src],
-        InstKind::IndexLoad { arr, idx, .. } => vec![arr, idx],
-        InstKind::IndexAddr { arr, idx, .. } => vec![arr, idx],
-        InstKind::IndexStore { arr, idx, src, .. } => vec![arr, idx, src],
-        InstKind::Call { callee, args, .. } | InstKind::Invoke { callee, args, .. } => {
-            let mut v = vec![callee];
-            v.extend(args.iter());
-            v
+        InstKind::VaArg { ap, .. } => f(ap),
+        InstKind::Bin { l, r, .. } => {
+            f(l);
+            f(r);
         },
-        InstKind::MemberLoad { obj, .. } | InstKind::MemberAddr { obj, .. } => vec![obj],
-        InstKind::Select { cond, then_, else_ } => vec![cond, then_, else_],
-        InstKind::InlineAsm { inputs, .. } => inputs.iter().collect(),
+        InstKind::Un { e, .. } | InstKind::Cast { e, .. } | InstKind::Load { e, .. } => f(e),
+        InstKind::Store { e, src, .. } | InstKind::MemberStore { obj: e, src, .. } => {
+            f(e);
+            f(src);
+        },
+        InstKind::IndexLoad { arr, idx, .. } | InstKind::IndexAddr { arr, idx, .. } => {
+            f(arr);
+            f(idx);
+        },
+        InstKind::IndexStore { arr, idx, src, .. } => {
+            f(arr);
+            f(idx);
+            f(src);
+        },
+        InstKind::Call { callee, args, .. } | InstKind::Invoke { callee, args, .. } => {
+            f(callee);
+            for a in args {
+                f(a);
+            }
+        },
+        InstKind::MemberLoad { obj, .. } | InstKind::MemberAddr { obj, .. } => f(obj),
+        InstKind::Select { cond, then_, else_ } => {
+            f(cond);
+            f(then_);
+            f(else_);
+        },
+        InstKind::InlineAsm { inputs, .. } => {
+            for input in inputs {
+                f(input);
+            }
+        },
         InstKind::AddrOf { .. }
         | InstKind::PreservedDecl { .. }
-        | InstKind::EhLandingPad { .. } => Vec::new(),
+        | InstKind::EhLandingPad { .. } => {},
     }
 }
 
+pub(crate) fn for_each_operand_var(kind: &InstKind, mut f: impl FnMut(&SsaVar)) {
+    for_each_operand(kind, |o| {
+        if let Operand::Var(v) = o {
+            f(v);
+        }
+    });
+}
+
 pub(crate) fn kind_operand_ssa_vars(kind: &InstKind) -> Vec<SsaVar> {
-    kind_operands(kind)
-        .into_iter()
-        .filter_map(|o| match o {
-            Operand::Var(v) => Some(v.clone()),
-            _ => None,
-        })
-        .collect()
+    let mut out = Vec::new();
+    for_each_operand_var(kind, |v| out.push(v.clone()));
+    out
 }
 
 /// 终结符里被**读**的 SSA 变量（与 `kind_operand_ssa_vars` 同一事实的终结符侧）。
@@ -1293,12 +1487,19 @@ pub(crate) fn term_operand_ssa_vars(t: &Terminator) -> Vec<SsaVar> {
 /// 该指令是否**读内存** (解引用读 / 读全局对象内容)。内联它等于把这次读**推迟**
 /// 到使用点重放, 因此使用点之前若有任何写内存/调用, 语义就会漂移。
 pub(super) fn inst_reads_memory(kind: &InstKind) -> bool {
-    match kind {
-        InstKind::Load { .. } | InstKind::IndexLoad { .. } | InstKind::MemberLoad { .. } => true,
-        _ => kind_operands(kind)
-            .iter()
-            .any(|o| matches!(o, Operand::SymAddr(..))),
+    if matches!(
+        kind,
+        InstKind::Load { .. } | InstKind::IndexLoad { .. } | InstKind::MemberLoad { .. }
+    ) {
+        return true;
     }
+    let mut reads = false;
+    for_each_operand(kind, |o| {
+        if matches!(o, Operand::SymAddr(..)) {
+            reads = true;
+        }
+    });
+    reads
 }
 
 /// 该指令是否**不能被整条丢弃**: 带副作用, 或是对 volatile 对象的访问
@@ -1357,29 +1558,24 @@ pub(super) fn inst_clobbers_memory(kind: &InstKind) -> bool {
 /// 重建后 `n_1`/`n_2` 都叫 `n`, 所以「写到基名 X」等价于「X 的值在此处变了」。
 /// 除了 SSA `dest`, 还要覆盖经由 `AddrOf` 落到具名对象上的写 (volatile 局部、
 /// 数组元素、结构体字段 —— 它们没有 SSA dest, 却确实改了那个对象)。
-pub(super) fn inst_written_bases(
+pub(super) fn for_each_written_base(
     kind: &InstKind,
     dest: Option<&SsaVar>,
-    addr_base: &HashMap<String, String>,
-) -> Vec<String> {
-    let mut out = Vec::new();
+    addr_base: &SsaMap<String>,
+    mut f: impl FnMut(&str),
+) {
     if let Some(d) = dest {
-        out.push(d.base.clone());
+        f(&d.base);
     }
-    let via_addr = |o: &Operand| -> Option<String> {
-        match o {
-            Operand::Var(s) => addr_base.get(&s.name()).cloned(),
-            _ => None,
-        }
-    };
     let base_operand = match kind {
         InstKind::Store { e, .. } => Some(e),
         InstKind::IndexStore { arr, .. } => Some(arr),
         InstKind::MemberStore { obj, .. } => Some(obj),
         _ => None,
     };
-    if let Some(b) = base_operand.and_then(via_addr) {
-        out.push(b);
+    if let Some(Operand::Var(s)) = base_operand {
+        if let Some(b) = addr_base.get(s) {
+            f(b);
+        }
     }
-    out
 }

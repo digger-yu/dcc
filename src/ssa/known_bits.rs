@@ -21,7 +21,8 @@
 // 不改元数据/不删具名赋值），以及少量有明确恒等条件下的掩码消除、常量条件
 // 三元化简与分支条件折叠。所有改写重复运行幂等。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use crate::common::fast_hash::{FastMap as HashMap, FastSet as HashSet};
+use std::collections::VecDeque;
 
 use crate::ast::{BinOp, Type, UnOp};
 use crate::ssa::{Function, InstKind, Operand, Phi, SsaVar, Terminator};
@@ -998,9 +999,9 @@ fn analyze(func: &Function, locked: &HashSet<String>) -> Facts {
     // 多版本基名与 phi 目的在重建后会塌缩成同一个可变量（builder 偶尔把回边入值
     // 记成同名 phi），其 SSA 值不能当作恒定位事实（实测 `gvn_loop_header_copy`
     // 的循环 phi 被误读成恒 0）。这些名字只按完全未知处理，不作为改写依据。
-    let mut defs: HashMap<String, DefLoc> = HashMap::new();
+    let mut defs: HashMap<String, DefLoc> = HashMap::default();
     let mut order: Vec<String> = Vec::new();
-    let mut facts: Facts = HashMap::new();
+    let mut facts: Facts = HashMap::default();
 
     for (bi, block_name) in blocks.iter().enumerate() {
         let Some(bb) = func.blocks.get(block_name) else {
@@ -1056,7 +1057,7 @@ fn analyze(func: &Function, locked: &HashSet<String>) -> Facts {
 
     // 依赖边：被建模的 def 只依赖它读取的 SSA 值。仅当被依赖名本身也是被跟踪
     // 的定义（会从 Uninit 变成事实）时才需要回灌工作队列。
-    let mut deps: HashMap<String, Vec<String>> = HashMap::new();
+    let mut deps: HashMap<String, Vec<String>> = HashMap::default();
     fn add_dep(
         operand: &Operand,
         target: &str,
@@ -1328,7 +1329,7 @@ fn rewrite(func: &mut Function, facts: &Facts) -> bool {
             };
             // 块内顺序事实：只在本基本块内有效，按基名覆盖刚写过的当前值。
             // 跨块仍回落到 `facts` 里那些安全的单版本 SSA 事实。
-            let mut local: HashMap<String, AVal> = HashMap::new();
+            let mut local: HashMap<String, AVal> = HashMap::default();
             for inst in &mut bb.insts {
                 // asm 的输出/内存副作用可见地改值、保留声明可能整块初始化，清掉块内
                 // 事实最保守（与 bit_ccp 对 call/opaque write 的处置同口径）。

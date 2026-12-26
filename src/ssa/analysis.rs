@@ -17,12 +17,13 @@
 //
 // 不参与产物字节，也不改变任何分析结论：读缓存与现算走的是同一批 `cfg.rs` 函数。
 
+use crate::common::fast_hash::{FastMap as HashMap, FastSet as HashSet};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use crate::ssa::cfg::{compute_dominators, compute_ipdoms, Dominators};
-use crate::ssa::ir::Function;
+use crate::ssa::ir::{Function, Operand};
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -47,20 +48,10 @@ pub(crate) fn cfg_fingerprint(func: &Function) -> u64 {
     for name in &func.block_order {
         mix_str(&mut h, name);
     }
-    // block_order 可能漏登记某些块（构造期的边情形），把剩余块按名字补进去。
-    let mut extra: Vec<&String> = func
-        .blocks
-        .keys()
-        .filter(|n| !func.block_order.contains(n))
-        .collect();
-    extra.sort();
-    for name in extra {
-        mix_str(&mut h, name);
-    }
-    let mut names: Vec<&String> = func.blocks.keys().collect();
-    names.sort();
-    for name in names {
-        let bb = &func.blocks[name];
+    // Fingerprint is only compared in-process against the cache; iterating the
+    // map directly avoids the old O(B²) `block_order.contains` filter and the
+    // per-call Vec sort.  A map reorder merely causes a harmless cache miss.
+    for (name, bb) in &func.blocks {
         mix_str(&mut h, name);
         let mut dh = std::collections::hash_map::DefaultHasher::new();
         std::mem::discriminant(&bb.term).hash(&mut dh);
@@ -90,7 +81,25 @@ pub(crate) fn cfg_fingerprint(func: &Function) -> u64 {
                 for t in targets {
                     mix_str(&mut h, t);
                 }
-                mix_str(&mut h, &format!("{:?}", target));
+                match target {
+                    Operand::Var(v) => {
+                        mix_str(&mut h, &v.base);
+                        mix(&mut h, v.version as u64);
+                    },
+                    Operand::Int(v) => {
+                        mix(&mut h, *v as u64);
+                        mix(&mut h, (*v >> 64) as u64);
+                    },
+                    Operand::IntTy(v, _) => {
+                        mix(&mut h, *v as u64);
+                        mix(&mut h, (*v >> 64) as u64);
+                    },
+                    other => {
+                        let mut dh = std::collections::hash_map::DefaultHasher::new();
+                        std::mem::discriminant(other).hash(&mut dh);
+                        mix(&mut h, dh.finish());
+                    },
+                }
             },
             crate::ssa::ir::Terminator::Ret { .. } | crate::ssa::ir::Terminator::Unreachable => {},
         }
@@ -101,8 +110,8 @@ pub(crate) fn cfg_fingerprint(func: &Function) -> u64 {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AnalysisCache {
     fp: u64,
-    doms: Option<Dominators>,
-    ipdom: Option<HashMap<String, String>>,
+    doms: Option<Rc<Dominators>>,
+    ipdom: Option<Rc<HashMap<String, String>>>,
     rpo: Option<Vec<String>>,
     preds: Option<HashMap<String, Vec<String>>>,
     /// 命中/未命中计数（`DCC_SSA_ANALYSIS_STATS=1` 时在退出打印）。
@@ -135,22 +144,24 @@ impl AnalysisCache {
         self.misses += 1;
     }
 
-    fn fresh_doms(&mut self, fp: u64) -> Option<Dominators> {
+    fn fresh_doms(&mut self, fp: u64) -> Option<Rc<Dominators>> {
         self.reconcile(fp);
-        if self.doms.is_some() {
+        let d = self.doms.as_ref().map(Rc::clone);
+        if let Some(d) = d {
             self.hit();
-            self.doms.clone()
+            Some(d)
         } else {
             self.miss();
             None
         }
     }
 
-    fn fresh_ipdom(&mut self, fp: u64) -> Option<HashMap<String, String>> {
+    fn fresh_ipdom(&mut self, fp: u64) -> Option<Rc<HashMap<String, String>>> {
         self.reconcile(fp);
-        if self.ipdom.is_some() {
+        let d = self.ipdom.as_ref().map(Rc::clone);
+        if let Some(d) = d {
             self.hit();
-            self.ipdom.clone()
+            Some(d)
         } else {
             self.miss();
             None
@@ -179,14 +190,14 @@ impl AnalysisCache {
         }
     }
 
-    fn store_doms(&mut self, fp: u64, d: &Dominators) {
+    fn store_doms(&mut self, fp: u64, d: Rc<Dominators>) {
         self.reconcile(fp);
-        self.doms = Some(d.clone());
+        self.doms = Some(d);
     }
 
-    fn store_ipdom(&mut self, fp: u64, d: &HashMap<String, String>) {
+    fn store_ipdom(&mut self, fp: u64, d: Rc<HashMap<String, String>>) {
         self.reconcile(fp);
-        self.ipdom = Some(d.clone());
+        self.ipdom = Some(d);
     }
 
     fn store_rpo(&mut self, fp: u64, d: &[String]) {
@@ -219,13 +230,19 @@ pub(crate) fn invalidate_analysis(func: &Function) {
 }
 
 /// 支配树（带缓存）。语义与 `cfg::compute_dominators` 完全一致。
-pub(crate) fn dominators(func: &Function) -> Dominators {
+pub(crate) fn dominators(func: &Function) -> Rc<Dominators> {
     let fp = cfg_fingerprint(func);
+    dominators_with_fp(func, fp)
+}
+
+/// Same as [`dominators`] with a caller-computed fingerprint (rebuilt once per
+/// reconstruction and shared with `ipdoms_with_fp`).
+pub(crate) fn dominators_with_fp(func: &Function, fp: u64) -> Rc<Dominators> {
     if let Some(d) = func.analysis.borrow_mut().fresh_doms(fp) {
         return d;
     }
-    let d = compute_dominators(func);
-    func.analysis.borrow_mut().store_doms(fp, &d);
+    let d = Rc::new(compute_dominators(func));
+    func.analysis.borrow_mut().store_doms(fp, Rc::clone(&d));
     CACHE_STATS.with(|c| c.borrow_mut().1 += 1);
     d
 }
@@ -233,26 +250,22 @@ pub(crate) fn dominators(func: &Function) -> Dominators {
 /// 只读访问缓存支配树（避免 `dominators()` 每次克隆整张表）。
 pub(crate) fn with_dominators<R>(func: &Function, f: impl FnOnce(&Dominators) -> R) -> R {
     let fp = cfg_fingerprint(func);
-    let mut cache = func.analysis.borrow_mut();
-    cache.reconcile(fp);
-    if cache.doms.is_none() {
-        let d = compute_dominators(func);
-        cache.doms = Some(d);
-        CACHE_STATS.with(|c| c.borrow_mut().1 += 1);
-    } else {
-        cache.hit();
-    }
-    f(cache.doms.as_ref().unwrap())
+    let d = dominators_with_fp(func, fp);
+    f(&d)
 }
 
 /// 后支配映射（带缓存）。
-pub(crate) fn ipdoms(func: &Function) -> HashMap<String, String> {
+pub(crate) fn ipdoms(func: &Function) -> Rc<HashMap<String, String>> {
     let fp = cfg_fingerprint(func);
+    ipdoms_with_fp(func, fp)
+}
+
+pub(crate) fn ipdoms_with_fp(func: &Function, fp: u64) -> Rc<HashMap<String, String>> {
     if let Some(d) = func.analysis.borrow_mut().fresh_ipdom(fp) {
         return d;
     }
-    let d = compute_ipdoms(func);
-    func.analysis.borrow_mut().store_ipdom(fp, &d);
+    let d = Rc::new(compute_ipdoms(func));
+    func.analysis.borrow_mut().store_ipdom(fp, Rc::clone(&d));
     CACHE_STATS.with(|c| c.borrow_mut().1 += 1);
     d
 }
@@ -289,7 +302,7 @@ fn compute_rpo(func: &Function) -> Vec<String> {
     if !func.blocks.contains_key(&func.entry) {
         return post;
     }
-    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut visited: HashSet<String> = HashSet::default();
     let mut stack: Vec<(String, usize)> = vec![(func.entry.clone(), 0)];
     visited.insert(func.entry.clone());
     while let Some((name, idx)) = stack.pop() {
@@ -379,7 +392,7 @@ mod tests {
         let f = fixture();
         let got = rpo(&f);
         let mut post = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::default();
         let mut stack = vec![(f.entry.clone(), 0usize)];
         seen.insert(f.entry.clone());
         while let Some((n, i)) = stack.pop() {

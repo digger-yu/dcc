@@ -8,7 +8,11 @@
 //   忠实表达 —— 无法表达时由 `bail` 让整个函数留在 AST 通道。
 
 use crate::ast::TyBox;
+use crate::common::fast_hash::{FastStrBuildHasher, FastStrMap, FastStrSet};
 use std::collections::{HashMap, HashSet};
+/// Builder 的变量环境/边快照表都是字符串键；用 FNV-1a 替换 SipHash，
+/// 避免大函数上每读/写一个局部变量都走抗碰撞哈希。
+type VarMap = HashMap<String, SsaVar, FastStrBuildHasher>;
 
 use crate::ast::{BinOp, Block, BlockItem, Case, Decl, Expr, FuncDecl, QualType, Stmt, Type};
 use crate::diagnostics::Span;
@@ -179,16 +183,16 @@ pub(super) struct Builder {
     /// 当前 BB 名称
     cur: String,
     /// 变量名 -> 当前 SSA 版本 (per scope, 简化: 整个函数共享)
-    versions: HashMap<String, u32>,
+    versions: FastStrMap<u32>,
     /// 变量名 -> SSA 变量 (当前可见版本)
-    current: HashMap<String, SsaVar>,
+    current: VarMap,
     /// 待处理的 break/continue 目标 BB
     break_stack: Vec<String>,
     continue_stack: Vec<String>,
     /// 中间临时变量名计数器
     tmp_count: u32,
     /// label 名称 -> BB 名称映射
-    label_bbs: HashMap<String, String>,
+    label_bbs: FastStrMap<String>,
     /// 待解析的 goto (源 BB, 目标 label 名)
     pending_gotos: Vec<(String, String)>,
     /// `goto *expr` 的源 BB 和运行期目标操作数。目标集合是**全部 label BB**，
@@ -197,7 +201,7 @@ pub(super) struct Builder {
     /// 再一次性接边；表达式本身不能丢，否则重建时发不出间接跳转。
     pending_dispatch: Vec<(String, Operand)>,
     /// 每个 label BB 入口处的变量版本快照 (label -> current 副本)
-    label_var_snapshots: HashMap<String, HashMap<String, SsaVar>>,
+    label_var_snapshots: FastStrMap<VarMap>,
     /// 每条已发射控制流边的**入口状态** `dst[pred] → current 快照`。
     ///
     /// 汇合点的 phi 必须按**边**取值：`break`/`continue`/提前退出发生在块中间，
@@ -205,21 +209,21 @@ pub(super) struct Builder {
     /// 就够了；循环出口与 switch 出口有多条入边（正常落出、break、各 case），
     /// 只能靠这里记录的状态做逐边合并。Nested maps avoid allocating `(src, dst)`
     /// keys on every edge lookup/removal.
-    edge_state: HashMap<String, HashMap<String, HashMap<String, SsaVar>>>,
+    edge_state: FastStrMap<FastStrMap<VarMap>>,
     /// `dst → [src]`：按记录到的边维护，供汇合点 O(入度) 取前驱（不再逐次扫全函数）。
     incoming_edges: HashMap<String, Vec<String>>,
     /// `return`/`break`/`goto` 之后开出的死块。它们的出口边**不记录**，因此不会
     /// 混进汇合点的 phi（死块的 `current` 是 break 之后的死代码状态）。
-    dead_blocks: HashSet<String>,
+    dead_blocks: FastStrSet,
     /// 需要按边状态合并的汇合块（循环 `end`、switch `exit`）。只对这些目标克隆
     /// `current`；否则每个 `if`/循环回边都克隆整张变量表，大函数上建 IR 会慢 3×。
-    join_targets: HashSet<String>,
+    join_targets: FastStrSet,
     /// 审计读数：本函数为边状态克隆了多少次 `current`、累计多少变量项。
     /// `DCC_MEMDBG=1` 时随函数打印，专门盯「O(边数 × 变量数)」回归。
     edge_clones: usize,
     edge_vars: usize,
     /// 本函数内**被取址**的对象根名 (由 `build_from_func` 的第一遍构建收集)。
-    addr_taken: std::collections::HashSet<String>,
+    addr_taken: FastStrSet,
     /// 记下「该表达式无法在 SSA 里忠实表达」。非空 ⇒ `build_ssa` 放弃整个函数的
     /// SSA 化，该函数留在 AST 通道上。原因文本只在放弃这条冷路上构造。
     bail: Option<String>,
@@ -249,28 +253,24 @@ pub(super) struct Builder {
 }
 
 impl Builder {
-    fn new(
-        func: Function,
-        addr_taken: std::collections::HashSet<String>,
-        analysis_only: bool,
-    ) -> Self {
+    fn new(func: Function, addr_taken: FastStrSet, analysis_only: bool) -> Self {
         let cur = func.entry.clone();
         let mut b = Builder {
             func,
             cur,
-            versions: HashMap::new(),
-            current: HashMap::new(),
+            versions: FastStrMap::default(),
+            current: VarMap::default(),
             break_stack: Vec::new(),
             continue_stack: Vec::new(),
             tmp_count: 0,
-            label_bbs: HashMap::new(),
+            label_bbs: FastStrMap::default(),
             pending_gotos: Vec::new(),
             pending_dispatch: Vec::new(),
-            label_var_snapshots: HashMap::new(),
-            edge_state: HashMap::new(),
+            label_var_snapshots: FastStrMap::default(),
+            edge_state: FastStrMap::default(),
             incoming_edges: HashMap::new(),
-            dead_blocks: HashSet::new(),
-            join_targets: HashSet::new(),
+            dead_blocks: FastStrSet::default(),
+            join_targets: FastStrSet::default(),
             edge_clones: 0,
             edge_vars: 0,
             if_cond_cfg: false,
@@ -495,7 +495,7 @@ impl Builder {
         let rhs_reaches = self.close_into(&rhs_cur, &join_bb);
         let rhs_map = self.current.clone();
 
-        let incoming: Vec<(&str, &HashMap<String, SsaVar>)> = [
+        let incoming: Vec<(&str, &VarMap)> = [
             (rhs_cur.as_str(), &rhs_map, rhs_reaches),
             (pre_bb.as_str(), &pre, true),
         ]
@@ -561,7 +561,7 @@ impl Builder {
         let f_reaches = self.close_into(&f_cur, &join_bb);
         let f_map = self.current.clone();
 
-        let incoming: Vec<(&str, &HashMap<String, SsaVar>)> = [
+        let incoming: Vec<(&str, &VarMap)> = [
             (t_cur.as_str(), &t_map, t_reaches),
             (f_cur.as_str(), &f_map, f_reaches),
         ]
@@ -679,7 +679,7 @@ impl Builder {
                 b.preds.push(short_cur.clone());
             }
         }
-        let incoming: Vec<(&str, &HashMap<String, SsaVar>)> = [
+        let incoming: Vec<(&str, &VarMap)> = [
             (rhs_cur.as_str(), &rhs_map, rhs_reaches),
             (short_cur.as_str(), &short_map, short_reaches),
         ]
@@ -761,7 +761,7 @@ impl Builder {
                 b.preds.push(f_cur.clone());
             }
         }
-        let incoming: Vec<(&str, &HashMap<String, SsaVar>)> = [
+        let incoming: Vec<(&str, &VarMap)> = [
             (t_cur.as_str(), &t_map, t_reaches),
             (f_cur.as_str(), &f_map, f_reaches),
         ]
@@ -1086,7 +1086,7 @@ impl Builder {
     }
 
     /// 各块**当前**已发射多少条指令的快照（跨块判定「刚降级出来的那段」用）。
-    fn inst_marks(&self) -> HashMap<String, usize> {
+    fn inst_marks(&self) -> FastStrMap<usize> {
         self.func
             .blocks
             .iter()
@@ -1106,7 +1106,7 @@ impl Builder {
     /// `lua_assert(checkopm(i, iABC))` 被提前求值，于是对 mode≠iABC 的
     /// **合法**指令也触发断言（`-O1` 起 SIGABRT，官方套件的 ltests 路径全红，
     /// `-O0` 因为不走 SSA 而正常）。
-    fn emitted_since_is_pure(&self, marks: &HashMap<String, usize>) -> bool {
+    fn emitted_since_is_pure(&self, marks: &FastStrMap<usize>) -> bool {
         self.func.blocks.iter().all(|(name, bb)| {
             let from = marks.get(name).copied().unwrap_or(0);
             bb.insts.iter().skip(from).all(|i| self.inst_is_pure(i))
@@ -1361,11 +1361,7 @@ impl Builder {
     /// 区域外已出作用域的变量不参与）。前驱从**终结符**派生，不读可能陈旧的
     /// `bb.preds`。任何一条入边没有记录（例如构造器直接改了 terminator）就放弃
     /// 合并、返回 `None` —— 宁可少补 phi，也不拿错误的值造 phi。
-    fn merge_at_edges(
-        &mut self,
-        join_bb: &str,
-        pre: &HashMap<String, SsaVar>,
-    ) -> Option<HashMap<String, SsaVar>> {
+    fn merge_at_edges(&mut self, join_bb: &str, pre: &VarMap) -> Option<VarMap> {
         // 前驱从 `incoming_edges`（`note_edge` 维护）取：死块的边不记录，所以这里
         // 天然只含真实路径；不再为每个汇合点做一次全函数 BFS（Lua 实测把编译时间
         // 拉高约 27% 的主要来源）。
@@ -1379,7 +1375,7 @@ impl Builder {
         if preds.is_empty() {
             return None;
         }
-        let mut maps: Vec<(String, HashMap<String, SsaVar>)> = Vec::new();
+        let mut maps: Vec<(String, VarMap)> = Vec::new();
         for p in preds {
             // 汇合点只消费一次自己的边状态：`remove` 把整张表移出来，既省掉
             // `merge_join` 前的一次全表克隆，也让大 switch 的边快照在合并后
@@ -1392,13 +1388,12 @@ impl Builder {
             maps.push((p, m));
         }
         self.edge_state.remove(join_bb);
-        let incoming: Vec<(&str, &HashMap<String, SsaVar>)> =
-            maps.iter().map(|(p, m)| (p.as_str(), m)).collect();
+        let incoming: Vec<(&str, &VarMap)> = maps.iter().map(|(p, m)| (p.as_str(), m)).collect();
         Some(self.merge_join(join_bb, pre, &incoming))
     }
 
     /// 区域出口的逐边合并（循环 / switch 用）。失败时保留当前状态（不猜）。
-    fn finish_join(&mut self, join_bb: &str, pre: &HashMap<String, SsaVar>) {
+    fn finish_join(&mut self, join_bb: &str, pre: &VarMap) {
         if self.analysis_only || !join_phi_enabled() {
             return;
         }
@@ -1417,43 +1412,43 @@ impl Builder {
     /// 这一步是「普通 if/else 也合法 SSA」的本体。旧实现只是让后降的一臂覆盖
     /// `current`，汇合后的读因此指向前一臂/后一臂的版本，而那个版本只在一条路径
     /// 上有定义 —— 平时靠重建的基名塌缩掩盖，按版本分裂就会读到未写过的局部。
-    fn merge_join(
-        &mut self,
-        merge_bb: &str,
-        pre: &HashMap<String, SsaVar>,
-        incoming: &[(&str, &HashMap<String, SsaVar>)],
-    ) -> HashMap<String, SsaVar> {
+    fn merge_join(&mut self, merge_bb: &str, pre: &VarMap, incoming: &[(&str, &VarMap)]) -> VarMap {
         let mut out = pre.clone();
         if incoming.is_empty() {
             return out;
         }
-        let mut bases: Vec<String> = pre.keys().cloned().collect();
-        bases.sort();
+        let mut bases: Vec<&str> = pre.keys().map(String::as_str).collect();
+        bases.sort_unstable();
         let mut phis: Vec<Phi> = Vec::new();
         for base in bases {
+            let pre_v = pre.get(base).expect("base 来自 pre");
             let first = incoming[0]
                 .1
-                .get(&base)
+                .get(base)
                 .cloned()
-                .unwrap_or_else(|| pre[&base].clone());
+                .unwrap_or_else(|| pre_v.clone());
             let all_same = incoming[1..].iter().all(|(_, m)| {
-                let v = m.get(&base).unwrap_or(&first);
+                let v = m.get(base).unwrap_or(&first);
                 v.base == first.base && v.version == first.version
             });
             if all_same {
-                out.insert(base, first);
+                if let Some(slot) = out.get_mut(base) {
+                    *slot = first;
+                } else {
+                    out.insert(base.to_owned(), first);
+                }
                 continue;
             }
             let dest = SsaVar {
-                base: base.clone(),
-                version: self.next_version(&base),
+                base: base.to_owned(),
+                version: self.next_version(base),
                 ty: first.ty.clone(),
                 span: first.span.clone(),
             };
             let inc: Vec<(SsaVar, String)> = incoming
                 .iter()
                 .map(|(p, m)| {
-                    let v = m.get(&base).cloned().unwrap_or_else(|| pre[&base].clone());
+                    let v = m.get(base).cloned().unwrap_or_else(|| pre_v.clone());
                     (v, (*p).to_string())
                 })
                 .collect();
@@ -1461,7 +1456,11 @@ impl Builder {
                 dest: dest.clone(),
                 incoming: inc,
             });
-            out.insert(base, dest);
+            if let Some(slot) = out.get_mut(base) {
+                *slot = dest;
+            } else {
+                out.insert(base.to_owned(), dest);
+            }
         }
         if !phis.is_empty() {
             if let Some(bb) = self.func.blocks.get_mut(merge_bb) {
@@ -2659,7 +2658,7 @@ impl Builder {
                         .iter()
                         .any(|t| matches!(t, Type::Int128 | Type::UInt128));
                     if guessed_wrong || has_wide_int {
-                        self.func.note_call_arg_tys(d.name(), &arg_tys);
+                        self.func.note_call_arg_tys(d, &arg_tys);
                     }
                 }
                 self.emit(Inst {
@@ -4114,7 +4113,7 @@ impl Builder {
                         mbb.preds.push(else_cur.clone());
                     }
                 }
-                let incoming: Vec<(&str, &HashMap<String, SsaVar>)> = [
+                let incoming: Vec<(&str, &VarMap)> = [
                     (then_cur.as_str(), &then_map, then_reaches),
                     (else_cur.as_str(), &else_map, else_reaches),
                 ]
@@ -5867,11 +5866,13 @@ pub fn build_from_func_mir_with_tables(
     table_labels: Option<&HashMap<String, Vec<String>>>,
     volatile_globals: Option<&HashSet<String>>,
 ) -> Option<Function> {
-    let addr_taken: HashSet<String> = f
+    let addr_taken: FastStrSet = f
         .body
         .as_ref()
         .map(crate::ast_gvn::ssa_addr_escaped_names)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     // MIR consumes the CFG directly, so there is no structured-rebuild cost to
     // bail out on: build impure ?:/&&/|| as explicit CFG on the first pass
     // instead of paying for a failed strict build and a second lowering.
@@ -5896,9 +5897,9 @@ pub fn build_from_func_mir_with_tables(
     let (all_conflicts, needs_switch_lower) = {
         let body = owned.body.as_ref()?;
         let mut names = crate::ssa::ir::OrderedNameSet::new();
-        let mut types = HashMap::new();
-        let mut quals = HashMap::new();
-        let mut regs = HashMap::new();
+        let mut types: FastStrMap<crate::ast::Type> = Default::default();
+        let mut quals: FastStrMap<crate::ast::QualifierFlags> = Default::default();
+        let mut regs: FastStrMap<String> = Default::default();
         let mut first_conflict = None;
         let mut all_conflicts: Vec<String> = Vec::new();
         collect_local_decls(
@@ -5945,7 +5946,7 @@ pub fn build_from_func_mir_with_tables(
 #[cfg(test)]
 pub(crate) fn build_from_func_cond_cfg(f: &FuncDecl) -> Option<Function> {
     let mut cond_bail = false;
-    build_ssa_once(f, HashSet::new(), false, true, false, None, None, &mut cond_bail)
+    build_ssa_once(f, FastStrSet::default(), false, true, false, None, None, &mut cond_bail)
 }
 
 fn build_from_func_mode(f: &FuncDecl, analysis_only: bool) -> Option<Function> {
@@ -5955,11 +5956,13 @@ fn build_from_func_mode(f: &FuncDecl, analysis_only: bool) -> Option<Function> {
     // ~12 s。`addr_escaped_names` 与 builder 的 `Expr::AddrOf` 同源（AST 穷举），
     // 事实集再补 `PreservedDecl` 的 `&x`；volatile 标量局部即使源码不写 `&`，
     // builder 也会发 `AddrOf`，这里按限定符补进同一个集合，布局与旧真实遍一致。
-    let addr_taken: HashSet<String> = f
+    let addr_taken: FastStrSet = f
         .body
         .as_ref()
         .map(crate::ast_gvn::ssa_addr_escaped_names)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     // Volatile local names are added after `collect_local_decls` inside
     // `build_ssa_once` (same traversal fills `func.local_quals`), avoiding a
     // second whole-AST declarations pass per function.
@@ -5983,7 +5986,7 @@ fn expr_shape(e: &Expr) -> &'static str {
 
 fn build_ssa(
     f: &FuncDecl,
-    addr_taken: HashSet<String>,
+    addr_taken: FastStrSet,
     analysis_only: bool,
     volatile_globals: Option<&HashSet<String>>,
 ) -> Option<Function> {
@@ -6079,7 +6082,7 @@ fn dispatch_targets_for(
     func: &Function,
     target: &Operand,
     table_labels: &HashMap<String, Vec<String>>,
-    label_bbs: &HashMap<String, String>,
+    label_bbs: &FastStrMap<String>,
 ) -> Option<Vec<String>> {
     let Operand::Var(tv) = target else {
         return None;
@@ -6123,7 +6126,7 @@ fn dispatch_targets_for(
 
 fn build_ssa_once(
     f: &FuncDecl,
-    mut addr_taken: HashSet<String>,
+    mut addr_taken: FastStrSet,
     analysis_only: bool,
     if_cond_cfg: bool,
     mir_mode: bool,
@@ -6147,9 +6150,9 @@ fn build_ssa_once(
     let renamed_owned = if !analysis_only && dispatch_struct_fn {
         if let Some(body0) = f.body.as_ref() {
             let mut tmp_names = crate::ssa::ir::OrderedNameSet::new();
-            let mut tmp_types = HashMap::new();
-            let mut tmp_quals = HashMap::new();
-            let mut tmp_regs = HashMap::new();
+            let mut tmp_types: FastStrMap<crate::ast::Type> = Default::default();
+            let mut tmp_quals: FastStrMap<crate::ast::QualifierFlags> = Default::default();
+            let mut tmp_regs: FastStrMap<String> = Default::default();
             let mut first_conflict = None;
             let mut all_conflicts: Vec<String> = Vec::new();
             collect_local_decls(

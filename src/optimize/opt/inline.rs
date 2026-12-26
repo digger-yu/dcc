@@ -374,7 +374,7 @@ fn inline_calls_in_items(
                 //
                 // 闸门只管「成本模型这条路」，不管 `__always_inline`：后者的兜底在下面
                 // 那条 `inline_expr` 上（形状更宽，初值/初始化列表/嵌套位置都覆盖）。
-                if inline_shape_enabled(level) && level >= 2 {
+                if (inline_shape_enabled(level) || (level >= 2 && caller_is_hot)) && level >= 2 {
                     // 只动自动存储期的普通局部：static/extern/TLS 的初值是**加载期**的事实
                     // （搬进作用域内的语句就变成每次执行），带 VLA/清理函数/寄存器绑定/
                     // 别名/asm label 的声明也不是「存个值」那么简单。
@@ -532,6 +532,11 @@ fn parse_gate(name: &str, default: bool) -> bool {
 /// 成本模型（或按调用点数量限制这两类）才能重开。注意这与 `DCC_INLINE_WALK` 的展开预算
 /// **不是同一条待办**：预算已经做完并把 WALK 翻成默认开，而这两类的回退与 caller 体量无关
 /// （体量代价只有 +53KB/+346KB，远碰不到预算那一档的内存墙）。
+///
+/// Phase-5 复评：P0 去掉赋值结果回读、32 位自搬移与冗余扩展后每站点固定开销下降；
+/// 仍只在 **PGO hot caller** 上默认放行声明初值形状（cold/普通 -O2 保持旧默认，
+/// 避免重新引入 1.4–1.9% 的实测回退），-O3 维持原行为；`DCC_INLINE_SHAPE=1` 仍可
+/// 强制打开。`inline_shape_enabled` 的显式 override 仍优先。
 fn inline_shape_enabled(level: u8) -> bool {
     static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let ov = *OVERRIDE.get_or_init(|| match std::env::var("DCC_INLINE_SHAPE") {

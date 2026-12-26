@@ -34,7 +34,7 @@
 // `changed` 决定是否再跑一轮 —— GCC 的 ccp/forwprop/dce/dominator 反复跑同一理由。
 
 use crate::ast::TyBox;
-use std::collections::{HashMap, HashSet};
+use crate::common::fast_hash::{FastMap as HashMap, FastSet as HashSet, FastStrBuildHasher};
 
 use crate::ast::{
     BinOp, BlockItem, Decl, Designator, Expr, FuncDecl, InitItem, QualType, Stmt, Type, UnOp,
@@ -52,8 +52,8 @@ pub fn run(func: &mut Function, level: u8) {
 
 /// `strict_aliasing` 只被成员存储转发用于排除不兼容结构体之间的别名；其它内存访问仍保守处理。
 pub fn run_with_opts(func: &mut Function, level: u8, strict_aliasing: bool) {
-    let no_write = HashSet::new();
-    run_with_opts_inner(func, level, strict_aliasing, None, &no_write);
+    let no_write = HashSet::default();
+    run_with_opts_inner(func, level, strict_aliasing, None, &no_write, false);
 }
 
 pub(crate) fn run_with_opts_and_return_ranges(
@@ -63,7 +63,22 @@ pub(crate) fn run_with_opts_and_return_ranges(
     return_ranges: &HashMap<String, SsaReturnRange>,
     no_write_calls: &HashSet<String>,
 ) {
-    run_with_opts_inner(func, level, strict_aliasing, Some(return_ranges), no_write_calls);
+    run_with_opts_inner(func, level, strict_aliasing, Some(return_ranges), no_write_calls, false);
+}
+
+/// P2 unified SSA→MIR path: run the same per-function passes directly on the
+/// SSA that MIR will lower (skips AST roundtrip).  MIR-only exclusions: the
+/// O3 `ubsan_ir_instrument` pass emits synthetic Stores to `__dcc_ubsan_*`
+/// symbols that only the AST rebuilder discards; MIR lowering cannot lower
+/// those pseudo stores, so it is skipped here (it has no effect on real code).
+pub(crate) fn run_mir_ssa_passes(
+    func: &mut Function,
+    level: u8,
+    strict_aliasing: bool,
+    return_ranges: &HashMap<String, SsaReturnRange>,
+    no_write_calls: &HashSet<String>,
+) {
+    run_with_opts_inner(func, level, strict_aliasing, Some(return_ranges), no_write_calls, true);
 }
 
 fn run_with_opts_inner(
@@ -72,6 +87,7 @@ fn run_with_opts_inner(
     strict_aliasing: bool,
     return_ranges: Option<&HashMap<String, SsaReturnRange>>,
     no_write_calls: &HashSet<String>,
+    mir_mode: bool,
 ) {
     if level < 2 {
         // -O1 只跑 SSA 往返（建 → 重建 → regalloc），完整 pass 管线仍留在 -O2。
@@ -254,7 +270,7 @@ fn run_with_opts_inner(
         if !ssa_dbg_off("sched") {
             crate::pass_probe::probe_fn("ssa.sched", || instruction_scheduling(func));
         }
-        if !ssa_dbg_off("ubsan") {
+        if !mir_mode && !ssa_dbg_off("ubsan") {
             crate::pass_probe::probe_fn("ssa.ubsan", || ubsan_ir_instrument(func));
         }
         // P7 自动并行化 / P6 PGO 曾在此调用（`DCC_SSA_OFF=par|pgo` 可关），已删：
@@ -353,8 +369,8 @@ pub fn ssa_dbg_off(name: &str) -> bool {
 // P1. 跨函数 DCE - 简化: 在 driver 层基于 call graph 做; 本函数仅做
 //      函数内未使用指令裁剪 + 死 BB 消除
 
-/// 函数内死代码: 移除产生但未使用的 pure 指令 (保守: 仅删除 dest 无后续
-/// 引用的 Binop/Unary/Cast/Select, 不动 Store/Call/Load)。
+/// 函数内死代码: 移除产生但未使用的 pure 指令/非 volatile Load (保守:
+/// 不动 Store/Call/volatile 访存)。
 ///
 /// 「具名变量」的赋值**不在可删集合里**: SSA→AST 重建会把 `dest.base` 不是临时值的
 /// 指令发射成对变量的赋值, 而后端是按变量名（栈槽）取值的 —— 删掉一条看似
@@ -362,7 +378,7 @@ pub fn ssa_dbg_off(name: &str) -> bool {
 /// 拿到垃圾地址（实测 `got_func.c` 在 -O2 下 SEGV: 三个函数指针槽的初始化全没了）。
 pub fn dead_inst_elim(func: &mut Function) -> bool {
     // 1. 收集所有被使用的 SSA 名
-    let mut used: HashSet<String> = HashSet::new();
+    let mut used: HashSet<String> = HashSet::default();
     for b in func.blocks.values() {
         for inst in &b.insts {
             used.extend(operand_uses(&inst.kind));
@@ -401,6 +417,24 @@ pub fn dead_inst_elim(func: &mut Function) -> bool {
                 if let Some(d) = &i.dest {
                     // 具名变量的赋值一律保留: 它的「使用」可能在重建后的 AST 里由
                     // 后端按变量名读取, 本层的 use 集合看不到那种引用。
+                    if named.contains(&d.base) {
+                        true
+                    } else {
+                        used.contains(&d.name())
+                    }
+                } else {
+                    true
+                }
+            },
+            // 非 volatile Load 的结果若无人使用可直接删除。典型来源是赋值表达式
+            // 的临时期（`*p = v;` 的结果被丢弃）；volatile 读是外部可见事件，
+            // 绝不能删。存在具名变量作为 dest 的 load 习惯上不是临时值，也保守保留。
+            InstKind::Load { is_volatile, .. }
+            | InstKind::IndexLoad { is_volatile, .. }
+            | InstKind::MemberLoad { is_volatile, .. } => {
+                if *is_volatile {
+                    true
+                } else if let Some(d) = &i.dest {
                     if named.contains(&d.base) {
                         true
                     } else {
@@ -455,7 +489,7 @@ pub fn dead_inst_elim(func: &mut Function) -> bool {
 /// 不能读 `bb.succs`: 它是 SSA 构造时填的缓存, 任何改 terminator 的 pass (SCCP 的
 /// 常量 switch 折叠、P19 的跳转穿线) 之后就是陈旧的 —— 读它会多删或不删。
 pub fn dead_bb_elim(func: &mut Function) -> bool {
-    let mut reachable = HashSet::new();
+    let mut reachable = HashSet::default();
     let mut stack = vec![func.entry.clone()];
     while let Some(b) = stack.pop() {
         if !reachable.insert(b.clone()) {
@@ -544,15 +578,15 @@ pub fn strength_reduction(func: &mut Function) -> bool {
 pub fn simplify_identities(func: &mut Function) -> bool {
     let named = local_object_names(func);
     let var_table = collect_var_table(func);
-    let mut base_versions: HashMap<String, usize> = HashMap::new();
+    let mut base_versions: HashMap<String, usize> = HashMap::default();
     for v in var_table.values() {
         *base_versions.entry(v.base.clone()).or_insert(0) += 1;
     }
     let mut total_changed = false;
     // 折叠会串成链（`(int)(long)x`、`a = b = c`）；一轮只消化一层。
     for _ in 0..4 {
-        let mut renames: HashMap<String, SsaVar> = HashMap::new();
-        let mut dead: HashSet<String> = HashSet::new();
+        let mut renames: HashMap<String, SsaVar> = HashMap::default();
+        let mut dead: HashSet<String> = HashSet::default();
         let mut rewrote_in_place = false;
         for bb_name in ordered_block_names(func) {
             let Some(bb) = func.blocks.get_mut(&bb_name) else {
@@ -627,10 +661,11 @@ pub fn simplify_identities(func: &mut Function) -> bool {
 /// 就会变成悬空引用（调用点注释里有实测）。遇到环则放弃该条目 —— 宁可少折一层，
 /// 不能留下没有定义的名字。
 fn close_renames(map: &HashMap<String, SsaVar>) -> HashMap<String, SsaVar> {
-    let mut out: HashMap<String, SsaVar> = HashMap::with_capacity(map.len());
+    let mut out: HashMap<String, SsaVar> =
+        HashMap::with_capacity_and_hasher(map.len(), FastStrBuildHasher);
     for from in map.keys() {
         let mut cur = map[from].clone();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::default();
         seen.insert(from.clone());
         let mut cyclic = false;
         while let Some(next) = map.get(&cur.name()) {
@@ -706,7 +741,7 @@ fn identity_source(k: &InstKind, dest_ty: &Type) -> Option<SsaVar> {
 
 /// 扫描所有指令, 收集 SSA 变量名 -> 类型 的映射。
 fn build_ssa_type_map(func: &Function) -> HashMap<String, Type> {
-    let mut m: HashMap<String, Type> = HashMap::new();
+    let mut m: HashMap<String, Type> = HashMap::default();
     for b in func.blocks.values() {
         for inst in &b.insts {
             if let Some(d) = &inst.dest {
@@ -789,7 +824,7 @@ pub fn ivop(func: &mut Function) -> bool {
 /// 检测归纳变量: 在循环回边 BB 中, 如果变量 v 的新版本由
 /// `v_old + C` 或 `v_old - C` 定义, 则 v 是归纳变量。
 fn find_induction_vars(func: &Function) -> HashSet<String> {
-    let mut ivs = HashSet::new();
+    let mut ivs = HashSet::default();
     // 找循环回边: BB 的后继是它的前驱 (自然循环)
     for (name, bb) in &func.blocks {
         for pred in &bb.preds {
@@ -840,7 +875,7 @@ pub fn instruction_scheduling(func: &mut Function) -> bool {
             named.insert(phi.dest.base.clone());
         }
     }
-    let mut base_of: HashMap<String, String> = HashMap::new();
+    let mut base_of: HashMap<String, String> = HashMap::default();
     for p in &func.params {
         base_of.insert(p.name(), p.base.clone());
     }
@@ -885,7 +920,7 @@ fn schedule_block(
     base_of: &HashMap<String, String>,
 ) -> Option<Vec<usize>> {
     let n = insts.len();
-    let mut succ: Vec<HashSet<usize>> = (0..n).map(|_| HashSet::new()).collect();
+    let mut succ: Vec<HashSet<usize>> = (0..n).map(|_| HashSet::default()).collect();
     let mut indeg = vec![0usize; n];
 
     let mut add_edge = |from: usize, to: usize| {
@@ -895,7 +930,7 @@ fn schedule_block(
     };
 
     // SSA 值依赖，包括 inline asm 输入和 output vars。
-    let mut last_def: HashMap<String, usize> = HashMap::new();
+    let mut last_def: HashMap<String, usize> = HashMap::default();
     for (idx, inst) in insts.iter().enumerate() {
         for used in operand_uses(&inst.kind) {
             if let Some(&def_idx) = last_def.get(&used) {
@@ -910,7 +945,7 @@ fn schedule_block(
         }
     }
 
-    let mut last_base_def: HashMap<String, usize> = HashMap::new();
+    let mut last_base_def: HashMap<String, usize> = HashMap::default();
     for (idx, inst) in insts.iter().enumerate() {
         for base in inst_def_bases(inst) {
             if let Some(&prev_def) = last_base_def.get(&base) {
@@ -947,9 +982,9 @@ fn schedule_block(
         v
     };
     {
-        let mut last_touch: HashMap<String, usize> = HashMap::new();
+        let mut last_touch: HashMap<String, usize> = HashMap::default();
         for idx in 0..n {
-            let mut seen: HashSet<String> = HashSet::new();
+            let mut seen: HashSet<String> = HashSet::default();
             for base in touches_base(idx) {
                 if !seen.insert(base.clone()) {
                     continue;
@@ -984,7 +1019,7 @@ fn schedule_block(
     {
         // 本块内逐指令的「沿操作数链读到过具名基名」事实。
         let mut tainted: Vec<bool> = vec![false; n];
-        let mut taint_of_name: HashMap<String, bool> = HashMap::new();
+        let mut taint_of_name: HashMap<String, bool> = HashMap::default();
         for (idx, inst) in insts.iter().enumerate() {
             let mut t = false;
             for u in operand_uses(&inst.kind) {
@@ -1542,7 +1577,7 @@ pub fn speculative_execution(func: &mut Function) -> bool {
         }
         // 后向切片: 从终结符真正用到的名字出发, 逆序收集「定义这些名字的指令」,
         // 并把它们的操作数加进需求集。逆序遍历保证同一个名字只取**最近**的定义。
-        let mut need: HashSet<String> = HashSet::new();
+        let mut need: HashSet<String> = HashSet::default();
         match &b.term {
             Terminator::Ret { val: Some(v) } => need.extend(operand_uses_op(v)),
             Terminator::Branch { cond, .. } => need.extend(operand_uses_op(cond)),
@@ -1710,7 +1745,7 @@ fn may_trap(kind: &InstKind) -> bool {
 /// 返回是否改动了 IR。
 pub fn sparse_conditional_constant_propagation(func: &mut Function) -> bool {
     // 1. 收集所有 SSA 名 + 常量折叠
-    let mut consts: HashMap<String, i128> = HashMap::new();
+    let mut consts: HashMap<String, i128> = HashMap::default();
     let mut changed = true;
     let mut iter = 0;
     // 访问序必须固定: 本 pass 在同一遍里既读 `consts` 又写 `consts`, 而迭代上限是
@@ -1853,7 +1888,7 @@ pub fn sparse_conditional_constant_propagation(func: &mut Function) -> bool {
         }
     }
     // 3. 收集所有被引用的 SSA 变量名 (操作数 + terminator)
-    let mut used: HashSet<String> = HashSet::new();
+    let mut used: HashSet<String> = HashSet::default();
     for b in func.blocks.values() {
         for inst in &b.insts {
             for u in operand_uses(&inst.kind) {
@@ -2132,7 +2167,7 @@ fn value_range_propagation_with_ranges(
     }
     // Seed the tracked-name worklist before building the expensive per-function
     // maps: functions with no branch-condition operands can bail out here.
-    let mut tracked: HashSet<String> = HashSet::new();
+    let mut tracked: HashSet<String> = HashSet::default();
     let mut work: Vec<String> = Vec::new();
     let mut has_phi = false;
     for bb in func.blocks.values() {
@@ -2155,13 +2190,13 @@ fn value_range_propagation_with_ranges(
     let ty_map = build_ssa_type_map(func);
     let known_names: HashSet<String> = ty_map.keys().cloned().collect();
 
-    let mut phi_dests: HashSet<String> = HashSet::new();
-    let mut phi_bases: HashSet<String> = HashSet::new();
-    let mut phi_incoming: HashMap<String, Vec<String>> = HashMap::new();
-    let mut phi_steps: HashMap<String, i128> = HashMap::new();
+    let mut phi_dests: HashSet<String> = HashSet::default();
+    let mut phi_bases: HashSet<String> = HashSet::default();
+    let mut phi_incoming: HashMap<String, Vec<String>> = HashMap::default();
+    let mut phi_steps: HashMap<String, i128> = HashMap::default();
     // 普通汇合点 phi 的**多区间**版本（单区间 hull 会丢掉「j∉[1,7]」这种洞）。
     // 只用于最终的分支折叠：所有入值都排除某常量时，`phi == 常量` 可证为假。
-    let mut phi_multi: HashMap<String, Vec<VrpRange>> = HashMap::new();
+    let mut phi_multi: HashMap<String, Vec<VrpRange>> = HashMap::default();
     let doms = has_phi.then(|| crate::ssa::dominators(func));
     if let Some(doms) = doms.as_ref() {
         for bb in func.blocks.values() {
@@ -2218,7 +2253,7 @@ fn value_range_propagation_with_ranges(
     let var_table = if need_var_table {
         collect_var_table(func)
     } else {
-        HashMap::new()
+        HashMap::default()
     };
     let preds = crate::ssa::preds(func);
     let order = crate::ssa::rpo(func);
@@ -2235,8 +2270,8 @@ fn value_range_propagation_with_ranges(
 
     // edge[pred][succ] = pred 的 out 沿该边精化后的范围表；out_map 供折叠用。
     // Nested maps avoid allocating `(String, String)` keys on every lookup.
-    let mut edge: HashMap<String, HashMap<String, VrpMap>> = HashMap::new();
-    let mut out_map: HashMap<String, VrpMap> = HashMap::new();
+    let mut edge: HashMap<String, HashMap<String, VrpMap>> = HashMap::default();
+    let mut out_map: HashMap<String, VrpMap> = HashMap::default();
 
     let mut changed = true;
     let mut iter = 0;
@@ -2254,8 +2289,9 @@ fn value_range_propagation_with_ranges(
                 .get(bb_name)
                 .map(|v| v.iter().filter(|pred| reachable.contains(*pred)).collect())
                 .unwrap_or_default();
-            let empty = VrpMap::new();
-            let mut cur: VrpMap = HashMap::with_capacity(tracked.len());
+            let empty = VrpMap::default();
+            let mut cur: VrpMap =
+                HashMap::with_capacity_and_hasher(tracked.len(), FastStrBuildHasher);
             // Accumulate per tracked name over predecessors so each map entry is
             // inserted (and its String key cloned) once per block, not per edge.
             for x in &tracked {
@@ -2347,7 +2383,7 @@ fn value_range_propagation_with_ranges(
                         let Some(m) = out_map.get(pred) else {
                             continue;
                         };
-                        let mut memo = HashMap::new();
+                        let mut memo = HashMap::default();
                         let ranges = vrp_identity_merge_source_ranges(
                             src,
                             m,
@@ -2464,7 +2500,9 @@ fn vrp_set_edge(
                 by_succ.insert(succ.to_string(), val);
             }
         } else {
-            edge.insert(pred.to_string(), HashMap::from([(succ.to_string(), val)]));
+            let mut by_succ: HashMap<String, VrpMap> = HashMap::default();
+            by_succ.insert(succ.to_string(), val);
+            edge.insert(pred.to_string(), by_succ);
         }
         *changed = true;
     }
@@ -2797,7 +2835,7 @@ fn vrp_value_eq_range(
             }
         }
         if let Some(ranges) =
-            vrp_identity_merge_source_ranges(v, m, defs, known_names, &mut HashMap::new(), 0)
+            vrp_identity_merge_source_ranges(v, m, defs, known_names, &mut HashMap::default(), 0)
         {
             if !ranges
                 .iter()
@@ -2826,8 +2864,15 @@ fn vrp_conversion_eq_range(
             continue;
         };
         if matches!(dst.ty, Type::Bool)
-            || vrp_identity_merge_source_ranges(dst, m, defs, known_names, &mut HashMap::new(), 0)
-                .is_some()
+            || vrp_identity_merge_source_ranges(
+                dst,
+                m,
+                defs,
+                known_names,
+                &mut HashMap::default(),
+                0,
+            )
+            .is_some()
         {
             continue;
         }
@@ -3650,7 +3695,7 @@ fn vrp_disjoint_source_ranges(
     defs: &HashMap<String, InstKind>,
     known_names: &HashSet<String>,
 ) -> Option<Vec<VrpRange>> {
-    vrp_identity_merge_source_ranges(v, m, defs, known_names, &mut HashMap::new(), 0)
+    vrp_identity_merge_source_ranges(v, m, defs, known_names, &mut HashMap::default(), 0)
         .or_else(|| vrp_wrapping_source_ranges(v, m, defs))
 }
 
@@ -4952,7 +4997,7 @@ fn msf_apply_inst(
 /// 同时成立，把 `use(a)` 改写成 `use(b)` 后，`b` 的定义又因 `rename` 被删掉，
 /// 就会留下悬空 SSA 名。解析到链尾后再登记，保证所有删除目标都不是别人的目标。
 fn msf_rename_target(rename: &HashMap<String, SsaVar>, mut v: SsaVar) -> Option<SsaVar> {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     while let Some(next) = rename.get(&v.name()) {
         if !seen.insert(v.name()) {
             return None;
@@ -4965,7 +5010,7 @@ fn msf_rename_target(rename: &HashMap<String, SsaVar>, mut v: SsaVar) -> Option<
 /// 先记下每个 SSA 名在哪些块（phi 还要记前驱块）被使用。转发阶段会可变借用块，
 /// 不能在那时再遍历整个 `Function` 判断 use 的支配关系。
 fn msf_collect_use_blocks(func: &Function) -> HashMap<String, HashSet<String>> {
-    let mut uses: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut uses: HashMap<String, HashSet<String>> = HashMap::default();
     let add_operand =
         |o: &crate::ssa::ir::Operand, bb: &str, uses: &mut HashMap<String, HashSet<String>>| {
             if let crate::ssa::ir::Operand::Var(v) = o {
@@ -5028,8 +5073,8 @@ pub fn member_store_forward(func: &mut Function, strict_aliasing: bool) -> bool 
     let preds = crate::ssa::preds(func);
     let order = crate::ssa::rpo(func);
 
-    let mut out_map: HashMap<String, MsfMap> = HashMap::new();
-    let mut in_map: HashMap<String, MsfMap> = HashMap::new();
+    let mut out_map: HashMap<String, MsfMap> = HashMap::default();
+    let mut in_map: HashMap<String, MsfMap> = HashMap::default();
     let mut changed = true;
     let mut iter = 0;
     while changed && iter < 16 {
@@ -5041,7 +5086,7 @@ pub fn member_store_forward(func: &mut Function, strict_aliasing: bool) -> bool 
             };
             // in = 各前驱 out 的交 (同名才留); 任一前驱无信息 ⇒ 无位置全路径成立 ⇒ 空。
             let ps = preds.get(bb_name).cloned().unwrap_or_default();
-            let mut cur: MsfMap = HashMap::new();
+            let mut cur: MsfMap = HashMap::default();
             let mut init = false;
             for p in &ps {
                 match out_map.get(p) {
@@ -5075,7 +5120,7 @@ pub fn member_store_forward(func: &mut Function, strict_aliasing: bool) -> bool 
     // `rename_uses` 会跨块改写，先备好支配关系与定义位置，拒绝源定义不支配全部
     // use 的折叠。
     let doms = crate::ssa::dominators(func);
-    let mut def_blocks: HashMap<String, String> = HashMap::new();
+    let mut def_blocks: HashMap<String, String> = HashMap::default();
     for (bb_name, bb) in &func.blocks {
         for phi in &bb.phis {
             def_blocks.insert(phi.dest.name(), bb_name.clone());
@@ -5087,7 +5132,7 @@ pub fn member_store_forward(func: &mut Function, strict_aliasing: bool) -> bool 
         }
     }
     let use_blocks = msf_collect_use_blocks(func);
-    let mut rename: HashMap<String, SsaVar> = HashMap::new();
+    let mut rename: HashMap<String, SsaVar> = HashMap::default();
     let mut changed = false;
     for bb_name in &order {
         let Some(bb) = func.blocks.get_mut(bb_name) else {
@@ -5165,7 +5210,7 @@ pub fn member_store_forward(func: &mut Function, strict_aliasing: bool) -> bool 
 /// 不允许进常量表的名字集合 (根因见 `sparse_conditional_constant_propagation` 内的注释)。
 /// 基名 → 出现过的不同 SSA 版本名。
 fn ssa_base_versions(func: &Function) -> HashMap<String, HashSet<String>> {
-    let mut versions: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut versions: HashMap<String, HashSet<String>> = HashMap::default();
     for bb in func.blocks.values() {
         for phi in &bb.phis {
             versions
@@ -5198,7 +5243,7 @@ fn ssa_base_versions(func: &Function) -> HashMap<String, HashSet<String>> {
 /// 多版本基名下的**全部**版本：重建按基名塌缩成同一个可变量，任何跨点常量替换都
 /// 可能发生在它已被后续赋值改写之后，因此这些名字不能作为跨点事实传播。
 pub(super) fn collapsed_base_names(func: &Function) -> HashSet<String> {
-    let mut locked = HashSet::new();
+    let mut locked = HashSet::default();
     for (_base, vs) in ssa_base_versions(func) {
         if vs.len() > 1 {
             locked.extend(vs);
@@ -5431,8 +5476,8 @@ pub fn cross_function_dce_with_roots(
     // `btf_id_cmp_func` 被当不可达删掉，而它的定义体照样发射、`lea` 重定位照发 ——
     // 链接期就是全树 231 处 `undefined reference to 'btf_id_cmp_func'`。合并成并集后，
     // 「从可达集合出发的闭包」这条不变式才真正成立（不会再出现可达函数引用已删名字）。
-    let mut callee_edges: HashMap<String, Vec<String>> = HashMap::new();
-    let mut addr_edges: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut callee_edges: HashMap<String, Vec<String>> = HashMap::default();
+    let mut addr_edges: HashMap<String, HashSet<String>> = HashMap::default();
     for f in funcs.iter() {
         let (calls, addrs) = collect_func_refs(f, &func_names);
         callee_edges
@@ -5484,7 +5529,7 @@ pub fn cross_function_dce_with_roots(
         .filter(|f| f.is_static && f.body.is_some())
         .map(|f| f.name.name.as_str())
         .collect();
-    let mut roots: HashSet<String> = HashSet::new();
+    let mut roots: HashSet<String> = HashSet::default();
     for f in funcs.iter() {
         if !is_dce_root(f, keep_extern) {
             continue;
@@ -5502,7 +5547,7 @@ pub fn cross_function_dce_with_roots(
         }
     }
 
-    let mut reachable: HashSet<String> = HashSet::new();
+    let mut reachable: HashSet<String> = HashSet::default();
     loop {
         let mut live: HashSet<String> = roots.clone();
         let mut stack: Vec<String> = roots.iter().cloned().collect();
@@ -5590,10 +5635,10 @@ pub fn collect_func_refs(
 ) -> (Vec<String>, HashSet<String>) {
     let body = match &f.body {
         Some(b) => b,
-        None => return (Vec::new(), HashSet::new()),
+        None => return (Vec::new(), HashSet::default()),
     };
     let mut calls = Vec::new();
-    let mut address_taken = HashSet::new();
+    let mut address_taken = HashSet::default();
     walk_block_refs(body, func_names, &mut calls, &mut address_taken);
     (calls, address_taken)
 }
@@ -6487,16 +6532,16 @@ pub fn gvn(func: &mut Function) -> bool {
         // 基名 -> 版本数 = 这个 AST 变量在函数里被写了几次。重建按**基名塌缩**
         // (`x_1/x_2/…` 重建后都是变量 `x`)，所以引用一个多版本基名等价于引用它
         // 在运行期那一刻的值 —— 可能是后一次的写入。
-        let mut base_versions: HashMap<String, usize> = HashMap::new();
+        let mut base_versions: HashMap<String, usize> = HashMap::default();
         for v in var_table.values() {
             *base_versions.entry(v.base.clone()).or_insert(0) += 1;
         }
         let order = crate::ssa::rpo(func);
         let preds = crate::ssa::preds(func);
-        let mut out_table: HashMap<String, HashMap<ValueNumber, String>> = HashMap::new();
-        let mut renames: HashMap<String, SsaVar> = HashMap::new();
-        let mut dead: HashMap<String, HashSet<String>> = HashMap::new(); // bb -> 冗余指令 dest 名
-        let mut phi_dead: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut out_table: HashMap<String, HashMap<ValueNumber, String>> = HashMap::default();
+        let mut renames: HashMap<String, SsaVar> = HashMap::default();
+        let mut dead: HashMap<String, HashSet<String>> = HashMap::default(); // bb -> 冗余指令 dest 名
+        let mut phi_dead: HashMap<String, HashSet<String>> = HashMap::default();
         // 本轮是否有过「保留指令、只改右式」的改写 (这类改写不产生 renames/dead)。
         let mut rewrote_in_place = false;
         // 用户可见变量名集 (与 DSE / dead_inst_elim 用同一判据的真源)。
@@ -6504,7 +6549,7 @@ pub fn gvn(func: &mut Function) -> bool {
 
         for bb_name in &order {
             // 1. in = 各前驱 out 的交集 (交集要求「同形状且同一值名」); 无前驱 ⇒ 空表。
-            let mut cur: HashMap<ValueNumber, String> = HashMap::new();
+            let mut cur: HashMap<ValueNumber, String> = HashMap::default();
             let my_preds: Vec<String> = preds.get(bb_name).cloned().unwrap_or_default();
             if let Some((first_pred, rest)) = my_preds.split_first() {
                 if let Some(t) = out_table.get(first_pred) {
@@ -6521,7 +6566,7 @@ pub fn gvn(func: &mut Function) -> bool {
 
             // 2. 本块内的表与逐指令编号。`local` 只在本块内复用, 并且遇任何
             //    写/调用/汇编即作废 (内存读与浮点运算共用这条保守规则)。
-            let mut local: HashMap<ValueNumber, String> = HashMap::new();
+            let mut local: HashMap<ValueNumber, String> = HashMap::default();
             let Some(bbm) = func.blocks.get_mut(bb_name) else {
                 continue;
             };
@@ -6652,7 +6697,7 @@ pub fn gvn(func: &mut Function) -> bool {
             out_table.insert(bb_name.clone(), cur);
 
             // 3. phi 退化与同块合并。
-            let mut seen_phi: HashMap<Vec<(String, String)>, String> = HashMap::new();
+            let mut seen_phi: HashMap<Vec<(String, String)>, String> = HashMap::default();
             for phi in &bbm.phis {
                 let names: Vec<String> = phi.incoming.iter().map(|(v, _)| v.name()).collect();
                 if let Some(first) = names.iter().find(|n| **n != phi.dest.name()) {
@@ -6731,14 +6776,14 @@ pub fn loop_invariant_code_motion(func: &mut Function) -> bool {
     // `s` 在循环里有新版本（phi / 后继写），重建按基名塌缩后 preheader 处读到的
     // 就不是 `s.4` 而是循环里的值。实测 `opt_licm_hoist_order.c` 的第二循环
     // 把 `_tbin_7(s.4,u.1)` 搬走后值全错。
-    let mut base_versions: HashMap<String, usize> = HashMap::new();
+    let mut base_versions: HashMap<String, usize> = HashMap::default();
     for v in collect_var_table(func).values() {
         *base_versions.entry(v.base.clone()).or_insert(0) += 1;
     }
 
     // SSA 名 -> 定义所在块。判「操作数是否在循环外定义」要的是位置，collect_defs
     // 只给形状，不能回答这个问题。
-    let mut def_block: HashMap<String, String> = HashMap::new();
+    let mut def_block: HashMap<String, String> = HashMap::default();
     for bb_name in func.blocks.keys() {
         for inst in &func.blocks[bb_name].insts {
             if let Some(d) = &inst.dest {
@@ -6782,11 +6827,11 @@ pub fn loop_invariant_code_motion(func: &mut Function) -> bool {
         // 已搬走的 dest 视为「循环外可用」。多趟扫描保证 preheader 里的依赖顺序：
         // 只有上一趟已经真正搬走的 dest 才算可用，一趟之内新登记的不能互相引用
         // （RPO 靠后的块未必先 emission，提前记账会把 B 排到使用者 A 后面）。
-        let mut hoisted: HashSet<String> = HashSet::new();
+        let mut hoisted: HashSet<String> = HashSet::default();
         let mut changed_header = false;
         for _sweep in 0..4 {
-            let mut moves: HashMap<String, Vec<Inst>> = HashMap::new();
-            let mut newly: HashSet<String> = HashSet::new();
+            let mut moves: HashMap<String, Vec<Inst>> = HashMap::default();
+            let mut newly: HashSet<String> = HashSet::default();
             for bb_name in order.iter().filter(|b| body.contains(*b)) {
                 let Some(bb) = func.blocks.get(bb_name) else {
                     continue;
@@ -6988,11 +7033,11 @@ pub fn loop_memory_invariant_hoist(func: &mut Function, no_write_calls: &HashSet
     let defs = collect_defs(func);
     let var_table = collect_var_table(func);
     let local_types = func.local_types.clone();
-    let mut base_versions: HashMap<String, usize> = HashMap::new();
+    let mut base_versions: HashMap<String, usize> = HashMap::default();
     for v in var_table.values() {
         *base_versions.entry(v.base.clone()).or_insert(0) += 1;
     }
-    let mut def_block: HashMap<String, String> = HashMap::new();
+    let mut def_block: HashMap<String, String> = HashMap::default();
     for bb_name in func.blocks.keys() {
         for inst in &func.blocks[bb_name].insts {
             if let Some(d) = &inst.dest {
@@ -7073,7 +7118,7 @@ pub fn loop_memory_invariant_hoist(func: &mut Function, no_write_calls: &HashSet
             continue;
         }
 
-        let mut hoisted: HashSet<String> = HashSet::new();
+        let mut hoisted: HashSet<String> = HashSet::default();
         let mut changed_header = false;
         for _sweep in 0..4 {
             let mut moves: Vec<(String, Inst)> = Vec::new();
@@ -7188,21 +7233,21 @@ pub fn cross_block_load_cse(func: &mut Function) -> bool {
     let order = crate::ssa::rpo(func);
     let preds = crate::ssa::preds(func);
     let fenv_access = func.fenv_access;
-    let mut out: HashMap<String, HashMap<ValueNumber, String>> = HashMap::new();
+    let mut out: HashMap<String, HashMap<ValueNumber, String>> = HashMap::default();
     let mut total_changed = false;
 
     for _ in 0..8 {
         // 每轮都按当前 IR 重算 var_table：上一轮可能删掉了定义。
         let var_table = collect_var_table(func);
         let named = local_object_names(func);
-        let mut base_versions: HashMap<String, usize> = HashMap::new();
+        let mut base_versions: HashMap<String, usize> = HashMap::default();
         for v in var_table.values() {
             *base_versions.entry(v.base.clone()).or_insert(0) += 1;
         }
 
-        let mut in_tables: HashMap<String, HashMap<ValueNumber, String>> = HashMap::new();
+        let mut in_tables: HashMap<String, HashMap<ValueNumber, String>> = HashMap::default();
         for bb_name in &order {
-            let mut cur: HashMap<ValueNumber, String> = HashMap::new();
+            let mut cur: HashMap<ValueNumber, String> = HashMap::default();
             let my_preds: Vec<String> = preds.get(bb_name).cloned().unwrap_or_default();
             if let Some((first, rest)) = my_preds.split_first() {
                 if let Some(t) = out.get(first) {
@@ -7219,9 +7264,9 @@ pub fn cross_block_load_cse(func: &mut Function) -> bool {
             in_tables.insert(bb_name.clone(), cur);
         }
 
-        let mut next_out: HashMap<String, HashMap<ValueNumber, String>> = HashMap::new();
-        let mut renames: HashMap<String, SsaVar> = HashMap::new();
-        let mut dead: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut next_out: HashMap<String, HashMap<ValueNumber, String>> = HashMap::default();
+        let mut renames: HashMap<String, SsaVar> = HashMap::default();
+        let mut dead: HashMap<String, HashSet<String>> = HashMap::default();
         for bb_name in &order {
             let mut cur = in_tables.remove(bb_name).unwrap_or_default();
             let Some(bbm) = func.blocks.get(bb_name) else {
@@ -7331,7 +7376,7 @@ fn register_rename(
 
 /// SSA 名 -> 定义它的指令形态 (用于把 `AddrOf` 等地址来源识别为具名位置)。
 fn collect_defs(func: &Function) -> HashMap<String, InstKind> {
-    let mut m: HashMap<String, InstKind> = HashMap::new();
+    let mut m: HashMap<String, InstKind> = HashMap::default();
     for bb_name in ordered_block_names(func) {
         let Some(bb) = func.blocks.get(&bb_name) else {
             continue;
@@ -7347,7 +7392,7 @@ fn collect_defs(func: &Function) -> HashMap<String, InstKind> {
 
 /// 全部 SSA 名 -> SsaVar (改名时需要目标变量的完整类型/span)。
 fn collect_var_table(func: &Function) -> HashMap<String, SsaVar> {
-    let mut m: HashMap<String, SsaVar> = HashMap::new();
+    let mut m: HashMap<String, SsaVar> = HashMap::default();
     for p in &func.params {
         m.insert(p.name(), p.clone());
     }
@@ -7571,7 +7616,7 @@ pub fn dead_store_elim(func: &mut Function) -> bool {
         let defs = collect_defs(func);
         let escapes = escaping_bases(func);
         let locals = local_object_names(func);
-        let preds = crate::ssa::preds(func);
+        let preds = crate::ssa::analysis::preds(func);
         let Some((bb_name, idx)) = find_dead_store(func, &defs, &escapes, &locals, &preds) else {
             break;
         };
@@ -7655,7 +7700,7 @@ pub fn cross_block_dead_store_elim(func: &mut Function) -> bool {
         let order = crate::ssa::rpo(func);
         // 跟 DCE 同一个 use 集合：只在「读出的值无人使用」时才把这次读从
         // may-read 里排除；读指令本身不动，避免引入新的陷阱/副作用问题。
-        let mut used: HashSet<String> = HashSet::new();
+        let mut used: HashSet<String> = HashSet::default();
         for b in func.blocks.values() {
             for inst in &b.insts {
                 used.extend(operand_uses(&inst.kind));
@@ -7673,7 +7718,7 @@ pub fn cross_block_dead_store_elim(func: &mut Function) -> bool {
                 _ => {},
             }
         }
-        let mut unused_loads: HashSet<String> = HashSet::new();
+        let mut unused_loads: HashSet<String> = HashSet::default();
         for b in func.blocks.values() {
             for inst in &b.insts {
                 let is_load = matches!(
@@ -7720,9 +7765,9 @@ pub fn cross_block_dead_store_elim(func: &mut Function) -> bool {
                 }
                 // 反向数据流：只算「这个具名位置」的 may-read。in[BB] 取后继的或，
                 // 本块自身先 kill / 先 read 则由 store_effect 决定。
-                let mut may_read: HashMap<String, bool> = HashMap::new();
+                let mut may_read: HashMap<String, bool> = HashMap::default();
                 for _ in 0..8 {
-                    let mut next = HashMap::new();
+                    let mut next = HashMap::default();
                     for name_bb in order.iter().rev() {
                         let s = succs_of(&func.blocks[name_bb].term);
                         let succ_read = s
@@ -7893,7 +7938,7 @@ fn collect_future(
 ) -> bool {
     let mut cur = bb.to_string();
     let mut start = from_idx;
-    let mut visited: HashSet<String> = HashSet::new();
+    let mut visited: HashSet<String> = HashSet::default();
     visited.insert(bb.to_string());
     loop {
         let Some(b) = func.blocks.get(&cur) else {
@@ -7965,8 +8010,8 @@ fn is_dead_store(
 fn escaping_bases(func: &Function) -> HashSet<String> {
     // 本函数自己的具名对象（局部 + 形参）。用于识别「地址被存进一个具名对象」。
     let locals = local_object_names(func);
-    let mut addr_of_dest: HashMap<String, String> = HashMap::new();
-    let mut escape = HashSet::new();
+    let mut addr_of_dest: HashMap<String, String> = HashMap::default();
+    let mut escape = HashSet::default();
     for bb in func.blocks.values() {
         for inst in &bb.insts {
             if let (Some(d), InstKind::AddrOf { base }) = (&inst.dest, &inst.kind) {
@@ -8222,7 +8267,7 @@ fn prune_phi_incoming(func: &mut Function, bb_name: &str, pred: &str) {
         phi.incoming.retain(|(_, p)| p != pred);
     }
     // 退化 phi: 只剩一个入边时它不再是合并点, 直接用那个值。
-    let mut renames: HashMap<String, SsaVar> = HashMap::new();
+    let mut renames: HashMap<String, SsaVar> = HashMap::default();
     let mut drop: Vec<String> = Vec::new();
     for phi in &bb.phis {
         if phi.incoming.len() == 1 {
@@ -8245,7 +8290,7 @@ fn prune_phi_incoming(func: &mut Function, bb_name: &str, pred: &str) {
 
 /// 不可达块剔除: 从 entry 沿终结符派生的后继可达。
 fn drop_unreachable_blocks(func: &mut Function) -> bool {
-    let mut reachable: HashSet<String> = HashSet::new();
+    let mut reachable: HashSet<String> = HashSet::default();
     let mut stack = vec![func.entry.clone()];
     while let Some(b) = stack.pop() {
         if !reachable.insert(b.clone()) {
@@ -8288,7 +8333,7 @@ fn repair_phis_after_edge_removal(func: &mut Function) -> bool {
     }
     // 退化: 只剩 0/1 个入边的 phi 不再是 phi。0 入边的 dest 已成悬空名, 同样必须除。
     let var_table = collect_var_table(func);
-    let mut renames: HashMap<String, SsaVar> = HashMap::new();
+    let mut renames: HashMap<String, SsaVar> = HashMap::default();
     let mut drop: Vec<(String, String)> = Vec::new();
     for bb_name in ordered_block_names(func) {
         let Some(bb) = func.blocks.get(&bb_name) else {
@@ -8695,11 +8740,11 @@ void test(int d) { if (a(d) > 200) link_error(); }
             args: vec![],
             ret_ty: Type::Int,
         };
-        let no_defs = HashMap::new();
-        let no_known_names = HashSet::new();
+        let no_defs = HashMap::default();
+        let no_known_names = HashSet::default();
         assert!(vrp_eval_inst_range(
             &call,
-            &VrpMap::new(),
+            &VrpMap::default(),
             &Type::Long,
             &no_defs,
             &no_known_names,
@@ -8708,7 +8753,7 @@ void test(int d) { if (a(d) > 200) link_error(); }
         .is_none());
         assert!(vrp_eval_inst_range(
             &call,
-            &VrpMap::new(),
+            &VrpMap::default(),
             &Type::Int,
             &no_defs,
             &no_known_names,
@@ -10156,16 +10201,19 @@ void cast_ge_reachable(unsigned int s)
             span: span(),
         };
         let name = x.name();
-        let tracked = HashSet::from([name.clone()]);
-        let defs = HashMap::new();
+        let mut tracked = HashSet::default();
+        tracked.insert(name.clone());
+        let defs = HashMap::default();
         let range = VrpRange { lo: 2, hi: 9 };
-        let out = HashMap::from([(name.clone(), range)]);
+        let mut out = HashMap::default();
+        out.insert(name.clone(), range);
         let taken = vrp_refine(&out, &Operand::Var(x.clone()), true, &tracked, &defs);
         assert_eq!(taken.get(&name), Some(&range));
         let not_taken = vrp_refine(&out, &Operand::Var(x.clone()), false, &tracked, &defs);
         assert_eq!(not_taken.get(&name), Some(&range));
 
-        let boolean = HashMap::from([(name.clone(), VrpRange { lo: 0, hi: 1 })]);
+        let mut boolean = HashMap::default();
+        boolean.insert(name.clone(), VrpRange { lo: 0, hi: 1 });
         let taken = vrp_refine(&boolean, &Operand::Var(x.clone()), true, &tracked, &defs);
         assert_eq!(taken.get(&name), Some(&VrpRange::point(1)));
         let not_taken = vrp_refine(&boolean, &Operand::Var(x), false, &tracked, &defs);
@@ -12670,9 +12718,9 @@ void cast_ge_reachable(unsigned int s)
                 false,
             );
         }
-        let func_names: HashSet<String> = HashSet::new();
+        let func_names: HashSet<String> = HashSet::default();
         let mut calls: Vec<String> = Vec::new();
-        let mut address_taken: HashSet<String> = HashSet::new();
+        let mut address_taken: HashSet<String> = HashSet::default();
         let mut seen = crate::visit_set::VisitSet::new();
         walk_type_refs(&cur, &func_names, &mut calls, &mut address_taken, &mut seen);
         assert_eq!(calls.len(), 1, "共享叶子只能被收集一次（不去重时是 2^20 条路径）");

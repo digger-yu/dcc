@@ -5,7 +5,7 @@ ret
 <nop padding>
 get_i:
 lea 0x0(%rip),%rax
-movslq (%rax),%rax
+mov (%rax),%eax
 ret
 <nop padding>
 set_l:

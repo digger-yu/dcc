@@ -11,5 +11,6 @@ pub mod ipa_modref;
 pub mod ipa_sra;
 pub mod loop_opt;
 pub mod opt;
+pub(crate) mod par;
 pub mod printf_fold;
 pub mod static_locals;

@@ -1816,7 +1816,20 @@ fn o2_int_compare_in_if_emits_jcc_without_setcc() {
         "-O2",
         "f",
     );
-    assert!(harness::count_cond_jump(&body) >= 1, "-O2: 整型条件没有直生条件跳转：\n{body}");
+    // The small return diamond is now if-converted to a branchless CmovCmp
+    // (Phase-5 P1-3), matching gcc's cmov shape for `if (a < b) return 1;
+    // return 0;`.  The original contract — condition is not materialised via
+    // setcc — is preserved.
+    assert_eq!(
+        harness::count_mnemonic_prefix(&body, "cmov"),
+        1,
+        "-O2: 小型 return 菱形没有折成 cmov：\n{body}"
+    );
+    assert_eq!(
+        harness::count_cond_jump(&body),
+        0,
+        "-O2: if-conversion 后仍有条件跳转：\n{body}"
+    );
     assert_eq!(
         harness::count_mnemonic_prefix(&body, "set"),
         0,
@@ -1856,14 +1869,22 @@ fn o2_narrow_char_compare_branches_directly_but_materializes_when_value_used() {
     let src = "int narrow_if(signed char a, signed char b) { if (a == b) return 1; return 0; }\n\
                int narrow_bool(signed char a, signed char b) { return a == b; }\n";
     let branch = harness::dcc_fn_body_at("p13-narrow-if", src, "-O2", "narrow_if");
+    // Small return diamond is if-converted to CmovCmp; the condition is still
+    // consumed directly by the select, never materialised through setcc.
     assert_eq!(
         harness::count_mnemonic_prefix(&branch, "set"),
         0,
         "-O2: 窄类型比较作为条件时仍发了 setcc：\n{branch}"
     );
-    assert!(
-        harness::count_cond_jump(&branch) >= 1,
-        "-O2: 窄类型条件没有直生分支：\n{branch}"
+    assert_eq!(
+        harness::count_mnemonic_prefix(&branch, "cmov"),
+        1,
+        "-O2: 窄类型 return 菱形没有折成 cmov：\n{branch}"
+    );
+    assert_eq!(
+        harness::count_cond_jump(&branch),
+        0,
+        "-O2: 窄类型 if-conversion 后仍有条件跳转：\n{branch}"
     );
 
     let value = harness::dcc_fn_body_at("p13-narrow-bool", src, "-O2", "narrow_bool");

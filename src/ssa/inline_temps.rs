@@ -7,17 +7,21 @@
 // 注: plan_inlined_temps 必须在生成局部声明之前调用 —— 未内联的临时值会退化成一条
 //   赋值语句, 其名字必须进局部声明表, 声明序因此依赖内联决策。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::ast::{BinOp, Expr, InitItem, Type};
 
-use crate::ssa::expr_rebuild::{
-    collect_op_uses, inst_to_expr_resolved, op_count_in_kind, op_count_in_op,
-};
+use crate::ssa::expr_rebuild::{inst_to_expr_resolved, op_count_in_kind, op_count_in_op};
 use crate::ssa::ir::{
-    inst_clobbers_memory, inst_reads_memory, inst_unremovable, inst_written_bases,
-    kind_operand_ssa_vars, Function, Inst, InstKind, Operand, OrderedNameSet, Terminator,
+    for_each_operand_var, for_each_written_base, inst_clobbers_memory, inst_reads_memory,
+    inst_unremovable, Function, Inst, InstKind, Operand, OrderedNameSet, SsaMap, SsaVar,
+    Terminator,
 };
+use crate::symbol::Sym;
+
+fn same_ssa(a: &SsaVar, b: &SsaVar) -> bool {
+    a.version == b.version && a.base == b.base
+}
 use crate::ssa::rebuild::{inst_has_side_effect, is_lower_ir_temp_base, is_pass_hint_inst};
 
 // 每个 subst 条目都拥有整棵展开树；不设上限会让长链形成平方级复制。
@@ -81,6 +85,41 @@ fn expr_nodes(expr: &Expr) -> usize {
     }
 }
 
+fn operand_nodes_lb(
+    o: &Operand,
+    subst: &SsaMap<Option<Expr>>,
+    expanded: &SsaMap<ExpandedTemp>,
+) -> usize {
+    if let Operand::Var(v) = o {
+        if matches!(subst.get(v), Some(Some(_))) {
+            return expanded.get(v).map(|i| i.expr_nodes).unwrap_or(1);
+        }
+    }
+    1
+}
+
+/// Cheap lower bound on the expanded expression node count, used to reject
+/// oversized inline chains before constructing (and repeatedly cloning) the
+/// whole expression tree.  Exact for Bin/Un/Cast/Index arithmetic; complex
+/// assignment/address wrappers add their extra wrapper nodes below.
+fn inst_nodes_lower_bound(
+    kind: &InstKind,
+    subst: &SsaMap<Option<Expr>>,
+    expanded: &SsaMap<ExpandedTemp>,
+) -> usize {
+    let mut n = 1usize;
+    crate::ssa::ir::for_each_operand(kind, |o| {
+        n = n.saturating_add(operand_nodes_lb(o, subst, expanded));
+    });
+    match kind {
+        InstKind::Store { .. } | InstKind::IndexStore { .. } | InstKind::MemberStore { .. } => {
+            n.saturating_add(2)
+        },
+        InstKind::IndexAddr { .. } | InstKind::MemberAddr { .. } => n.saturating_add(1),
+        _ => n,
+    }
+}
+
 /// `name` 在指令/terminator 中的**首个**使用点: (块名, 序号), 序号 == insts.len()
 /// 表示它出现在该块的 terminator 上。
 fn find_use_site(func: &Function, name: &str) -> Option<(String, usize)> {
@@ -119,11 +158,11 @@ fn find_use_site(func: &Function, name: &str) -> Option<(String, usize)> {
 /// 与 `tests/fixtures/opt/ssa_pipe_rotation.c::rot_load4` 这类依赖载入链 ——
 /// prologue 的最后一条 `_tbin_4 = a & 7` 只被 kernel 头的轮转 phi 读，丢掉后第一轮
 /// `_tidx_9 = idx[_tbin_4]` 读到 0，-O2 得 372 而 gcc 四档都是 375。
-fn read_by_phi(func: &Function, name: &str) -> bool {
+fn read_by_phi(func: &Function, v: &SsaVar) -> bool {
     func.blocks.values().any(|bb| {
         bb.phis
             .iter()
-            .any(|p| p.incoming.iter().any(|(src, _)| src.name() == name))
+            .any(|p| p.incoming.iter().any(|(src, _)| same_ssa(src, v)))
     })
 }
 
@@ -154,16 +193,16 @@ struct ExpandedTemp {
 ///   * 链式内联的操作数也必须同块且在窗口左界之前。
 fn inline_window_safe(
     func: &Function,
-    ssa_name: &str,
+    def_var: &SsaVar,
     def_bb: &str,
     def_idx: usize,
     inst: &Inst,
-    def_pos: &HashMap<String, (String, usize)>,
-    addr_base: &HashMap<String, String>,
-    subst: &HashMap<String, Option<Expr>>,
-    expanded: &HashMap<String, ExpandedTemp>,
-    use_sites: &HashMap<String, Vec<(String, usize)>>,
-    phi_reads: &HashSet<String>,
+    def_pos: &SsaMap<(Sym, usize)>,
+    addr_base: &SsaMap<String>,
+    subst: &SsaMap<Option<Expr>>,
+    expanded: &SsaMap<ExpandedTemp>,
+    use_sites: &SsaMap<Vec<(Sym, usize)>>,
+    phi_reads: &SsaMap<()>,
 ) -> Option<ExpandedTemp> {
     let mut info = ExpandedTemp {
         read_bases: HashSet::new(),
@@ -174,18 +213,28 @@ fn inline_window_safe(
         moved: vec![def_idx],
         expr_nodes: 1,
     };
-    for uvar in kind_operand_ssa_vars(&inst.kind) {
-        let uname = uvar.name();
-        if !matches!(subst.get(&uname), Some(Some(_))) {
+    let mut failed = false;
+    for_each_operand_var(&inst.kind, |uvar| {
+        if failed {
+            return;
+        }
+        if !matches!(subst.get(uvar), Some(Some(_))) {
             // 操作数保留为真实变量 (具名局部 / 未内联的临时值): 它按基名参与检查。
             info.read_bases.insert(uvar.base.clone());
-            continue;
+            return;
         }
-        let (blk, idx) = def_pos.get(&uname)?.clone();
-        if blk != def_bb {
-            return None;
+        let Some(&(blk, idx)) = def_pos.get(uvar) else {
+            failed = true;
+            return;
+        };
+        if blk.as_str() != def_bb {
+            failed = true;
+            return;
         }
-        let inner = expanded.get(&uname)?;
+        let Some(inner) = expanded.get(uvar) else {
+            failed = true;
+            return;
+        };
         info.read_bases.extend(inner.read_bases.iter().cloned());
         info.reads_mem |= inner.reads_mem;
         info.has_side_effect |= inner.has_side_effect;
@@ -194,16 +243,25 @@ fn inline_window_safe(
         info.moved.extend(inner.moved.iter().copied());
         info.moved.push(idx);
         info.expr_nodes = info.expr_nodes.saturating_add(inner.expr_nodes);
+    });
+    if failed {
+        return None;
     }
-    let (u_bb, u_pos) = match use_sites.get(ssa_name).and_then(|v| v.first()) {
-        Some((b, i)) => (b.clone(), *i),
+    let (u_bb, u_pos) = match use_sites.get(def_var).and_then(|v| v.first()) {
+        Some((b, i)) => (*b, *i),
         // 没有指令级消费者。这里必须**分两种**，不能一律放行：
         //   * 真的无人读 ⇒ 丢掉定义是安全的（也确实是原来的收益来源）；
         //   * 只被 phi 读 ⇒ **不能丢**（见 `read_by_phi`：重建把 phi 的 dest 别名到
         //     第一个 incoming，那条定义就是槽的初始化）。
-        None => return if phi_reads.contains(ssa_name) { None } else { Some(info) },
+        None => {
+            return if phi_reads.contains_key(def_var) {
+                None
+            } else {
+                Some(info)
+            }
+        },
     };
-    if u_bb != def_bb || u_pos <= def_idx {
+    if u_bb.as_str() != def_bb || u_pos <= def_idx {
         return None;
     }
     let bb = func.blocks.get(def_bb)?;
@@ -232,10 +290,13 @@ fn inline_window_safe(
         if info.has_side_effect && inst_reads_memory(&other.kind) {
             return None;
         }
-        if inst_written_bases(&other.kind, other.dest.as_ref(), addr_base)
-            .iter()
-            .any(|b| info.read_bases.contains(b))
-        {
+        let mut clobbered = false;
+        for_each_written_base(&other.kind, other.dest.as_ref(), addr_base, |b| {
+            if info.read_bases.contains(b) {
+                clobbered = true;
+            }
+        });
+        if clobbered {
             return None;
         }
     }
@@ -293,12 +354,12 @@ fn addr_fold_enabled() -> bool {
 /// 它不保证先读地址，实测把这条放宽会段错误。
 fn member_addr_folds_at_sole_memberop(
     func: &Function,
-    ssa_name: &str,
+    def_var: &SsaVar,
     def_bb: &str,
     def_idx: usize,
     kind: &InstKind,
-    use_sites: &HashMap<String, Vec<(String, usize)>>,
-    phi_reads: &HashSet<String>,
+    use_sites: &SsaMap<Vec<(Sym, usize)>>,
+    phi_reads: &SsaMap<()>,
 ) -> bool {
     let InstKind::MemberAddr { obj, ty, .. } = kind else {
         return false;
@@ -311,14 +372,14 @@ fn member_addr_folds_at_sole_memberop(
             return false;
         }
     }
-    if phi_reads.contains(ssa_name) {
+    if phi_reads.contains_key(def_var) {
         return false;
     }
-    let Some((u_bb, u_pos)) = use_sites.get(ssa_name).and_then(|v| v.first()) else {
+    let Some((u_bb, u_pos)) = use_sites.get(def_var).and_then(|v| v.first()) else {
         return false;
     };
-    let (u_bb, u_pos) = (u_bb.clone(), *u_pos);
-    if u_bb != def_bb || u_pos != def_idx + 1 {
+    let (u_bb, u_pos) = (*u_bb, *u_pos);
+    if u_bb.as_str() != def_bb || u_pos != def_idx + 1 {
         return false;
     }
     let Some(next) = func.blocks.get(def_bb).and_then(|b| b.insts.get(u_pos)) else {
@@ -327,7 +388,7 @@ fn member_addr_folds_at_sole_memberop(
     match &next.kind {
         InstKind::MemberLoad {
             obj, is_volatile, ..
-        } => !*is_volatile && matches!(obj, Operand::Var(v) if v.name() == ssa_name),
+        } => !*is_volatile && operand_is_var(obj, def_var),
         _ => false,
     }
 }
@@ -351,12 +412,12 @@ fn member_addr_folds_at_sole_memberop(
 ///   * 那条访存不得是 volatile（volatile 局部走的正是「`*(&v)` 保住访问次数」那条通路）。
 fn addr_temp_folds_at_sole_memop(
     func: &Function,
-    ssa_name: &str,
+    def_var: &SsaVar,
     def_bb: &str,
     def_idx: usize,
     kind: &InstKind,
-    use_sites: &HashMap<String, Vec<(String, usize)>>,
-    phi_reads: &HashSet<String>,
+    use_sites: &SsaMap<Vec<(Sym, usize)>>,
+    phi_reads: &SsaMap<()>,
 ) -> bool {
     if !addr_fold_enabled() {
         return false;
@@ -364,16 +425,16 @@ fn addr_temp_folds_at_sole_memop(
     let InstKind::AddrOf { base } = kind else {
         return false;
     };
-    if is_synthetic_temp_base(func, base) || phi_reads.contains(ssa_name) {
+    if is_synthetic_temp_base(func, base) || phi_reads.contains_key(def_var) {
         return false;
     }
-    let (u_bb, u_pos) = match use_sites.get(ssa_name).and_then(|v| v.first()) {
-        Some((b, i)) => (b.clone(), *i),
+    let (u_bb, u_pos) = match use_sites.get(def_var).and_then(|v| v.first()) {
+        Some((b, i)) => (*b, *i),
         // 一次都没人读：`AddrOf` 不碰内存、无副作用（`inst_unremovable` 也不认它），
         // 放开等于扔掉那条 `lea` 和它的落槽写。
         None => return true,
     };
-    if u_bb != def_bb || u_pos != def_idx + 1 {
+    if u_bb.as_str() != def_bb || u_pos != def_idx + 1 {
         return false;
     }
     let Some(bb) = func.blocks.get(def_bb) else {
@@ -385,14 +446,14 @@ fn addr_temp_folds_at_sole_memop(
     };
     match &next.kind {
         InstKind::Store { e, is_volatile, .. } | InstKind::Load { e, is_volatile, .. } => {
-            !*is_volatile && matches!(e, Operand::Var(v) if v.name() == ssa_name)
+            !*is_volatile && operand_is_var(e, def_var)
         },
         _ => false,
     }
 }
 
-fn operand_is_var(o: &Operand, name: &str) -> bool {
-    matches!(o, Operand::Var(v) if v.name() == name)
+fn operand_is_var(o: &Operand, v: &SsaVar) -> bool {
+    matches!(o, Operand::Var(x) if same_ssa(x, v))
 }
 
 /// 地址临时值只被「直接访存」消费时允许内联（可多使用，但要求同块且基名不被改写）。
@@ -405,18 +466,18 @@ fn operand_is_var(o: &Operand, name: &str) -> bool {
 /// 指针值算术/再取址，避开 `is_addr_producer` 注释里那类步长漂移。
 fn addr_temp_folds_at_mem_uses(
     func: &Function,
-    ssa_name: &str,
+    def_var: &SsaVar,
     def_bb: &str,
     def_idx: usize,
     inst: &Inst,
-    def_pos: &HashMap<String, (String, usize)>,
-    addr_base: &HashMap<String, String>,
-    subst: &HashMap<String, Option<Expr>>,
-    expanded: &HashMap<String, ExpandedTemp>,
-    use_sites: &HashMap<String, Vec<(String, usize)>>,
-    phi_reads: &HashSet<String>,
+    def_pos: &SsaMap<(Sym, usize)>,
+    addr_base: &SsaMap<String>,
+    subst: &SsaMap<Option<Expr>>,
+    expanded: &SsaMap<ExpandedTemp>,
+    use_sites: &SsaMap<Vec<(Sym, usize)>>,
+    phi_reads: &SsaMap<()>,
 ) -> Option<ExpandedTemp> {
-    if !is_addr_producer(&inst.kind) || phi_reads.contains(ssa_name) {
+    if !is_addr_producer(&inst.kind) || phi_reads.contains_key(def_var) {
         return None;
     }
     if let InstKind::AddrOf { base } = &inst.kind {
@@ -429,19 +490,30 @@ fn addr_temp_folds_at_mem_uses(
     let mut min_idx = def_idx;
     let mut moved = vec![def_idx];
     let mut expr_nodes = 1usize;
-    for uvar in kind_operand_ssa_vars(&inst.kind) {
-        let uname = uvar.name();
-        if matches!(subst.get(&uname), Some(Some(_))) {
-            let (blk, idx) = def_pos.get(&uname)?.clone();
-            if blk != def_bb {
-                return None;
+    let mut failed = false;
+    for_each_operand_var(&inst.kind, |uvar| {
+        if failed {
+            return;
+        }
+        if matches!(subst.get(uvar), Some(Some(_))) {
+            let Some(&(blk, idx)) = def_pos.get(uvar) else {
+                failed = true;
+                return;
+            };
+            if blk.as_str() != def_bb {
+                failed = true;
+                return;
             }
-            let inner = expanded.get(&uname)?;
+            let Some(inner) = expanded.get(uvar) else {
+                failed = true;
+                return;
+            };
             // 内存读可以随地址表达式一起搬到使用点，但只能在「窗口内没有任何写内存/
             // 调用」时成立（具体由下面的 clobber 检查把关）；携带副作用/不可丢弃的
             // 展开链仍拒绝，避免把调用或 volatile 访问复制到多个地址使用点。
             if inner.has_side_effect || inner.unremovable {
-                return None;
+                failed = true;
+                return;
             }
             reads_mem |= inner.reads_mem;
             read_bases.extend(inner.read_bases.iter().cloned());
@@ -452,8 +524,11 @@ fn addr_temp_folds_at_mem_uses(
         } else {
             read_bases.insert(uvar.base.clone());
         }
+    });
+    if failed {
+        return None;
     }
-    let sites = use_sites.get(ssa_name)?;
+    let sites = use_sites.get(def_var)?;
     if sites.is_empty() {
         return None;
     }
@@ -472,13 +547,13 @@ fn addr_temp_folds_at_mem_uses(
     let bb = func.blocks.get(def_bb)?;
     let mut max_pos = def_idx;
     for (ub, u_pos) in sites {
-        if ub != def_bb || *u_pos <= def_idx || *u_pos > bb.insts.len() {
+        if ub.as_str() != def_bb || *u_pos <= def_idx || *u_pos > bb.insts.len() {
             return None;
         }
         if *u_pos == bb.insts.len() {
             if matches!(
                 &bb.term,
-                Terminator::Ret { val: Some(o) } if operand_is_var(o, ssa_name)
+                Terminator::Ret { val: Some(o) } if operand_is_var(o, def_var)
             ) {
                 max_pos = max_pos.max(*u_pos);
                 continue;
@@ -487,9 +562,9 @@ fn addr_temp_folds_at_mem_uses(
         }
         let use_kind = &bb.insts[*u_pos].kind;
         let ok = match use_kind {
-            InstKind::Load { e, .. } => operand_is_var(e, ssa_name),
+            InstKind::Load { e, .. } => operand_is_var(e, def_var),
             InstKind::Store { e, src, .. } => {
-                operand_is_var(e, ssa_name) && !operand_is_var(src, ssa_name)
+                operand_is_var(e, def_var) && !operand_is_var(src, def_var)
             },
             // 非箭头 `s.f` 的 obj 是结构体**值**而不是指针；把地址临时值塞进去会
             // 造出 `(&s)->f`/`(&s).f` 错形（C++ 夹具实测字段读出垃圾）。只收箭头。
@@ -498,28 +573,27 @@ fn addr_temp_folds_at_mem_uses(
             // 指针写回被截成低 32 位（arrow_on_array_member 夹具实测）。
             InstKind::MemberLoad { obj, is_arrow, .. }
             | InstKind::MemberAddr { obj, is_arrow, .. } => {
-                *is_arrow && !producer_is_array && operand_is_var(obj, ssa_name)
+                *is_arrow && !producer_is_array && operand_is_var(obj, def_var)
             },
             InstKind::MemberStore { obj, src, .. } => {
-                !operand_is_var(obj, ssa_name) && operand_is_var(src, ssa_name)
+                !operand_is_var(obj, def_var) && operand_is_var(src, def_var)
             },
-            InstKind::Cast { e, .. } => operand_is_var(e, ssa_name),
+            InstKind::Cast { e, .. } => operand_is_var(e, def_var),
             InstKind::Call { callee, args, .. } | InstKind::Invoke { callee, args, .. } => {
-                !operand_is_var(callee, ssa_name)
-                    && args.iter().any(|a| operand_is_var(a, ssa_name))
+                !operand_is_var(callee, def_var) && args.iter().any(|a| operand_is_var(a, def_var))
             },
             InstKind::IndexLoad { arr, idx, .. } => {
-                producer_is_array && operand_is_var(arr, ssa_name) && !operand_is_var(idx, ssa_name)
+                producer_is_array && operand_is_var(arr, def_var) && !operand_is_var(idx, def_var)
             },
             InstKind::IndexAddr { arr, idx, .. } => {
-                producer_is_array && operand_is_var(arr, ssa_name) && !operand_is_var(idx, ssa_name)
+                producer_is_array && operand_is_var(arr, def_var) && !operand_is_var(idx, def_var)
             },
             InstKind::IndexStore { arr, idx, src, .. } => {
                 (producer_is_array
-                    && operand_is_var(arr, ssa_name)
-                    && !operand_is_var(idx, ssa_name)
-                    && !operand_is_var(src, ssa_name))
-                    || operand_is_var(src, ssa_name)
+                    && operand_is_var(arr, def_var)
+                    && !operand_is_var(idx, def_var)
+                    && !operand_is_var(src, def_var))
+                    || operand_is_var(src, def_var)
             },
             _ => false,
         };
@@ -535,10 +609,13 @@ fn addr_temp_folds_at_mem_uses(
         if reads_mem && inst_clobbers_memory(&other.kind) {
             return None;
         }
-        if inst_written_bases(&other.kind, other.dest.as_ref(), addr_base)
-            .iter()
-            .any(|b| read_bases.contains(b))
-        {
+        let mut clobbered = false;
+        for_each_written_base(&other.kind, other.dest.as_ref(), addr_base, |b| {
+            if read_bases.contains(b) {
+                clobbered = true;
+            }
+        });
+        if clobbered {
             return None;
         }
     }
@@ -564,8 +641,8 @@ fn addr_temp_folds_at_mem_uses(
 /// `lea pv_ops+off(%rip),%rax; mov %rax,-N(%r13); mov -N(%r13),%rbx; call *(%rbx)`
 /// (`40 ff 13`), 而 x86 alternatives 的 `alt_replace_call()` 只认 `ff 15 disp32`
 /// (instrlen==6), boot 在 `arch/x86/kernel/alternative.c:558` 直接 BUG()。
-fn asm_mem_operand_addr(func: &Function, ssa_name: &str) -> bool {
-    addr_feeds_asm_mem(func, ssa_name, 0)
+fn asm_mem_operand_addr(func: &Function, v: &SsaVar) -> bool {
+    addr_feeds_asm_mem(func, v, 0)
 }
 
 /// `asm_mem_operand_addr` 的递归体。
@@ -576,7 +653,7 @@ fn asm_mem_operand_addr(func: &Function, ssa_name: &str) -> bool {
 /// 只沿 `MemberAddr{obj}` 链内联：obj 是子对象基址，重建后是 `&(base).f`，
 /// 不带任何步长算术。**`IndexAddr.arr` 绝不能沿** —— 那条路径会把地址临时值
 /// 内联成嵌套取址，历史上实拍过段错误（见 `is_addr_producer` 的注释）。
-fn addr_feeds_asm_mem(func: &Function, name: &str, depth: usize) -> bool {
+fn addr_feeds_asm_mem(func: &Function, def_var: &SsaVar, depth: usize) -> bool {
     if depth > 6 {
         return false;
     }
@@ -590,7 +667,7 @@ fn addr_feeds_asm_mem(func: &Function, name: &str, depth: usize) -> bool {
                     ..
                 } => {
                     for (idx, o) in inputs.iter().take(input_names.len()).enumerate() {
-                        if !matches!(o, Operand::Var(v) if v.name() == name) {
+                        if !operand_is_var(o, def_var) {
                             continue;
                         }
                         let raw = input_constraints
@@ -605,11 +682,9 @@ fn addr_feeds_asm_mem(func: &Function, name: &str, depth: usize) -> bool {
                         }
                     }
                 },
-                InstKind::MemberAddr { obj, .. } => {
-                    if let (true, Some(d)) =
-                        (matches!(obj, Operand::Var(v) if v.name() == name), inst.dest.as_ref())
-                    {
-                        if addr_feeds_asm_mem(func, &d.name(), depth + 1) {
+                InstKind::MemberAddr { obj, .. } if operand_is_var(obj, def_var) => {
+                    if let Some(d) = inst.dest.as_ref() {
+                        if addr_feeds_asm_mem(func, d, depth + 1) {
                             return true;
                         }
                     }
@@ -624,12 +699,17 @@ fn addr_feeds_asm_mem(func: &Function, name: &str, depth: usize) -> bool {
 /// SSA→AST 重建的内联计划。
 pub(super) struct InlinePlan {
     /// SSA 名 -> 内联表达式 (`Some(None)` = 不可内联, 保留为独立赋值语句)
-    pub(super) subst: HashMap<String, Option<Expr>>,
+    pub(super) subst: SsaMap<Option<Expr>>,
     /// 未内联因而必须以独立赋值发射、并且需要**局部声明**的 `_` 前缀临时基名
     pub(super) kept_temp_bases: OrderedNameSet,
     /// 零使用但有副作用、结果被丢弃的合成临时值：重建只发 `Stmt::Expr(rhs)`，
     /// **不**声明局部、不写回帧槽（如 `_tcall = f();` 的返回值没人用）。
-    pub(super) discard_result: HashSet<String>,
+    pub(super) discard_result: SsaMap<()>,
+    /// Metadata precomputed in the same scan for `lazy_operand_landed`, so the
+    /// guard check never re-walks the whole function.
+    lazy_def_ops: SsaMap<Vec<SsaVar>>,
+    lazy_def_pure: SsaMap<bool>,
+    lazy_guarded: Vec<SsaVar>,
 }
 
 /// 该指令的**结果**重建后是否是一个 `Expr::AddrOf{ .. }`（即一个左值地址，而非载入值）。
@@ -656,25 +736,74 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
     // 旧实现每个定义都重扫整函数（use_count + find_use_site + read_by_phi 都是
     // O(定义数×指令数)）；`sqlite3VdbeExec` 5.7k 定义 × 6.7k 指令把重建拖到 ~5 s。
     // 这里一次建表，后续 O(1) 查询，决策结果与原逐次扫描逐位一致。
-    let mut use_sites: HashMap<String, Vec<(String, usize)>> = HashMap::new();
+    let est = func.blocks.len().saturating_add(8);
+    let mut use_sites: SsaMap<Vec<(Sym, usize)>> = SsaMap::with_capacity(est);
+    let mut lazy_def_ops: SsaMap<Vec<SsaVar>> = SsaMap::new();
+    let mut lazy_def_pure: SsaMap<bool> = SsaMap::new();
+    let mut lazy_guarded: Vec<SsaVar> = Vec::new();
+    let mut phi_reads: SsaMap<()> = SsaMap::new();
+    let mut def_pos: SsaMap<(Sym, usize)> = SsaMap::with_capacity(est);
+    let mut addr_base: SsaMap<String> = SsaMap::new();
     for bb_name in &func.block_order {
         let Some(bb) = func.blocks.get(bb_name) else {
             continue;
         };
+        let bb_sym = Sym::from(bb_name.as_str());
+        for phi in &bb.phis {
+            for (v, _) in &phi.incoming {
+                phi_reads.insert(v, ());
+            }
+        }
         for (idx, inst) in bb.insts.iter().enumerate() {
-            for v in kind_operand_ssa_vars(&inst.kind) {
+            if let Some(d) = &inst.dest {
+                if !def_pos.contains_key(d) {
+                    def_pos.insert(d, (bb_sym, idx));
+                }
+                if let InstKind::AddrOf { base } = &inst.kind {
+                    if !addr_base.contains_key(d) {
+                        addr_base.insert(d, base.clone());
+                    }
+                }
+            }
+            let mut ops_vec: Option<Vec<SsaVar>> = inst.dest.as_ref().map(|_| Vec::new());
+            for_each_operand_var(&inst.kind, |v| {
                 use_sites
-                    .entry(v.name())
-                    .or_default()
-                    .push((bb_name.clone(), idx));
+                    .get_mut_or_insert_with(v, Vec::new)
+                    .push((bb_sym, idx));
+                if let Some(ops) = ops_vec.as_mut() {
+                    ops.push(v.clone());
+                }
+            });
+            if let Some(d) = &inst.dest {
+                if let Some(ops) = ops_vec {
+                    if !lazy_def_ops.contains_key(d) {
+                        lazy_def_ops.insert(d, ops);
+                    }
+                }
+                let pure = is_synthetic_temp_base(func, &d.base)
+                    && match &inst.kind {
+                        InstKind::Bin { op, .. } => !matches!(op, BinOp::Div | BinOp::Mod),
+                        InstKind::Un { .. }
+                        | InstKind::Cast { .. }
+                        | InstKind::Select { .. }
+                        | InstKind::AddrOf { .. } => true,
+                        _ => false,
+                    };
+                lazy_def_pure.insert(d, pure);
+            }
+            if let InstKind::Bin { op, r, .. } = &inst.kind {
+                if matches!(op, BinOp::AndAnd | BinOp::OrOr) {
+                    if let Operand::Var(v) = r {
+                        lazy_guarded.push(v.clone());
+                    }
+                }
             }
         }
         let mut push_term = |o: &Operand| {
             if let Operand::Var(v) = o {
                 use_sites
-                    .entry(v.name())
-                    .or_default()
-                    .push((bb_name.clone(), bb.insts.len()));
+                    .get_mut_or_insert_with(v, Vec::new)
+                    .push((bb_sym, bb.insts.len()));
             }
         };
         match &bb.term {
@@ -685,36 +814,11 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
             _ => {},
         }
     }
-    let mut phi_reads: HashSet<String> = HashSet::new();
-    for bb in func.blocks.values() {
-        for phi in &bb.phis {
-            for (v, _) in &phi.incoming {
-                phi_reads.insert(v.name());
-            }
-        }
-    }
 
-    // 定义位置索引 (SSA 名 -> 块/序号) 与 `AddrOf` 目标基名索引。
-    // 按 `block_order` 创建序遍历, 保证同一名字多次定义时首个胜出且与哈希序无关。
-    let mut def_pos: HashMap<String, (String, usize)> = HashMap::new();
-    let mut addr_base: HashMap<String, String> = HashMap::new();
-    for bb_name in &func.block_order {
-        let Some(bb) = func.blocks.get(bb_name) else {
-            continue;
-        };
-        for (idx, inst) in bb.insts.iter().enumerate() {
-            let Some(d) = &inst.dest else { continue };
-            def_pos.entry(d.name()).or_insert((bb_name.clone(), idx));
-            if let InstKind::AddrOf { base } = &inst.kind {
-                addr_base.entry(d.name()).or_insert_with(|| base.clone());
-            }
-        }
-    }
-
-    let mut subst: HashMap<String, Option<Expr>> = HashMap::new();
+    let mut subst: SsaMap<Option<Expr>> = SsaMap::with_capacity(est);
     let mut kept_temp_bases = OrderedNameSet::new();
-    let mut discard_result: HashSet<String> = HashSet::new();
-    let mut expanded: HashMap<String, ExpandedTemp> = HashMap::new();
+    let mut discard_result: SsaMap<()> = SsaMap::new();
+    let mut expanded: SsaMap<ExpandedTemp> = SsaMap::new();
 
     // 对每个 SSA 定义: 如果是临时变量且只被使用一次, 标记为内联
     for bb_name in &func.block_order {
@@ -723,7 +827,6 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
         };
         for (idx, inst) in bb.insts.iter().enumerate() {
             let Some(d) = &inst.dest else { continue };
-            let ssa_name = d.name();
             // 「合成临时值」的判定必须覆盖生产端的**全部**命名方案 (`_xxx` 与
             // `dcc_t<序号>_xxx` 都在内): 漏掉一类不是「少内联一次」, 而是**静默错值** ——
             // `rebuild_cycle` 在能提出循环条件时会整体丢弃节点头块的普通指令 (那里只有
@@ -737,7 +840,7 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
             // 臂共同写、汇合点按基名读的槽。内联掉其中一条臂的赋值会让另一条路径
             // 读到未定义值；GVN 也已按 `__dcc_` 前缀跳过它。
             let is_sc_result = d.base.starts_with("__dcc_sc");
-            let use_count = use_sites.get(&ssa_name).map_or(0, |v| v.len());
+            let use_count = use_sites.get(d).map_or(0, |v| v.len());
             // 有副作用的临时结果 (如返回值被丢弃的 Call) 在
             // use_count==0 时不允许内联: 表达式存入 subst 后没有任何
             // 使用点消费, 重建时会被跳过, 副作用随之丢失. volatile 访问
@@ -759,7 +862,7 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
             // （`asm_mem_operand_addr`）。
             let mut addr_multi_info = if is_addr_producer(&inst.kind) {
                 addr_temp_folds_at_mem_uses(
-                    func, &ssa_name, bb_name, idx, inst, &def_pos, &addr_base, &subst, &expanded,
+                    func, d, bb_name, idx, inst, &def_pos, &addr_base, &subst, &expanded,
                     &use_sites, &phi_reads,
                 )
             } else {
@@ -769,12 +872,12 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
             let addr_operand_pinned = is_addr_producer(&inst.kind)
                 && !addr_multi_ok
                 && !addr_temp_folds_at_sole_memop(
-                    func, &ssa_name, bb_name, idx, &inst.kind, &use_sites, &phi_reads,
+                    func, d, bb_name, idx, &inst.kind, &use_sites, &phi_reads,
                 )
                 && !member_addr_folds_at_sole_memberop(
-                    func, &ssa_name, bb_name, idx, &inst.kind, &use_sites, &phi_reads,
+                    func, d, bb_name, idx, &inst.kind, &use_sites, &phi_reads,
                 )
-                && !asm_mem_operand_addr(func, &ssa_name);
+                && !asm_mem_operand_addr(func, d);
             let mut chain: Option<ExpandedTemp> = None;
             let mut inlineable = is_temp
                 && !is_sc_result
@@ -796,8 +899,8 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
                         // `int s=0; while(n>0){int step=2; s+=step*n; n--;}` 的
                         // `a(4)` 在 -O3 返回 6 而不是 12。因此内联必须过窗口判定。
                         match inline_window_safe(
-                            func, &ssa_name, bb_name, idx, inst, &def_pos, &addr_base, &subst,
-                            &expanded, &use_sites, &phi_reads,
+                            func, d, bb_name, idx, inst, &def_pos, &addr_base, &subst, &expanded,
+                            &use_sites, &phi_reads,
                         ) {
                             Some(info) => {
                                 // `D560` ①: 「无人使用」这一格必须问**整条展开链**，不能只问本条。
@@ -815,6 +918,14 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
                         }
                     }
                 };
+            let est_nodes = if inlineable {
+                inst_nodes_lower_bound(&inst.kind, &subst, &expanded)
+            } else {
+                0
+            };
+            if inlineable && est_nodes > MAX_INLINE_EXPR_NODES {
+                inlineable = false;
+            }
             if inlineable {
                 let resolved =
                     inst_to_expr_resolved(&inst.kind, &subst, &inst.span, func, inst.dest.as_ref());
@@ -822,25 +933,51 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
                 // 实测它不是必需的：-O2 丢 `__seg_gs` 的真因在 `ast_gvn::coalesce_block`
                 // 类型判据（见那里的说明），修完之后它只会把 C++ 降级里大量合法的
                 // 类型转换拷贝阻挡在链式内联之外，实测表现为 `g + 6 - g` 算错。)
-                let nodes = expr_nodes(&resolved);
+                // Use the incremental count accumulated from child `ExpandedTemp`
+                // for the common expression shapes; only exotic instruction kinds
+                // fall back to walking the constructed tree.
+                let nodes = if matches!(
+                    inst.kind,
+                    InstKind::Bin { .. }
+                        | InstKind::Un { .. }
+                        | InstKind::Cast { .. }
+                        | InstKind::Load { .. }
+                        | InstKind::IndexLoad { .. }
+                        | InstKind::MemberLoad { .. }
+                        | InstKind::MemberAddr { .. }
+                        | InstKind::AddrOf { .. }
+                        | InstKind::Store { .. }
+                        | InstKind::IndexStore { .. }
+                        | InstKind::MemberStore { .. }
+                        | InstKind::Select { .. }
+                        | InstKind::Call { .. }
+                        | InstKind::Invoke { .. }
+                ) {
+                    est_nodes
+                } else {
+                    expr_nodes(&resolved)
+                };
                 if nodes > MAX_INLINE_EXPR_NODES {
                     inlineable = false;
                     static DBG_MEM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                     if *DBG_MEM.get_or_init(|| std::env::var_os("DCC_DBG_MEM").is_some()) {
-                        eprintln!("DBGINLINE cap fn={} ssa={} nodes={nodes}", func.name, ssa_name);
+                        eprintln!(
+                            "DBGINLINE cap fn={} ssa={}.{} nodes={nodes}",
+                            func.name, d.base, d.version
+                        );
                     }
                 } else {
                     if let Some(info) = chain.as_mut() {
                         info.expr_nodes = nodes;
                     }
-                    subst.insert(ssa_name.clone(), Some(resolved));
+                    subst.insert(d, Some(resolved));
                     if let Some(info) = chain {
-                        expanded.insert(ssa_name.clone(), info);
+                        expanded.insert(d, info);
                     }
                 }
             }
             if !inlineable {
-                subst.insert(ssa_name.clone(), None);
+                subst.insert(d, None);
                 // 零使用、但本身有副作用（Call / volatile 访问）的合成临时值：
                 // 结果没人用，重建只发表达式语句即可，不需要局部声明与写回帧槽。
                 // phi incoming 也算使用（`phi_reads` 不包含在 use_sites 里），必须排除。
@@ -848,7 +985,7 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
                     && !is_sc_result
                     && !is_eh_pinned
                     && use_count == 0
-                    && !phi_reads.contains(&ssa_name)
+                    && !phi_reads.contains_key(d)
                     && inst_unremovable(&inst.kind)
                     && matches!(
                         inst.kind,
@@ -867,7 +1004,7 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
                             }
                     );
                 if discard {
-                    discard_result.insert(ssa_name.clone());
+                    discard_result.insert(d, ());
                 }
                 // 未内联的合成临时值会发射成对 `_xxx`/`dcc_tX_xxx` 的赋值: 必须有
                 // 声明, 否则后端按隐式 int 处理。用户自己的 `_s` 不在这里 (它已在
@@ -883,6 +1020,9 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
         subst,
         kept_temp_bases,
         discard_result,
+        lazy_def_ops,
+        lazy_def_pure,
+        lazy_guarded,
     }
 }
 
@@ -909,57 +1049,23 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
 ///
 /// 判据**保守**: 落地一次就整体退出, 不去判「提前的那次求值其实没有副作用」。少退出的
 /// 代价是丢优化 (与 SSA 关闭同一产物), 多退出的代价是错值 —— 两边不对称。
-pub(super) fn lazy_operand_landed(func: &Function, subst: &HashMap<String, Option<Expr>>) -> bool {
-    // 名字 → 该定义的操作数名字集。首个定义胜出, 与 `plan_inlined_temps` 的 `def_pos`
-    // 同一条规则: 内联计划看见的是哪一个定义, 这里就必须顺着同一个定义往下走。
-    let mut def_ops: HashMap<String, Vec<String>> = HashMap::new();
-    let mut def_pure: HashMap<String, bool> = HashMap::new();
-    let mut guarded: Vec<String> = Vec::new();
-    for bb_name in &func.block_order {
-        let Some(bb) = func.blocks.get(bb_name) else {
-            continue;
-        };
-        for inst in &bb.insts {
-            if let Some(d) = &inst.dest {
-                let key = d.name();
-                def_ops.entry(key.clone()).or_insert_with(|| {
-                    let mut names = HashSet::new();
-                    collect_op_uses(&inst.kind, &mut names);
-                    names.into_iter().collect()
-                });
-                // 与 `Builder::inst_is_pure` 同口径：只有纯合成临时值被提前求值
-                // 也不会改变可观察行为/触发陷阱；具名局部仍一律拦截。
-                let pure = is_synthetic_temp_base(func, &d.base)
-                    && match &inst.kind {
-                        InstKind::Bin { op, .. } => !matches!(op, BinOp::Div | BinOp::Mod),
-                        InstKind::Un { .. }
-                        | InstKind::Cast { .. }
-                        | InstKind::Select { .. }
-                        | InstKind::AddrOf { .. } => true,
-                        _ => false,
-                    };
-                def_pure.insert(key, pure);
-            }
-            if let InstKind::Bin { op, r, .. } = &inst.kind {
-                if matches!(op, BinOp::AndAnd | BinOp::OrOr) {
-                    if let Operand::Var(v) = r {
-                        guarded.push(v.name());
-                    }
-                }
-            }
-        }
-    }
-    let mut seen: HashSet<String> = HashSet::new();
-    while let Some(name) = guarded.pop() {
-        if !seen.insert(name.clone()) {
+pub(super) fn lazy_operand_landed(func: &Function, plan: &InlinePlan) -> bool {
+    let subst = &plan.subst;
+    let def_ops = &plan.lazy_def_ops;
+    let def_pure = &plan.lazy_def_pure;
+    let mut guarded = plan.lazy_guarded.clone();
+    let mut seen: SsaMap<()> = SsaMap::new();
+    while let Some(v) = guarded.pop() {
+        if seen.contains_key(&v) {
             continue;
         }
-        match subst.get(&name) {
+        seen.insert(&v, ());
+        match subst.get(&v) {
             // 不是指令定义出来的名字: 读真实槽, 块序已保证先后。
             None => {},
             // 已内联 ⇒ 值仍在被守卫的树里, 继续查这棵树自己的操作数。
             Some(Some(_)) => {
-                if let Some(ops) = def_ops.get(&name) {
+                if let Some(ops) = def_ops.get(&v) {
                     guarded.extend(ops.iter().cloned());
                 }
             },
@@ -973,9 +1079,9 @@ pub(super) fn lazy_operand_landed(func: &Function, subst: &HashMap<String, Optio
             // 条，+0.64%），所以这里保持一律拦截 —— 它同时是正确性闸门和性能保护。
             Some(None) => {
                 // 纯合成临时值落地成独立语句也不会改变可观察行为（无内存读/写、
-                // 无除法/取余、无调用）：只有仍要沿它的操作数继续看有没有不纯依赖。
-                if func.cond_retry && def_pure.get(&name).copied().unwrap_or(false) {
-                    if let Some(ops) = def_ops.get(&name) {
+                // 无除法/余数、无调用）：只有仍要沿它的操作数继续看有没有不纯依赖。
+                if func.cond_retry && def_pure.get(&v).copied().unwrap_or(false) {
+                    if let Some(ops) = def_ops.get(&v) {
                         guarded.extend(ops.iter().cloned());
                     }
                     continue;
@@ -986,16 +1092,7 @@ pub(super) fn lazy_operand_landed(func: &Function, subst: &HashMap<String, Optio
                 // 局部原本的赋值，提前读它与原求值顺序等价。普通通道仍保持一贯拦截，
                 // 避免让那批 46 个 SQLite 函数重新进 SSA 后变大。
                 if func.cond_retry {
-                    let base = name
-                        .rsplit_once('.')
-                        .map(|(b, v)| {
-                            if !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) {
-                                b
-                            } else {
-                                name.as_str()
-                            }
-                        })
-                        .unwrap_or(name.as_str());
+                    let base = v.base.as_str();
                     if func.original_locals.contains(base)
                         || func.params.iter().any(|p| p.base == base)
                     {
@@ -1004,7 +1101,7 @@ pub(super) fn lazy_operand_landed(func: &Function, subst: &HashMap<String, Optio
                 }
                 static LAZY_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 if *LAZY_PROBE.get_or_init(|| std::env::var_os("DCC_LAZY_PROBE").is_some()) {
-                    probe_landed(func, &name);
+                    probe_landed(func, &v);
                 }
                 return true;
             },
@@ -1027,7 +1124,8 @@ fn is_inliner_temp_base(base: &str) -> bool {
 /// 诊断窗口（`DCC_LAZY_PROBE=1`，零产物影响）：报告**哪一个**右操作数落地了，
 /// 以及它在 IR 里的定义形态。bail 后的整函数退出只能看到函数名，看不出该修内联
 /// 政策还是该修重建，所以这里补上「落地名字 → 基名/是否合成临时值/定义指令/使用数」。
-fn probe_landed(func: &Function, name: &str) {
+fn probe_landed(func: &Function, needle: &SsaVar) {
+    let name = needle.name();
     fn tag(k: &InstKind) -> &'static str {
         match k {
             InstKind::Bin { .. } => "bin",
@@ -1051,11 +1149,11 @@ fn probe_landed(func: &Function, name: &str) {
         };
         for inst in &bb.insts {
             if let Some(d) = &inst.dest {
-                if d.name() == name {
+                if same_ssa(d, needle) {
                     def = Some((tag(&inst.kind), d.base.clone()));
                 }
             }
-            uses += op_count_in_kind(&inst.kind, name);
+            uses += op_count_in_kind(&inst.kind, &name);
         }
     }
     let base = def.as_ref().map(|(_, b)| b.clone()).unwrap_or_default();
@@ -1117,11 +1215,11 @@ mod tests {
                 (v("_tbin", 3), "head".to_string()),
             ],
         }]);
-        assert!(read_by_phi(&f, "_tbin.1"), "phi 的 incoming 必须算一次读");
-        assert!(read_by_phi(&f, "_tbin.3"), "latch 侧那份同样是 phi 的入边");
-        assert!(!read_by_phi(&f, "_tbin.2"), "phi 的 dest 不是它自己的入边");
+        assert!(read_by_phi(&f, &v("_tbin", 1)), "phi 的 incoming 必须算一次读");
+        assert!(read_by_phi(&f, &v("_tbin", 3)), "latch 侧那份同样是 phi 的入边");
+        assert!(!read_by_phi(&f, &v("_tbin", 2)), "phi 的 dest 不是它自己的入边");
         assert!(
-            !read_by_phi(&f, "nobody.reads.me"),
+            !read_by_phi(&f, &v("nobody.reads.me", 0)),
             "无人读就是无人读（这条捷径是本 pass 的收益来源）"
         );
         assert!(find_use_site(&f, "_tbin.1").is_none(), "本例正是要暴露「指令侧无人读」这一面");
@@ -1138,10 +1236,10 @@ mod tests {
                 (v("a", 3), "head".to_string()),
             ],
         }]);
-        assert!(!read_by_phi(&f, "nobody.reads.me"));
+        assert!(!read_by_phi(&f, &v("nobody.reads.me", 0)));
         assert!(find_use_site(&f, "nobody.reads.me").is_none());
-        assert!(!read_by_phi(&f, "a.9"), "不存在的版本当然没被读");
-        assert!(read_by_phi(&f, "a.1"), "preheader 侧那份是被读的");
+        assert!(!read_by_phi(&f, &v("a", 9)), "不存在的版本当然没被读");
+        assert!(read_by_phi(&f, &v("a", 1)), "preheader 侧那份是被读的");
     }
 
     /// `D560` ①: 「无人使用」那一问必须问**整条展开链**, 不能只问本条指令。
@@ -1192,11 +1290,11 @@ mod tests {
         }
         let plan = plan_inlined_temps(&f);
         assert!(
-            matches!(plan.subst.get("_tbin.2"), Some(&None)),
+            matches!(plan.subst.get_name("_tbin.2"), Some(&None)),
             "D560 ①: 展开链带 Call 的临时值在无使用点时不许内联 —— 内联就等于让那次调用消失"
         );
         assert!(
-            matches!(plan.subst.get("_tpure.3"), Some(Some(_))),
+            matches!(plan.subst.get_name("_tpure.3"), Some(Some(_))),
             "D560 ①: 纯链仍须内联 (反向件, 否则这条判据退化成「整条 pass 不干活」)"
         );
     }
@@ -1233,7 +1331,7 @@ mod tests {
         }
         let plan = plan_inlined_temps(&f);
         assert!(
-            matches!(plan.subst.get("_tc.1"), Some(Some(_))),
+            matches!(plan.subst.get_name("_tc.1"), Some(Some(_))),
             "调用结果应内联进 Branch 条件，而不是被自身副作用误拒"
         );
         assert!(!plan.kept_temp_bases.contains("_tc"), "内联成功后不应为 _tc 保留局部声明");
@@ -1257,9 +1355,9 @@ mod tests {
             });
         }
         let plan = plan_inlined_temps(&f);
-        assert!(plan.discard_result.contains("_tcall.1"));
+        assert!(plan.discard_result.get_name("_tcall.1").is_some());
         assert!(!plan.kept_temp_bases.contains("_tcall"));
-        assert!(matches!(plan.subst.get("_tcall.1"), Some(&None)));
+        assert!(matches!(plan.subst.get_name("_tcall.1"), Some(&None)));
     }
 
     #[test]
@@ -1297,12 +1395,12 @@ mod tests {
         let first_over = (MAX_INLINE_EXPR_NODES - 1) / 2;
         assert!(matches!(
             plan.subst
-                .get(&format!("_t{}.{}", first_over - 1, first_over)),
+                .get_name(&format!("_t{}.{}", first_over - 1, first_over)),
             Some(Some(_))
         ));
         assert!(matches!(
             plan.subst
-                .get(&format!("_t{}.{}", first_over, first_over + 1)),
+                .get_name(&format!("_t{}.{}", first_over, first_over + 1)),
             Some(&None)
         ));
         assert!(plan.kept_temp_bases.contains(&format!("_t{first_over}")));

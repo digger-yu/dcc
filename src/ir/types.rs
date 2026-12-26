@@ -201,6 +201,10 @@ pub struct Module {
     /// Optimization passes can query this without walking the AST.
     type_info_cache: Vec<TypeDefInfo>,
     source: ast::Program,
+    /// x86_64 MIR unified-SSA handoff: `Some(set)` means the optimizer skipped
+    /// the AST-roundtrip SSA pipeline and the listed functions run those SSA
+    /// passes directly in MIR before lowering.  `None` preserves legacy path.
+    pub(crate) ssa_pass_funcs: Option<std::collections::HashSet<String>>,
 }
 
 impl Module {
@@ -526,6 +530,7 @@ pub fn lower(source: ast::Program) -> Result<(Module, Vec<Diagnostic>), Vec<Diag
             type_defs,
             type_info_cache: Vec::new(),
             source,
+            ssa_pass_funcs: None,
         },
         warnings,
     ))

@@ -960,6 +960,9 @@ pub struct MirFunction {
     pub is_variadic: bool,
     pub is_noreturn: bool,
     pub is_naked: bool,
+    /// PGO function-level hints propagated from the AST.
+    pub is_hot: bool,
+    pub is_cold: bool,
     pub blocks: Vec<MirBlock>,
     pub entry: u32,
     pub vregs: Vec<VRegInfo>,
@@ -980,6 +983,8 @@ impl MirFunction {
             is_variadic,
             is_noreturn: false,
             is_naked: false,
+            is_hot: false,
+            is_cold: false,
             blocks: Vec::new(),
             entry: 0,
             vregs: Vec::new(),

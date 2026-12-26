@@ -6,7 +6,7 @@
 //   AST 侧政策与入 SSA 前的整形在 `structure.rs`, SSA→AST 的重建在 `rebuild.rs`。
 
 use crate::ast::TyBox;
-use std::collections::{HashMap, HashSet};
+use crate::common::fast_hash::{FastMap as HashMap, FastSet as HashSet, FastStrBuildHasher};
 
 use crate::ast::{BinOp, BlockItem, Decl, Expr, QualType, Stmt, Type};
 use crate::diagnostics::Span;
@@ -156,10 +156,12 @@ pub(super) fn lower_lvalue(
             },
             span: span.clone(),
         });
-        if store_volatile && volatile_scalar_value_ty(ty) {
-            // 赋值语句丢弃结果时不能为取值再读一次 volatile 对象；用源值按
-            // 左值类型转换即可（与 `store_to_named_object` 同口径）。
-            let dest = b.fresh("vstore", ty.clone(), span);
+        if volatile_scalar_value_ty(ty) {
+            // C11 6.5.16p3: 赋值表达式的值就是按左值类型转换后的写入值。
+            // 直接从源值 Cast 得到结果，不再为每次 `*p = v` 多发一次 Load：
+            // 那次回读既制造额外访存，又会把“赋值语句丢弃结果”的常见形态
+            // 变成一条死 Load 一直留到后端。volatile 同样适用（不能重读对象）。
+            let dest = b.fresh("store", ty.clone(), span);
             b.emit(Inst {
                 dest: Some(dest.clone()),
                 kind: InstKind::Cast {
@@ -171,15 +173,7 @@ pub(super) fn lower_lvalue(
             b.define(dest.clone());
             return Some(dest);
         }
-        // C11 6.5.16p3: 赋值表达式的**值**是左值转换后的左操作数 —— 类型、宽度、
-        // 符号性都取左值那一侧。旧实现只发了写、然后把一个**没有任何指令写过**的
-        // 临时变量当结果返回, 重建后端给它的栈槽因此是栈垃圾: -O2/-O3 下
-        // `return (*p = 7);` 实测返回 0, `long L(void){ return (ui[0] = vv); }`
-        // 之类全部如此 (整类形态: 解引用 / 下标 / 成员, 含位域与联合体)。
-        // 补一条紧跟其后的载入正是那个「左值转换」: 载入宽度由 `ty` 决定, 窄类型
-        // 截断与符号扩展由后端按 `ty` 发, 不需要在这里复制布局算术。
-        // `is_volatile: false` —— 这次读只为取回刚写进去的位, 不是源码里的一次
-        // volatile 访问; 标成 volatile 会让「值没被用到」的赋值也保留一次多余读。
+        // 聚合/复数/向量等复杂左值的赋值结果仍靠回读拿到布局转换结果。
         let dest = b.fresh("store", ty.clone(), span);
         b.emit(Inst {
             dest: Some(dest.clone()),
@@ -219,8 +213,9 @@ pub(super) fn lower_lvalue(
             },
             span: span.clone(),
         });
-        if store_volatile && volatile_scalar_value_ty(ty) {
-            let dest = b.fresh("vidxstore", ty.clone(), span);
+        if volatile_scalar_value_ty(ty) {
+            // 同 `Expr::Deref`：赋值结果由源值按左值类型转换得到，不回读刚写的元素。
+            let dest = b.fresh("idxstore", ty.clone(), span);
             b.emit(Inst {
                 dest: Some(dest.clone()),
                 kind: InstKind::Cast {
@@ -232,9 +227,7 @@ pub(super) fn lower_lvalue(
             b.define(dest.clone());
             return Some(dest);
         }
-        // 赋值结果 = 左值转换后的左操作数 (C11 6.5.16p3)，与 `Expr::Deref` 分支同一条
-        // 补法: 紧跟元素地址读回一次。`ty` 是本条指令自己的**元素类型**，所以读回宽度
-        // 与写宽度一致；步长/偏移仍由 codegen 按 `ty` 算（见上面对基址取地址形态的注释）。
+        // 聚合/复数/向量等复杂元素仍用回读取得左值转换结果。
         let dest = b.fresh("idxstore", ty.clone(), span);
         b.emit(Inst {
             dest: Some(dest.clone()),
@@ -298,8 +291,9 @@ pub(super) fn lower_lvalue(
                 },
                 span: span.clone(),
             });
-            if member_volatile && volatile_scalar_value_ty(ty) {
-                let dest = b.fresh("vmemstore", ty.clone(), span);
+            if volatile_scalar_value_ty(ty) {
+                // 同 `Expr::Deref`：标量成员赋值的结果由源值 Cast 得到，不回读。
+                let dest = b.fresh("memstore", ty.clone(), span);
                 b.emit(Inst {
                     dest: Some(dest.clone()),
                     kind: InstKind::Cast {
@@ -311,8 +305,7 @@ pub(super) fn lower_lvalue(
                 b.define(dest.clone());
                 return Some(dest);
             }
-            // 赋值结果 = 左值转换后的左操作数（C11 6.5.16p3），与 `Expr::Deref` 分支
-            // 同一条补法：紧跟同址同类型读回一次，宽度/符号性由后端按 `ty` 发。
+            // 聚合/复数/向量成员仍靠回读取得左值转换结果。
             let dest = b.fresh("memstore", ty.clone(), span);
             b.emit(Inst {
                 dest: Some(dest.clone()),
@@ -824,7 +817,7 @@ pub(crate) fn repair_ssa_phis(func: &mut Function) {
         id
     }
 
-    let mut base_ids: HashMap<String, u32> = HashMap::new();
+    let mut base_ids: HashMap<String, u32> = HashMap::default();
     let mut base_names: Vec<String> = Vec::new();
     let mut base_ty: Vec<Option<Type>> = Vec::new();
     let mut max_version: Vec<u32> = Vec::new();
@@ -1186,15 +1179,15 @@ fn reaching_defs_on_chain(
     doms: &crate::ssa::cfg::Dominators,
     start: &str,
 ) -> HashMap<String, SsaVar> {
-    let mut out: HashMap<String, SsaVar> = HashMap::new();
+    let mut out: HashMap<String, SsaVar> = HashMap::default();
     let mut cur = Some(start.to_string());
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::default();
     while let Some(b) = cur {
         if !seen.insert(b.clone()) {
             break;
         }
         if let Some(bb) = func.blocks.get(&b) {
-            let mut last: HashMap<&str, &SsaVar> = HashMap::new();
+            let mut last: HashMap<&str, &SsaVar> = HashMap::default();
             for phi in &bb.phis {
                 last.insert(phi.dest.base.as_str(), &phi.dest);
             }
@@ -1242,7 +1235,7 @@ fn has_cycle(func: &Function) -> bool {
     if n == 0 {
         return false;
     }
-    let mut index: HashMap<&str, usize> = HashMap::with_capacity(n);
+    let mut index: HashMap<&str, usize> = HashMap::with_capacity_and_hasher(n, FastStrBuildHasher);
     for (i, bb) in func.blocks.values().enumerate() {
         index.insert(bb.name.as_str(), i);
     }
@@ -1310,15 +1303,15 @@ impl BlockUseIndex {
     }
 
     fn new(func: &Function, order: &[String]) -> Self {
-        let mut idx_by_name = HashMap::with_capacity(order.len());
-        let mut block_keys = vec![HashSet::new(); order.len()];
-        let mut key_blocks: HashMap<String, HashSet<usize>> = HashMap::new();
+        let mut idx_by_name = HashMap::with_capacity_and_hasher(order.len(), FastStrBuildHasher);
+        let mut block_keys = vec![HashSet::default(); order.len()];
+        let mut key_blocks: HashMap<String, HashSet<usize>> = HashMap::default();
         for (idx, name) in order.iter().enumerate() {
             idx_by_name.insert(name.clone(), idx);
             let Some(bb) = func.blocks.get(name) else {
                 continue;
             };
-            let mut keys = HashSet::new();
+            let mut keys = HashSet::default();
             Self::collect_keys(bb, &mut keys);
             for key in &keys {
                 key_blocks.entry(key.clone()).or_default().insert(idx);
@@ -1378,7 +1371,7 @@ impl BlockUseIndex {
             let Some(bb) = func.blocks.get(&order[idx]) else {
                 continue;
             };
-            let mut keys = HashSet::new();
+            let mut keys = HashSet::default();
             Self::collect_keys(bb, &mut keys);
             for key in &keys {
                 self.key_blocks.entry(key.clone()).or_default().insert(idx);
@@ -1442,7 +1435,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
     // 却不发指令 —— `outside_defs` 扫的是指令 dest，看不到它。需要这份集合去认
     // 「循环体里被读、却没有任何定义者」的那个版本（见下面 `None` 那一支）。
     let mut defined_names: HashSet<String> = {
-        let mut s = HashSet::new();
+        let mut s = HashSet::default();
         for p in &func.params {
             s.insert(p.name());
         }
@@ -1466,8 +1459,8 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
     // `insert_loop_phis` 实测 5 s+；这些表在循环间只增不减（新 phi 追加时同步）。
     let order = ordered_block_names(func);
     let mut use_index = BlockUseIndex::new(func, &order);
-    let mut block_last_defs: HashMap<String, HashMap<String, SsaVar>> = HashMap::new();
-    let mut max_version: HashMap<String, u32> = HashMap::new();
+    let mut block_last_defs: HashMap<String, HashMap<String, SsaVar>> = HashMap::default();
+    let mut max_version: HashMap<String, u32> = HashMap::default();
     for p in &func.params {
         max_version
             .entry(p.base.clone())
@@ -1482,7 +1475,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
         let Some(bb) = func.blocks.get(bb_name) else {
             continue;
         };
-        let mut defs: HashMap<String, SsaVar> = HashMap::new();
+        let mut defs: HashMap<String, SsaVar> = HashMap::default();
         for inst in &bb.insts {
             if let Some(d) = &inst.dest {
                 bump_version(&mut max_version, &d.base, d.version);
@@ -1510,7 +1503,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
         let loop_bbs = crate::ssa::cfg::find_loop_body_multi(func, &header, &latches);
         let in_body: HashSet<String> = loop_bbs.iter().cloned().collect();
         // 体内基名 → 体内最后一个定义 (回边带回来的值)。
-        let mut body_defs: HashMap<String, SsaVar> = HashMap::new();
+        let mut body_defs: HashMap<String, SsaVar> = HashMap::default();
         for bb_name in &order {
             if !in_body.contains(bb_name) {
                 continue;
@@ -1524,7 +1517,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
         // 先一次性收集循环体内「读到了全函数无定义版本」的基名（每个基名取最小
         // 版本）。旧实现对每个 body base 单独重扫整个循环体，局部变量多的循环上
         // 退化成 O(基名数 × 循环体指令数)；`sqlite3VdbeExec` 实测 5 s。
-        let mut undefined_reads: HashMap<String, SsaVar> = HashMap::new();
+        let mut undefined_reads: HashMap<String, SsaVar> = HashMap::default();
         {
             let mut consider = |v: &SsaVar| {
                 if defined_names.contains(&v.name()) {
@@ -1579,7 +1572,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
             outside.first().map(|p| (*p).clone())
         });
         let mut new_phis: Vec<Phi> = Vec::new();
-        let mut renames: HashMap<String, SsaVar> = HashMap::new();
+        let mut renames: HashMap<String, SsaVar> = HashMap::default();
         let mut loop_phi_info: Vec<(String, SsaVar, SsaVar)> = Vec::new();
         // 循环出口 phi
         //
@@ -1631,7 +1624,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
             .map(|b| b.phis.iter().map(|p| p.dest.base.clone()).collect())
             .unwrap_or_default();
         let mut exit_phis: Vec<Phi> = Vec::new();
-        let mut exit_renames: HashMap<String, SsaVar> = HashMap::new();
+        let mut exit_renames: HashMap<String, SsaVar> = HashMap::default();
         // body_defs 是 HashMap, 直接迭代会把随机序写进 bb.phis; 按名字排序保证可复现。
         // preheader 末尾各基名的到达定义。沿支配链**一次**走完并把每个块内每个
         // 基名的最后一个定义 `or_insert` 进去；不要在 base 循环里逐次爬链 ——
@@ -1640,7 +1633,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
         // 支配链上最近的定义就是所有到 preheader 的路径上都会先遇到的版本：
         // 嵌套循环的内层入口因此拿**外层循环头 phi 的合并值**，而不是 RPO 里更靠后
         // 的出口 phi（旧实现按「header 之前的最后一个定义」会拿错）。
-        let mut reaching: HashMap<String, SsaVar> = HashMap::new();
+        let mut reaching: HashMap<String, SsaVar> = HashMap::default();
         if let Some(p) = preheader.as_deref() {
             reaching = reaching_defs_on_chain(func, &doms, p);
         }
@@ -1650,7 +1643,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
         let mut latch_chain: Vec<String> = Vec::new();
         {
             let mut cur = Some(latch.clone());
-            let mut seen: HashSet<String> = HashSet::new();
+            let mut seen: HashSet<String> = HashSet::default();
             while let Some(b) = cur {
                 if !seen.insert(b.clone()) {
                     break;
@@ -1662,7 +1655,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
                 cur = doms.idom_of(&b).map(|s| s.to_string());
             }
         }
-        let mut latch_reaching: HashMap<String, SsaVar> = HashMap::new();
+        let mut latch_reaching: HashMap<String, SsaVar> = HashMap::default();
         for base in body_defs.keys() {
             if let Some(v) = latch_chain
                 .iter()
@@ -1868,7 +1861,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
                 // 减掉「不经循环头就能到达」的块：那是零次迭代/循环之后的区域，
                 // 读的应是入口值或出口 phi，不是循环头 phi。侧出口（return/break）
                 // 只能经循环头到达，因此留在 scope 里。
-                let mut avoid_header: HashSet<String> = HashSet::new();
+                let mut avoid_header: HashSet<String> = HashSet::default();
                 let mut stack = vec![func.entry.clone()];
                 while let Some(b) = stack.pop() {
                     if b == header {
@@ -2071,7 +2064,7 @@ fn insert_label_phis_legacy(func: &mut Function, label_bbs: &HashMap<String, Str
                 Some(b) => b,
                 None => continue,
             };
-            let mut vars: HashMap<String, SsaVar> = HashMap::new();
+            let mut vars: HashMap<String, SsaVar> = HashMap::default();
             for inst in &pred_bb.insts {
                 if let Some(d) = &inst.dest {
                     vars.insert(d.base.clone(), d.clone());
@@ -2203,7 +2196,7 @@ fn insert_label_phis_strict(
         }
     }
     // 每个 label BB **自己**的改名表（被取代的版本名 → 该 BB 的 phi dest）。
-    let mut own_renames: HashMap<String, HashMap<String, SsaVar>> = HashMap::new();
+    let mut own_renames: HashMap<String, HashMap<String, SsaVar>> = HashMap::default();
     // Index definitions by (block index, base id) once instead of rescanning
     // whole instruction lists.  Effective versions at a predecessor are built
     // by walking its dominator chain once and merging block definition maps;
@@ -2449,7 +2442,7 @@ fn insert_label_phis_strict(
                 Some(b) => b,
                 None => continue,
             };
-            let mut local: HashMap<String, SsaVar> = HashMap::new();
+            let mut local: HashMap<String, SsaVar> = HashMap::default();
             let mut inserted: Vec<(usize, DefLoc)> = Vec::new();
             for (phi_dest, incoming) in new_phis {
                 let version = phi_dest.version;
@@ -2504,7 +2497,7 @@ fn insert_label_phis_strict(
         let Some(bb_idx) = doms.index_of(bb_name) else {
             continue;
         };
-        let mut scope: HashSet<String> = HashSet::new();
+        let mut scope: HashSet<String> = HashSet::default();
         for idx in 0..nblocks {
             if doms.dominates_index(bb_idx, idx) {
                 if let Some(name) = doms.name_at(idx) {
@@ -2704,7 +2697,7 @@ mod label_phi_tests {
             0,
         );
         // 全函数里每个基名的最大版本
-        let mut max_version: HashMap<String, u32> = HashMap::new();
+        let mut max_version: HashMap<String, u32> = HashMap::default();
         for bb in func.blocks.values() {
             for inst in &bb.insts {
                 if let Some(d) = &inst.dest {

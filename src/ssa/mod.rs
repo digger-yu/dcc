@@ -137,7 +137,9 @@ use cfg::{
 
 // on-the-side 分析：单个函数的一套 CFG 派生结果，带显式失效 + 指纹兜底。
 // 兄弟模块统一走 `crate::ssa::{dominators, ipdoms, rpo, preds}`，不要再各写一份。
-pub(crate) use analysis::{dominators, invalidate_analysis, ipdoms, preds, rpo};
+pub(crate) use analysis::{
+    dominators, dominators_with_fp, invalidate_analysis, ipdoms_with_fp, preds, rpo,
+};
 
 // IR 级基础设施: `InstKind` 操作数位置的**穷举**枚举, 各 pass 不得自己另写一份
 // (漏一个位置就留下指向已删定义的悬空引用)。同样只在 `ssa` 内消费。

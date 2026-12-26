@@ -7,8 +7,8 @@
 // 关键纪律: 出口归属的判据与发射器必须同源 —— has_multi_exit_cycle / loop_exit_plan
 //   与 rebuild.rs 里各出口边发射点调同一个 loop_exit_plan, 改一边必须同时看另一边。
 
+use crate::common::fast_hash::{FastMap as HashMap, FastSet as HashSet};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 
 use crate::ssa::cfg::{find_loop_body_multi, is_back_edge, term_succs, Dominators};
 use crate::ssa::inline_temps::is_synthetic_temp_base;
@@ -31,9 +31,9 @@ thread_local! {
     /// 同一 header 的答案唯一；`rebuild_cycle` 和 `loop_exit_owner` 原先各自现算，
     /// 20 000 步的病理函数因此每步都重扫全 CFG（实测 ~360 µs/步、合计 7 s）。
     /// `rebuild_block` 开头清空，绝不跨函数复用。
-    static SHAPE_CACHE: RefCell<HashMap<String, Option<Shape>>> = RefCell::new(HashMap::new());
+    static SHAPE_CACHE: RefCell<HashMap<String, Option<Shape>>> = RefCell::new(HashMap::default());
     /// 同上，出口所有权计划。缓存命中时必须重放 `NEEDS_FLAT`（见下）。
-    static PLAN_CACHE: RefCell<HashMap<PlanKey, LoopExitPlan>> = RefCell::new(HashMap::new());
+    static PLAN_CACHE: RefCell<HashMap<PlanKey, LoopExitPlan>> = RefCell::new(HashMap::default());
 }
 
 pub(super) fn clear_rebuild_caches() {
@@ -211,7 +211,7 @@ pub(super) fn resolve_loop_exit_stub(
     inside: &HashSet<String>,
 ) -> String {
     let mut cur = target.to_string();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::default();
     loop {
         if !seen.insert(cur.clone()) {
             return cur;
@@ -255,7 +255,7 @@ fn loop_exit_region(
 ) -> HashSet<String> {
     let mut region: HashSet<String> = body.clone();
     region.insert(header.to_string());
-    let mut scanned: HashSet<String> = HashSet::new();
+    let mut scanned: HashSet<String> = HashSet::default();
     let mut candidates: Vec<String> = Vec::new();
     let mut frontier: Vec<String> = region.iter().cloned().collect();
     frontier.sort();

@@ -7,18 +7,20 @@
 // 不放什么: 单条指令→表达式的翻译与类型推导在 expr_rebuild.rs, 不在本文件。
 //   出口边的归属判据在 loop_exit.rs, 本文件的发射点必须与它同源。
 
-use std::collections::{HashMap, HashSet};
+use crate::common::fast_hash::{FastMap as HashMap, FastSet as HashSet, FastStrBuildHasher};
+use std::rc::Rc;
 
 use crate::ast::{Block, BlockItem, Case, Decl, Expr, Stmt, Type};
 
 use crate::ssa::cfg::{
-    is_back_edge, is_cycle_entry, ordered_block_names, predecessor_counts, Dominators,
+    cycle_headers, is_back_edge, ordered_block_names, ordered_block_names_ref, predecessor_counts,
+    Dominators,
 };
 use crate::ssa::expr_rebuild::{inst_to_expr_resolved, resolve_operand};
 use crate::ssa::inline_temps::{
     is_synthetic_temp_base, lazy_operand_landed, plan_inlined_temps, InlinePlan,
 };
-use crate::ssa::ir::{Function, Inst, InstKind, Operand, OrderedNameSet, SsaVar, Terminator};
+use crate::ssa::ir::{Function, Inst, InstKind, Operand, SsaMap, SsaVar, Terminator};
 use crate::ssa::loop_exit::{
     clear_rebuild_caches, loop_exit_owner, loop_exit_plan_cached, loop_shape_cached, LoopExitOwner,
 };
@@ -66,10 +68,10 @@ pub(super) fn needs_flat_rebuild(func: &Function) -> bool {
 }
 
 thread_local! {
-    /// 本次重建里「循环头 → 已展开次数」。线程本地 = 每个 worker 一份，且
+    /// 本次重建里「循环头 id → 已展开次数」。线程本地 = 每个 worker 一份，且
     /// `rebuild_block` 开头清空，因此等价于「本函数一份」。
-    static CYCLE_EXPANSIONS: std::cell::RefCell<HashMap<String, usize>> =
-        std::cell::RefCell::new(HashMap::new());
+    static CYCLE_EXPANSIONS: std::cell::RefCell<HashMap<u32, usize>> =
+        std::cell::RefCell::new(HashMap::default());
     /// 本次重建里单个头的最大展开次数（`DCC_MEMDBG` 的 `exp=` 读数）。
     static CYCLE_EXPANSION_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// 本次重建已走的展开步数（`DCC_MEMDBG` 的 `steps=` 读数）。
@@ -77,8 +79,8 @@ thread_local! {
     /// 本次重建是否已经超预算（一旦置位，后续循环头一律不再展开）。
     static CYCLE_OVER_BUDGET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// L3 dispatch-aware：派发汇聚块必须贴出标签（目标臂的 Goto 要落点）。
-    static DISPATCH_JOINS: std::cell::RefCell<HashSet<String>> =
-        std::cell::RefCell::new(HashSet::new());
+    static DISPATCH_JOINS: std::cell::RefCell<HashSet<u32>> =
+        std::cell::RefCell::new(HashSet::default());
     /// 本次重建是否因「短路右操作数被落到守卫之外」而作废（判据在
     /// `inline_temps::lazy_operand_landed`，一旦置位整函数退出 SSA 往返）。
     static LAZY_GUARD_LANDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -155,10 +157,10 @@ fn account_rebuild_step() -> bool {
 }
 
 /// 记一次「本循环头按路径展开」，返回累计次数；超预算就把作废标志置位。
-fn account_cycle_expansion(header: &str) -> usize {
+fn account_cycle_expansion(header_id: u32) -> usize {
     let peak = CYCLE_EXPANSIONS.with(|m| {
         let mut m = m.borrow_mut();
-        let c = m.entry(header.to_string()).or_insert(0);
+        let c = m.entry(header_id).or_insert(0);
         *c += 1;
         *c
     });
@@ -311,8 +313,14 @@ pub fn rebuild_block(func: &Function) -> Block {
     clear_rebuild_caches();
     let mut items: Vec<BlockItem> = Vec::new();
     let entry = func.entry.clone();
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut env: HashMap<String, SsaVar> = HashMap::new();
+    let mut visited: ScopedVisited = ScopedVisited::new();
+    let mut env: SsaMap<SsaVar> =
+        SsaMap::with_capacity(func.original_locals.len().saturating_add(16));
+    let block_ids: HashMap<String, u32> = ordered_block_names_ref(func)
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| (n.to_owned(), i as u32))
+        .collect();
 
     // D321: `loop_exit_plan(...).expressible=false` 的函数按契约必须**退出 SSA 往返**
     // (见 loop_exit.rs 的 correct-by-bail)。C/opt 通道有 `orig_body` 可退；C++ native
@@ -340,82 +348,78 @@ pub fn rebuild_block(func: &Function) -> Block {
     }
 
     // 0. 内联计划 (必须先于局部声明, 见 `plan_inlined_temps` 注释)
-    let InlinePlan {
-        subst,
-        kept_temp_bases,
-        discard_result,
-    } = plan_inlined_temps(func);
-    let _ = &kept_temp_bases;
+    let inline_plan = plan_inlined_temps(func);
     // 短路 (`&&`/`||`) 的右操作数里只要有一个值没能内联进树, 它就会作为一条独立语句
     // 发在带守卫的分支**之前** ⇒ 那次被守卫保护的求值提前发生。SSA 通道不为短路造块,
     // 也没有别的地方能补救, 所以整函数退出 SSA 往返: 这里交出空体, 调用方按
     // [`rebuild_broke_lazy_guard`] 丢弃并保留 AST 原形。判据与实测见
-    // `inline_temps::lazy_operand_landed`。
-    if lazy_operand_landed(func, &subst) {
+    // `inline_temps::lazy_operand_landed`。元数据已由 plan 同一趟扫描产出。
+    if lazy_operand_landed(func, &inline_plan) {
         LAZY_GUARD_LANDED.with(|c| c.set(true));
         return Block {
             items: Vec::new(),
             span: func.span.clone(),
         };
     }
+    let InlinePlan {
+        subst,
+        kept_temp_bases,
+        discard_result,
+        ..
+    } = inline_plan;
+    let _ = &kept_temp_bases;
 
     // 1. 只声明原始局部变量 (不声明 SSA 临时变量)
-    let param_names: HashSet<String> = func.params.iter().map(|p| p.base.clone()).collect();
-    // 收集已通过 PreservedDecl 保留原始声明的变量名
-    let preserved_vars: HashSet<String> = func
-        .blocks
-        .values()
-        .flat_map(|bb| bb.insts.iter())
-        .filter_map(|inst| match &inst.kind {
-            InstKind::PreservedDecl { var } => Some(var.name.name.to_string()),
-            _ => None,
-        })
-        .collect();
-
-    // 收集所有 SSA 定义中的基础变量名及其类型
-    // 用于为不在 original_locals 中但有多次赋值的变量生成声明
-    //
-    // 必须按 `ordered_block_names` (创建序) 而不是 `blocks.values()` (HashMap 随机序)
-    // 遍历: 同一 base 的多个 SSA 版本可能携带不同 `ty`, `or_insert_with` 的
-    // "首个胜出" 规则会因遍历序而选到不同类型; 而且这里得到的名字序会被下面
-    // 直接拼进 `decl_names`, 决定局部变量声明序 → 决定栈槽偏移。
-    let mut all_def_types: HashMap<String, Type> = HashMap::new();
-    let mut all_def_order = OrderedNameSet::new();
-    for bb_name in ordered_block_names(func) {
-        let Some(bb) = func.blocks.get(&bb_name) else {
+    let order_ref = ordered_block_names_ref(func);
+    let param_names: HashSet<&str> = func.params.iter().map(|p| p.base.as_str()).collect();
+    // 单趟合并 preserved 变量、所有定义的类型/首次出现序、phi dest 集合。
+    // 借用 func 内已有字符串，替代之前多趟全函数扫描与每 dest 两次 String clone。
+    let mut all_def_order: Vec<&str> = Vec::with_capacity(order_ref.len().saturating_add(8));
+    let mut all_def_seen: HashSet<&str> =
+        HashSet::with_capacity_and_hasher(order_ref.len(), FastStrBuildHasher);
+    let mut all_def_types: HashMap<&str, Type> = HashMap::default();
+    let mut preserved_vars: HashSet<&str> = HashSet::default();
+    let mut phi_dest_names: HashSet<&str> = HashSet::default();
+    for bb_name in &order_ref {
+        let Some(bb) = func.blocks.get(*bb_name) else {
             continue;
         };
         for inst in &bb.insts {
+            if let InstKind::PreservedDecl { var } = &inst.kind {
+                preserved_vars.insert(var.name.name.as_str());
+            }
             if let Some(d) = &inst.dest {
-                if all_def_order.insert(d.base.clone()) {
-                    all_def_types.insert(d.base.clone(), d.ty.clone());
+                if all_def_seen.insert(d.base.as_str()) {
+                    all_def_order.push(d.base.as_str());
+                    all_def_types.insert(d.base.as_str(), d.ty.clone());
                 }
             }
         }
         for phi in &bb.phis {
-            if all_def_order.insert(phi.dest.base.clone()) {
-                all_def_types.insert(phi.dest.base.clone(), phi.dest.ty.clone());
+            if all_def_seen.insert(phi.dest.base.as_str()) {
+                all_def_order.push(phi.dest.base.as_str());
+                all_def_types.insert(phi.dest.base.as_str(), phi.dest.ty.clone());
+            }
+            if phi.dest.version == 0 {
+                phi_dest_names.insert(phi.dest.base.as_str());
             }
         }
     }
-
-    // phi 的 dest 永远不会由指令赋值: rebuild_bb 只把它映射到 env 里的某个
-    // 已有 SSA 值。若在这里把它当成局部变量声明, codegen 会为它分配栈槽但
-    // 没有任何写入, 读取时拿到未初始化值 —— `int z = a && b;` 之类经
-    // lower_logical_and 生成 phi 的表达式会静默出错。因此 phi dest 一律不声明。
-    let phi_dest_names: HashSet<String> = func
-        .blocks
-        .values()
-        .flat_map(|bb| bb.phis.iter())
-        .map(|p| phi_name(&p.dest))
-        .collect();
-
-    let mut decl_names: Vec<String> = func.original_locals.iter().cloned().collect();
+    let mut decl_names: Vec<String> = Vec::with_capacity(
+        func.original_locals.len() + all_def_order.len() + func.local_splits.new_locals().len(),
+    );
+    let mut decl_seen: HashSet<String> =
+        HashSet::with_capacity_and_hasher(decl_names.capacity(), FastStrBuildHasher);
+    for name in func.original_locals.iter() {
+        if decl_seen.insert(name.clone()) {
+            decl_names.push(name.clone());
+        }
+    }
     // 追加: 非 _ 开头、非参数、非 original_locals、非 preserved 的变量
     // 这些是 lower_ir 生成的非临时变量（如 fresh_var 生成的非临时名），
     // 需要声明否则 codegen 会按隐式 int 处理导致类型错误
     // 注意: 这里遵循 `all_def_order`(首次定义序) 而非 HashMap 随机序。
-    for name in all_def_order.iter() {
+    for &name in &all_def_order {
         // 平面化模式里 phi dest 是**真局部变量** (前驱在边上给它赋值)，必须声明；
         // 结构化模式里它只被映射进 env、没有任何写入，声明了反而会读到未初始化槽。
         if phi_dest_names.contains(name) && !flat {
@@ -437,45 +441,38 @@ pub fn rebuild_block(func: &Function) -> Block {
         if preserved_vars.contains(name) {
             continue;
         }
-        decl_names.push(name.clone());
+        if decl_seen.insert(name.to_owned()) {
+            decl_names.push(name.to_owned());
+        }
     }
-
     // 分裂出的真局部也必须声明（它们不在 `original_locals` 里）。
     // 表由 `regalloc` 算一次存进 `func.local_splits`，重建与交付读同一个答案；
     // 默认档恒空（同基名的版本同一个家）⇒ 产物逐字节不变；`DCC_VERSION_HOME=1`
     // 时按版本挑号会产生条目，这里按各自的类型声明它们。
     for (ast_name, _base, _) in func.local_splits.new_locals() {
-        if !decl_names.contains(ast_name) {
+        if decl_seen.insert(ast_name.clone()) {
             decl_names.push(ast_name.clone());
         }
     }
 
     for name in &decl_names {
-        if param_names.contains(name) {
+        if param_names.contains(name.as_str()) {
             continue;
         }
         // 已通过 PreservedDecl 保留原始声明, 跳过自动声明
-        if preserved_vars.contains(name) {
+        if preserved_vars.contains(name.as_str()) {
             continue;
         }
-        // Use the stored type from local_types if available, otherwise try to infer from instructions
-        // 分裂出的局部优先从 `local_splits` 拿自己的类型：下面的两条退路都只认基名，
-        // 拿不到就会退成 `Type::Int`（按 4 字节分配栈槽）—— 静默宽度错。
+        // 分裂出的局部优先从 `local_splits` 拿自己的类型；其次 original_locals
+        // 的类型，再其次单趟索引里首次定义的类型。旧代码在最后还按名字重扫全
+        // 函数指令（O(声明数×指令数)），但该索引已覆盖全部指令 dest base，那段
+        // 扫描在逻辑上永远只能返回同一个结果或 None。
         let ty = func.local_splits.type_of_local(name).unwrap_or_else(|| {
-            func.local_types.get(name).cloned().unwrap_or_else(|| {
-                all_def_types.get(name).cloned().unwrap_or_else(|| {
-                    func.blocks
-                        .values()
-                        .flat_map(|bb| bb.insts.iter())
-                        .find_map(|inst| {
-                            inst.dest
-                                .as_ref()
-                                .filter(|d| &d.base == name)
-                                .map(|d| d.ty.clone())
-                        })
-                        .unwrap_or(Type::Int)
-                })
-            })
+            func.local_types
+                .get(name.as_str())
+                .cloned()
+                .or_else(|| all_def_types.get(name.as_str()).cloned())
+                .unwrap_or(Type::Int)
         });
         // 保留原始类型限定符 (volatile/const/restrict),
         // 防止 volatile 变量的读写被优化器错误移除
@@ -487,7 +484,7 @@ pub fn rebuild_block(func: &Function) -> Block {
         items.push(BlockItem::Decl(Decl::Var(Box::new(crate::ast::VarDecl {
             ty,
             name: crate::ast::Ident {
-                name: name.clone().into(),
+                name: name.as_str().into(),
                 span: func.span.clone(),
             },
             init: None,
@@ -517,15 +514,29 @@ pub fn rebuild_block(func: &Function) -> Block {
         }))));
     }
 
-    let doms = if flat {
-        Dominators::empty()
+    let (doms, ipdom, pred_counts, cycle_heads): (
+        Rc<Dominators>,
+        Rc<HashMap<String, String>>,
+        HashMap<String, usize>,
+        HashSet<String>,
+    ) = if flat {
+        (
+            Rc::new(Dominators::empty()),
+            Rc::new(HashMap::default()),
+            HashMap::default(),
+            HashSet::default(),
+        )
     } else {
-        crate::ssa::dominators(func)
+        // One fingerprint serves both doms/ipdom; both are Rc-cached so no
+        // whole-map deep clone on each rebuild.  predecessor counts and cycle
+        // headers are also computed once instead of per Branch/is_cycle_entry.
+        let fp = crate::ssa::analysis::cfg_fingerprint(func);
+        let doms = crate::ssa::dominators_with_fp(func, fp);
+        let ipdom = crate::ssa::ipdoms_with_fp(func, fp);
+        let pred_counts = predecessor_counts(func);
+        let cycle_heads = cycle_headers(func, &doms);
+        (doms, ipdom, pred_counts, cycle_heads)
     };
-    // 后支配者同样算一次就够（见 `RebuildCtx::ipdom`）。平面化通道不读它，给空表
-    // 以免白付一次 O(B·E)。
-    let ipdom: HashMap<String, String> =
-        if flat { HashMap::new() } else { crate::ssa::ipdoms(func) };
     let mut cx = RebuildCtx {
         func,
         doms: &doms,
@@ -535,6 +546,9 @@ pub fn rebuild_block(func: &Function) -> Block {
         visited: &mut visited,
         env: &mut env,
         hard_stop: None,
+        cycle_headers: &cycle_heads,
+        pred_counts: &pred_counts,
+        block_ids: &block_ids,
     };
     let decl_end = items.len();
     if flat {
@@ -642,8 +656,8 @@ fn push_inst_stmt(inst: &Inst, bb_name: &str, cx: &mut RebuildCtx<'_>, out: &mut
             return;
         };
         let sel = selector;
-        cx.env.insert(obj.name(), obj.clone());
-        cx.env.insert(sel.name(), sel.clone());
+        cx.env.insert(obj, obj.clone());
+        cx.env.insert(sel, sel.clone());
         let mk_ident = |v: &SsaVar| Expr::Ident {
             name: crate::ast::Ident {
                 name: func.local_splits.ast_name(v).into(),
@@ -672,13 +686,12 @@ fn push_inst_stmt(inst: &Inst, bb_name: &str, cx: &mut RebuildCtx<'_>, out: &mut
         _ => None,
     };
     if let Some(d) = &inst.dest {
-        cx.env.insert(d.name(), d.clone());
-        let ssa_name = d.name();
-        if let Some(Some(_)) = subst.get(&ssa_name) {
+        cx.env.insert(d, d.clone());
+        if let Some(Some(_)) = subst.get(d) {
             return;
         }
         let rhs = inst_to_expr_resolved(&inst.kind, subst, &inst.span, func, Some(d));
-        if cx.discard_result.contains(&ssa_name) {
+        if cx.discard_result.contains_key(d) {
             out.push(BlockItem::Stmt(Stmt::Expr {
                 e: rhs,
                 span: inst.span.clone(),
@@ -755,12 +768,10 @@ fn rebuild_eh_blocks(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<Blo
     forced.extend(func.goto_labels.iter());
     let missing: Vec<String> = forced
         .into_iter()
-        .filter(|name| {
-            func.blocks.contains_key(*name) && !cx.visited.contains(&format!("eh_label#{}", name))
-        })
+        .filter(|name| func.blocks.contains_key(*name) && !cx.visited.contains(&cx.key_eh(name)))
         .map(|name| name.to_string())
         .collect();
-    let mut seen_missing: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_missing: std::collections::HashSet<String> = std::collections::HashSet::default();
     let missing: Vec<String> = missing
         .into_iter()
         .filter(|name| seen_missing.insert(name.clone()))
@@ -772,15 +783,14 @@ fn rebuild_eh_blocks(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<Blo
         let Some(bb) = func.blocks.get(name) else {
             continue;
         };
-        let bb = bb.clone();
         // 同一个落地垫块可能被多个调用点共享, 只发射一次。
-        if !cx.visited.insert(name.clone()) {
+        if !cx.visited.insert(cx.key_block(name)) {
             continue;
         }
         let mut items: Vec<BlockItem> = Vec::new();
         for phi in &bb.phis {
             if let Some((src, _)) = phi.incoming.first() {
-                cx.env.insert(phi_name(&phi.dest), src.clone());
+                cx.env.insert(&phi.dest, src.clone());
             }
         }
         for inst in &bb.insts {
@@ -933,7 +943,7 @@ pub(super) fn is_loop_exit_pure_return(target: &str, func: &Function) -> bool {
     if !bb.phis.is_empty() {
         return false;
     }
-    let mut uniq: HashSet<&str> = HashSet::new();
+    let mut uniq: HashSet<&str> = HashSet::default();
     for p in &bb.preds {
         uniq.insert(p.as_str());
     }
@@ -947,6 +957,50 @@ pub(super) fn is_loop_exit_pure_return(target: &str, func: &Function) -> bool {
 /// 只读视角, 后两个是随重建推进的可变状态。
 ///
 /// 分支 / `switch` 的每条路径需要各自独立的 `env`/`visited` 副本；`subst`
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum VisitedKey {
+    Block(u32),
+    EhLabel(u32),
+    DispatchLabel(u32),
+}
+
+/// Scoped visited set: can roll back keys inserted while rebuilding a branch
+/// or switch arm instead of cloning the whole `HashSet<String>` per arm.
+#[derive(Default)]
+struct ScopedVisited {
+    seen: HashSet<VisitedKey>,
+    undo: Vec<VisitedKey>,
+}
+impl ScopedVisited {
+    fn new() -> Self {
+        Self::default()
+    }
+    fn insert(&mut self, key: VisitedKey) -> bool {
+        if self.seen.insert(key) {
+            self.undo.push(key);
+            true
+        } else {
+            false
+        }
+    }
+    fn contains(&self, key: &VisitedKey) -> bool {
+        self.seen.contains(key)
+    }
+    fn mark(&self) -> usize {
+        self.undo.len()
+    }
+    fn rollback(&mut self, mark: usize) {
+        while self.undo.len() > mark {
+            let k = self.undo.pop().expect("undo nonempty");
+            self.seen.remove(&k);
+        }
+    }
+    fn clear(&mut self) {
+        self.seen.clear();
+        self.undo.clear();
+    }
+}
+
 /// 只读，所有路径共享同一张表，避免复制其中的整棵表达式树。
 struct RebuildCtx<'a> {
     /// 正在重建的 SSA 函数: 块表 / block_order / span 等只读信息
@@ -962,13 +1016,19 @@ struct RebuildCtx<'a> {
     /// 放在了 O(B) 个发射点里。算一次、随上下文传下去。
     ipdom: &'a HashMap<String, String>,
     /// SSA 变量名 → 可内联表达式 (`None` = 已定义但不可内联), 只读
-    subst: &'a HashMap<String, Option<Expr>>,
+    subst: &'a SsaMap<Option<Expr>>,
     /// 零使用但有副作用的合成临时值：只发表达式语句，不赋给局部、不声明局部。
-    discard_result: &'a HashSet<String>,
+    discard_result: &'a SsaMap<()>,
     /// 已整体发射过的块; 仅直线条带区 (`loop_ctx.is_none()`) 生效
-    visited: &'a mut HashSet<String>,
+    visited: &'a mut ScopedVisited,
     /// SSA 变量名 → 当前活跃的 SSA 版本, 随 phi / 指令赋值推进
-    env: &'a mut HashMap<String, SsaVar>,
+    env: &'a mut SsaMap<SsaVar>,
+    /// 每个函数算一次的循环头集合（替代每块 is_cycle_entry 的 O(B²) 扫描）
+    cycle_headers: &'a HashSet<String>,
+    /// 每个函数算一次的前驱计数（替代每 Branch 的 predecessor_counts）
+    pred_counts: &'a HashMap<String, usize>,
+    /// 块名 -> id（visited 用紧凑 Copy key，避免每条分支复制 String 集合）
+    block_ids: &'a HashMap<String, u32>,
     /// 本层的**硬停止点**: 重建走到这个块就立即返回, 由调用方在结构语句之后
     /// 统一发一次。
     ///
@@ -983,6 +1043,21 @@ struct RebuildCtx<'a> {
     /// `Stmt::Break`, 续体由本层在 `Stmt::Switch` 之后发一次, `break` 的词法归属
     /// 因此与源码一致。
     hard_stop: Option<String>,
+}
+
+impl<'a> RebuildCtx<'a> {
+    fn id_of(&self, name: &str) -> u32 {
+        self.block_ids.get(name).copied().unwrap_or(u32::MAX)
+    }
+    fn key_block(&self, name: &str) -> VisitedKey {
+        VisitedKey::Block(self.id_of(name))
+    }
+    fn key_eh(&self, name: &str) -> VisitedKey {
+        VisitedKey::EhLabel(self.id_of(name))
+    }
+    fn key_dispatch(&self, name: &str) -> VisitedKey {
+        VisitedKey::DispatchLabel(self.id_of(name))
+    }
 }
 
 /// 重建后的 case 体是否已经自己终止 (return/break/continue/goto)。
@@ -1095,7 +1170,7 @@ fn emit_cond_region(
                 return false;
             };
             let mut then_items = Vec::new();
-            let mut then_env = cx.env.clone();
+            let env_mark = cx.env.scope_enter();
             emit_phi_copies(func, subst, cx.env, pre_bb, then_t, &mut then_items);
             rebuild_bb(
                 then_t,
@@ -1103,18 +1178,22 @@ fn emit_cond_region(
                     func,
                     doms,
                     ipdom: cx.ipdom,
+                    cycle_headers: cx.cycle_headers,
+                    pred_counts: cx.pred_counts,
+                    block_ids: cx.block_ids,
                     subst,
                     discard_result: cx.discard_result,
                     visited: &mut *cx.visited,
-                    env: &mut then_env,
+                    env: &mut *cx.env,
                     hard_stop: cx.hard_stop.clone(),
                 },
                 &mut then_items,
                 loop_ctx,
                 Some(region.join.as_str()),
             );
+            cx.env.scope_leave(env_mark);
             let mut else_items = Vec::new();
-            let mut else_env = cx.env.clone();
+            let env_mark = cx.env.scope_enter();
             emit_phi_copies(func, subst, cx.env, pre_bb, else_t, &mut else_items);
             rebuild_bb(
                 else_t,
@@ -1122,16 +1201,20 @@ fn emit_cond_region(
                     func,
                     doms,
                     ipdom: cx.ipdom,
+                    cycle_headers: cx.cycle_headers,
+                    pred_counts: cx.pred_counts,
+                    block_ids: cx.block_ids,
                     subst,
                     discard_result: cx.discard_result,
                     visited: &mut *cx.visited,
-                    env: &mut else_env,
+                    env: &mut *cx.env,
                     hard_stop: cx.hard_stop.clone(),
                 },
                 &mut else_items,
                 loop_ctx,
                 Some(region.join.as_str()),
             );
+            cx.env.scope_leave(env_mark);
             out.push(BlockItem::Stmt(Stmt::If {
                 cond: cond_e,
                 then_: Box::new(Stmt::Block {
@@ -1178,7 +1261,7 @@ fn emit_cond_region(
                 }
             };
             let mut arm_items = Vec::new();
-            let mut arm_env = cx.env.clone();
+            let env_mark = cx.env.scope_enter();
             emit_phi_copies(func, subst, cx.env, pre_bb, &region.rhs_or_then, &mut arm_items);
             rebuild_bb(
                 &region.rhs_or_then,
@@ -1186,16 +1269,20 @@ fn emit_cond_region(
                     func,
                     doms,
                     ipdom: cx.ipdom,
+                    cycle_headers: cx.cycle_headers,
+                    pred_counts: cx.pred_counts,
+                    block_ids: cx.block_ids,
                     subst,
                     discard_result: cx.discard_result,
                     visited: &mut *cx.visited,
-                    env: &mut arm_env,
+                    env: &mut *cx.env,
                     hard_stop: cx.hard_stop.clone(),
                 },
                 &mut arm_items,
                 loop_ctx,
                 Some(region.join.as_str()),
             );
+            cx.env.scope_leave(env_mark);
             out.push(BlockItem::Stmt(Stmt::If {
                 cond: arm_cond,
                 then_: Box::new(Stmt::Block {
@@ -1285,7 +1372,7 @@ fn rebuild_bb(
                 return;
             }
         }
-        if !cx.visited.insert(bb_name.to_string()) {
+        if !cx.visited.insert(cx.key_block(bb_name)) {
             // 「本块已被另一条臂展开」不等于「本臂不再需要它」。旧代码在这里一律返回空,
             // 于是兄弟臂跳过本块的全部语句 —— `Ret` 终结块丢的就是**返回值本身**（实测
             // else-if 阶梯 `if(c){if(..){..}else return 11;} else {if(..){*o=7;} else return 11;}`
@@ -1366,9 +1453,9 @@ fn rebuild_bb(
     //
     // 本检查必须在 `is_cycle_entry` 之前: 回入点恰好是循环头 (如 `while (true)` 里
     // 最后一句是 try) 时, 标签仍要发在循环之前, `goto` 才能正确重入循环。
-    let dispatch_join_label = DISPATCH_JOINS.with(|s| s.borrow().contains(bb_name));
+    let dispatch_join_label = DISPATCH_JOINS.with(|s| s.borrow().contains(&cx.id_of(bb_name)));
     if func.is_forced_label(bb_name) || dispatch_join_label {
-        let label_key = format!("eh_label#{}", bb_name);
+        let label_key = cx.key_eh(bb_name);
         if cx.visited.insert(label_key) {
             out.push(BlockItem::Stmt(Stmt::Label {
                 name: crate::ast::Ident {
@@ -1395,7 +1482,7 @@ fn rebuild_bb(
             return;
         }
     }
-    if is_cycle_entry(bb_name, func, doms) {
+    if cx.cycle_headers.contains(bb_name) {
         if loop_dbg_enabled() {
             eprintln!(
                 "[loopdbg] enter-cycle {bb_name} stop_at={stop_at:?} outer_loop={:?}",
@@ -1405,7 +1492,6 @@ fn rebuild_bb(
         rebuild_cycle(bb_name, cx, out, stop_at, loop_ctx);
         return;
     }
-    let bb = bb.clone();
     // 0. phi 处理: 将前驱的 SSA 值映射到 phi dest 的基础名
     for phi in &bb.phis {
         // SSA pass（尤其 Cast/拷贝传播）可以把 phi 的某条入边换成**另一个基名**
@@ -1414,16 +1500,16 @@ fn rebuild_bb(
         // 局部。边的拷贝由 `emit_phi_copies` 在 Jump/Branch 发射点补上，这里把
         // 读取指向 dest 自己的基名。
         if phi_has_mixed_sources(func, phi) {
-            cx.env.insert(phi_name(&phi.dest), phi.dest.clone());
+            cx.env.insert(&phi.dest, phi.dest.clone());
             continue;
         }
         for (src, pred) in &phi.incoming {
-            if pred == bb_name || cx.env.contains_key(&phi_name(&phi.dest)) {
-                cx.env.insert(phi_name(&phi.dest), src.clone());
+            if pred == bb_name || cx.env.contains_key(&phi.dest) {
+                cx.env.insert(&phi.dest, src.clone());
             }
         }
         if let Some((src, _)) = phi.incoming.first() {
-            cx.env.insert(phi_name(&phi.dest), src.clone());
+            cx.env.insert(&phi.dest, src.clone());
         }
     }
     // 1. 翻译指令为 AST 赋值语句
@@ -1497,7 +1583,7 @@ fn rebuild_bb(
             // continue/exit 尾巴各复制一份。只接受仍在当前循环体内（不含循环头）
             // 的汇聚点，跳循环外的出口仍由 `loop_exit_plan` / Break 管。
             let join = {
-                let bj = branch_join(bb_name, t, f, func, cx.ipdom);
+                let bj = branch_join_with_preds(bb_name, t, f, func, cx.ipdom, cx.pred_counts);
                 let raw = if bj.as_deref().is_some_and(|j| func.blocks.contains_key(j)) {
                     bj
                 } else {
@@ -1506,7 +1592,7 @@ fn rebuild_bb(
                     // 块不存在而空转 —— 体内有 `return` 时 (一条路径不经过任何后续块就出
                     // 函数) `from` 根本没有后支配者, 正是这种形态。此时先试「循环入口边」
                     // 那种汇聚点 (见 [`loop_entry_join`]), 再把原来的值留作兼容回退。
-                    loop_entry_join(t, f, func, doms).or(bj)
+                    loop_entry_join(t, f, func, doms, cx.cycle_headers).or(bj)
                 };
                 // **口径对齐** (实测新查出的根因): 汇聚点必须与循环续体走同一条
                 // 折叠链。`branch_join` 给的是**未折叠**的汇聚块 (如 `for.end`: 零语句桩,
@@ -1554,7 +1640,7 @@ fn rebuild_bb(
             }
             let cond_e = resolve_operand(cond, cx.env, subst, func);
             let mut then_items: Vec<BlockItem> = Vec::new();
-            let mut then_env = cx.env.clone();
+            let env_mark_then = cx.env.scope_enter();
             emit_phi_copies(func, subst, cx.env, bb_name, t, &mut then_items);
             match loop_ctx {
                 Some((lh, _)) if t == lh => {
@@ -1573,10 +1659,13 @@ fn rebuild_bb(
                                 func,
                                 doms,
                                 ipdom: cx.ipdom,
+                                cycle_headers: cx.cycle_headers,
+                                pred_counts: cx.pred_counts,
+                                block_ids: cx.block_ids,
                                 subst,
                                 discard_result: cx.discard_result,
                                 visited: &mut *cx.visited,
-                                env: &mut then_env,
+                                env: &mut *cx.env,
                                 hard_stop: cx.hard_stop.clone(),
                             },
                             &mut then_items,
@@ -1596,10 +1685,13 @@ fn rebuild_bb(
                             func,
                             doms,
                             ipdom: cx.ipdom,
+                            cycle_headers: cx.cycle_headers,
+                            pred_counts: cx.pred_counts,
+                            block_ids: cx.block_ids,
                             subst,
                             discard_result: cx.discard_result,
                             visited: &mut *cx.visited,
-                            env: &mut then_env,
+                            env: &mut *cx.env,
                             hard_stop: cx.hard_stop.clone(),
                         },
                         &mut then_items,
@@ -1608,8 +1700,9 @@ fn rebuild_bb(
                     );
                 },
             }
+            cx.env.scope_leave(env_mark_then);
             let mut else_items: Vec<BlockItem> = Vec::new();
-            let mut else_env = cx.env.clone();
+            let env_mark_else = cx.env.scope_enter();
             emit_phi_copies(func, subst, cx.env, bb_name, f, &mut else_items);
             match loop_ctx {
                 Some((lh, _)) if f == lh => {
@@ -1628,10 +1721,13 @@ fn rebuild_bb(
                                 func,
                                 doms,
                                 ipdom: cx.ipdom,
+                                cycle_headers: cx.cycle_headers,
+                                pred_counts: cx.pred_counts,
+                                block_ids: cx.block_ids,
                                 subst,
                                 discard_result: cx.discard_result,
                                 visited: &mut *cx.visited,
-                                env: &mut else_env,
+                                env: &mut *cx.env,
                                 hard_stop: cx.hard_stop.clone(),
                             },
                             &mut else_items,
@@ -1651,10 +1747,13 @@ fn rebuild_bb(
                             func,
                             doms,
                             ipdom: cx.ipdom,
+                            cycle_headers: cx.cycle_headers,
+                            pred_counts: cx.pred_counts,
+                            block_ids: cx.block_ids,
                             subst,
                             discard_result: cx.discard_result,
                             visited: &mut *cx.visited,
-                            env: &mut else_env,
+                            env: &mut *cx.env,
                             hard_stop: cx.hard_stop.clone(),
                         },
                         &mut else_items,
@@ -1663,6 +1762,7 @@ fn rebuild_bb(
                     );
                 },
             }
+            cx.env.scope_leave(env_mark_else);
             out.push(BlockItem::Stmt(Stmt::If {
                 cond: cond_e,
                 then_: Box::new(Stmt::Block {
@@ -1725,11 +1825,11 @@ fn rebuild_bb(
             for t in targets {
                 // 多个派发块可能共享同一批目标 label BB（本夹具就有两处 goto *）。
                 // label 只能定义一次：第一次带正文发标签，后续只发 phi 拷贝 + Goto。
-                let label_key = format!("dispatch_label#{t}");
+                let label_key = cx.key_dispatch(t);
                 let already = !cx.visited.insert(label_key);
                 let mut target_items: Vec<BlockItem> = Vec::new();
-                let mut target_env = cx.env.clone();
-                let mut target_visited = cx.visited.clone();
+                let env_mark = cx.env.scope_enter();
+                let vis_mark = cx.visited.mark();
                 emit_phi_copies(func, subst, cx.env, bb_name, t, &mut target_items);
                 if already {
                     out.extend(target_items);
@@ -1740,6 +1840,8 @@ fn rebuild_bb(
                         },
                         span: func.span.clone(),
                     }));
+                    cx.env.scope_leave(env_mark);
+                    cx.visited.rollback(vis_mark);
                     continue;
                 }
                 if cx.hard_stop.as_deref() != Some(t.as_str()) {
@@ -1749,10 +1851,13 @@ fn rebuild_bb(
                             func,
                             doms,
                             ipdom: cx.ipdom,
+                            cycle_headers: cx.cycle_headers,
+                            pred_counts: cx.pred_counts,
+                            block_ids: cx.block_ids,
                             subst,
                             discard_result: cx.discard_result,
-                            visited: &mut target_visited,
-                            env: &mut target_env,
+                            visited: &mut *cx.visited,
+                            env: &mut *cx.env,
                             hard_stop: dispatch_join.clone(),
                         },
                         &mut target_items,
@@ -1760,6 +1865,8 @@ fn rebuild_bb(
                         None,
                     );
                 }
+                cx.env.scope_leave(env_mark);
+                cx.visited.rollback(vis_mark);
                 // 目标正文在汇聚块处被 `hard_stop` 截住（Jump 的目标正是它 ⇒
                 // rebuild_bb 第一行就返回，不发 Goto）。这里补一条显式跳转，否则
                 // 各 case 顺序落到下一 label —— 实测所有输入都算成同一个分支。
@@ -1793,7 +1900,7 @@ fn rebuild_bb(
                 // 目标臂的 `Goto(j)` 必须有落点。汇聚块由外层结构 (if/loop) 发射，
                 // 结构化重建平时把它内联进单一路径、不发标签 —— 登记到本集合后，
                 // `rebuild_bb` 的强制标签门会保证它在被发时贴出 `Stmt::Label`。
-                DISPATCH_JOINS.with(|s| s.borrow_mut().insert(j.clone()));
+                DISPATCH_JOINS.with(|s| s.borrow_mut().insert(cx.id_of(&j)));
                 // 续体在目标标签之后发一次（与 `Stmt::Switch` 同一口径）；若它同时
                 // 是本层停止点，交给外层发射。
                 if Some(j.as_str()) != stop_at {
@@ -1852,8 +1959,8 @@ fn rebuild_bb(
             // cases due to the first case marking them visited.
             for (v, target) in values.iter().zip(targets.iter()) {
                 let mut target_items: Vec<BlockItem> = Vec::new();
-                let mut target_env = cx.env.clone();
-                let mut case_visited = cx.visited.clone();
+                let env_mark = cx.env.scope_enter();
+                let vis_mark = cx.visited.mark();
                 emit_phi_copies(func, subst, cx.env, bb_name, target, &mut target_items);
                 // `None`: 每条 case 自带 visited 副本, 链上的多入边块在各条
                 // case 路径里各自展开 (与旧行为一致), 因此不走 `stop_at` 机制。
@@ -1869,10 +1976,13 @@ fn rebuild_bb(
                             func,
                             doms,
                             ipdom: cx.ipdom,
+                            cycle_headers: cx.cycle_headers,
+                            pred_counts: cx.pred_counts,
+                            block_ids: cx.block_ids,
                             subst,
                             discard_result: cx.discard_result,
-                            visited: &mut case_visited,
-                            env: &mut target_env,
+                            visited: &mut *cx.visited,
+                            env: &mut *cx.env,
                             hard_stop: switch_join.clone(),
                         },
                         &mut target_items,
@@ -1880,6 +1990,8 @@ fn rebuild_bb(
                         None,
                     );
                 }
+                cx.env.scope_leave(env_mark);
+                cx.visited.rollback(vis_mark);
                 if switch_case_needs_break(&target_items) {
                     target_items.push(BlockItem::Stmt(Stmt::Break {
                         span: func.span.clone(),
@@ -1901,8 +2013,8 @@ fn rebuild_bb(
             }
             // default case
             let mut def_items: Vec<BlockItem> = Vec::new();
-            let mut def_env = cx.env.clone();
-            let mut def_visited = cx.visited.clone();
+            let env_mark = cx.env.scope_enter();
+            let vis_mark = cx.visited.mark();
             emit_phi_copies(func, subst, cx.env, bb_name, default, &mut def_items);
             if switch_edge_blocked(default) {
                 def_items.push(BlockItem::Stmt(Stmt::Break {
@@ -1915,10 +2027,13 @@ fn rebuild_bb(
                         func,
                         doms,
                         ipdom: cx.ipdom,
+                        cycle_headers: cx.cycle_headers,
+                        pred_counts: cx.pred_counts,
+                        block_ids: cx.block_ids,
                         subst,
                         discard_result: cx.discard_result,
-                        visited: &mut def_visited,
-                        env: &mut def_env,
+                        visited: &mut *cx.visited,
+                        env: &mut *cx.env,
                         hard_stop: switch_join.clone(),
                     },
                     &mut def_items,
@@ -1926,6 +2041,8 @@ fn rebuild_bb(
                     None,
                 );
             }
+            cx.env.scope_leave(env_mark);
+            cx.visited.rollback(vis_mark);
             if switch_case_needs_break(&def_items) {
                 def_items.push(BlockItem::Stmt(Stmt::Break {
                     span: func.span.clone(),
@@ -1992,11 +2109,11 @@ fn rebuild_cycle(
     if account_rebuild_step() {
         return;
     }
-    if account_cycle_expansion(header) > cycle_budget() {
+    if account_cycle_expansion(cx.id_of(header)) > cycle_budget() {
         return;
     }
     // Mark header as visited so we don't re-enter it via rebuild_bb
-    cx.visited.insert(header.to_string());
+    cx.visited.insert(cx.key_block(header));
 
     // Find all back edges that target the header (latch -> header).
     //
@@ -2022,7 +2139,7 @@ fn rebuild_cycle(
     // so SSA phi semantics are captured by mutable variable assignments in the body.
     for phi in &header_bb.phis {
         if let Some((entry_src, _)) = phi.incoming.first() {
-            cx.env.insert(phi_name(&phi.dest), entry_src.clone());
+            cx.env.insert(&phi.dest, entry_src.clone());
         }
     }
 
@@ -2043,7 +2160,7 @@ fn rebuild_cycle(
             || inst
                 .dest
                 .as_ref()
-                .is_some_and(|d| matches!(subst.get(&d.name()), Some(Some(_))))
+                .is_some_and(|d| matches!(subst.get(d), Some(Some(_))))
     });
     let cond_expr_raw: Option<Expr> = match &header_bb.term {
         Terminator::Branch { cond, t, f } => {
@@ -2193,11 +2310,10 @@ fn rebuild_cycle(
                     let cond_e = resolve_operand(cond, cx.env, subst, func);
                     let mut then_items: Vec<BlockItem> = Vec::new();
                     let mut else_items: Vec<BlockItem> = Vec::new();
-                    let mut then_env = cx.env.clone();
-                    let mut else_env = cx.env.clone();
                     let lctx = Some((header, &body_bbs_set));
                     // `side_in_loop` 与 `expand_on_edge` 在这里的落点是同一段代码：
                     // 两者都是「把该后继就地展开进本分支」。
+                    let then_env_mark = cx.env.scope_enter();
                     if side_in_loop(t) || expand_on_edge(t) {
                         rebuild_bb(
                             t,
@@ -2205,10 +2321,13 @@ fn rebuild_cycle(
                                 func,
                                 doms,
                                 ipdom: cx.ipdom,
+                                cycle_headers: cx.cycle_headers,
+                                pred_counts: cx.pred_counts,
+                                block_ids: cx.block_ids,
                                 subst,
                                 discard_result: cx.discard_result,
                                 visited: &mut *cx.visited,
-                                env: &mut then_env,
+                                env: &mut *cx.env,
                                 hard_stop: cx.hard_stop.clone(),
                             },
                             &mut then_items,
@@ -2220,6 +2339,8 @@ fn rebuild_cycle(
                             span: func.span.clone(),
                         }));
                     }
+                    cx.env.scope_leave(then_env_mark);
+                    let else_env_mark = cx.env.scope_enter();
                     if side_in_loop(f) || expand_on_edge(f) {
                         rebuild_bb(
                             f,
@@ -2227,10 +2348,13 @@ fn rebuild_cycle(
                                 func,
                                 doms,
                                 ipdom: cx.ipdom,
+                                cycle_headers: cx.cycle_headers,
+                                pred_counts: cx.pred_counts,
+                                block_ids: cx.block_ids,
                                 subst,
                                 discard_result: cx.discard_result,
                                 visited: &mut *cx.visited,
-                                env: &mut else_env,
+                                env: &mut *cx.env,
                                 hard_stop: cx.hard_stop.clone(),
                             },
                             &mut else_items,
@@ -2242,6 +2366,7 @@ fn rebuild_cycle(
                             span: func.span.clone(),
                         }));
                     }
+                    cx.env.scope_leave(else_env_mark);
                     body_items.push(BlockItem::Stmt(Stmt::If {
                         cond: cond_e,
                         then_: Box::new(Stmt::Block {
@@ -2312,24 +2437,29 @@ fn rebuild_cycle(
                                 Some(LoopExitOwner::PureReturn | LoopExitOwner::InlineOnEdge)
                             )
                         {
-                            let mut case_env = cx.env.clone();
-                            let mut case_visited = cx.visited.clone();
+                            let env_mark = cx.env.scope_enter();
+                            let vis_mark = cx.visited.mark();
                             rebuild_bb(
                                 target,
                                 &mut RebuildCtx {
                                     func,
                                     doms,
                                     ipdom: cx.ipdom,
+                                    cycle_headers: cx.cycle_headers,
+                                    pred_counts: cx.pred_counts,
+                                    block_ids: cx.block_ids,
                                     subst,
                                     discard_result: cx.discard_result,
-                                    visited: &mut case_visited,
-                                    env: &mut case_env,
+                                    visited: &mut *cx.visited,
+                                    env: &mut *cx.env,
                                     hard_stop: switch_join.clone().or_else(|| cx.hard_stop.clone()),
                                 },
                                 items,
                                 lctx,
                                 None,
                             );
+                            cx.env.scope_leave(env_mark);
+                            cx.visited.rollback(vis_mark);
                         } else {
                             items.push(BlockItem::Stmt(Stmt::Goto {
                                 target: crate::ast::Ident {
@@ -2395,23 +2525,27 @@ fn rebuild_cycle(
     }
     if !branched_from_header {
         for entry in &body_entries {
-            let mut entry_env = cx.env.clone();
+            let env_mark = cx.env.scope_enter();
             rebuild_bb(
                 entry,
                 &mut RebuildCtx {
                     func,
                     doms,
                     ipdom: cx.ipdom,
+                    cycle_headers: cx.cycle_headers,
+                    pred_counts: cx.pred_counts,
+                    block_ids: cx.block_ids,
                     subst,
                     discard_result: cx.discard_result,
                     visited: &mut *cx.visited,
-                    env: &mut entry_env,
+                    env: &mut *cx.env,
                     hard_stop: cx.hard_stop.clone(),
                 },
                 &mut body_items,
                 Some((header, &body_bbs_set)),
                 stop_at,
             );
+            cx.env.scope_leave(env_mark);
         }
     }
     // Emit the while loop
@@ -2515,7 +2649,8 @@ fn rebuild_dispatch_linear(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut V
     // 跳转都被无谓的 label/goto 撑大。
     let ordered = ordered_block_names(func);
     let mut names: Vec<String> = Vec::with_capacity(ordered.len());
-    let mut placed: HashSet<String> = HashSet::with_capacity(ordered.len());
+    let mut placed: HashSet<String> =
+        HashSet::with_capacity_and_hasher(ordered.len(), FastStrBuildHasher);
     let layout_succs = |n: &str| -> Vec<String> {
         let Some(bb) = func.blocks.get(n) else {
             return Vec::new();
@@ -2590,7 +2725,7 @@ fn rebuild_dispatch_linear(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut V
     });
 
     // 所有 Dispatch 源块的稳定编号（仅混合基名 phi 才用到；id 从 1 开始，0 表示普通边）。
-    let mut dispatch_ids: HashMap<String, u32> = HashMap::new();
+    let mut dispatch_ids: HashMap<String, u32> = HashMap::default();
     let mut dispatch_blocks: Vec<String> = Vec::new();
     for n in &names {
         if func
@@ -2603,7 +2738,7 @@ fn rebuild_dispatch_linear(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut V
             dispatch_blocks.push(n.clone());
         }
     }
-    let mut dispatch_targets: HashSet<String> = HashSet::new();
+    let mut dispatch_targets: HashSet<String> = HashSet::default();
     for n in &dispatch_blocks {
         if let Some(bb) = func.blocks.get(n) {
             if let Terminator::Dispatch { targets, .. } = &bb.term {
@@ -2738,7 +2873,6 @@ fn rebuild_dispatch_linear(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut V
         let Some(bb) = func.blocks.get(name) else {
             continue;
         };
-        let bb = bb.clone();
         let next = next_of(name);
         let mut body: Vec<BlockItem> = Vec::new();
         // Dispatch 边的混合基名 phi 拷贝：在目标标签入口按前驱选择变量分流。
@@ -3047,7 +3181,6 @@ fn rebuild_flat(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<BlockIte
         let Some(bb) = func.blocks.get(&name) else {
             continue;
         };
-        let bb = bb.clone();
         let mut items: Vec<BlockItem> = Vec::new();
         for inst in &bb.insts {
             if is_pass_hint_inst(&inst.kind) {
@@ -3167,10 +3300,13 @@ fn rebuild_flat(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<BlockIte
 /// （典型：`dcc_sc = phi(dcc_sc, call_tmp)`），仅靠「把 dest 映射到第一条入边」
 /// 会让另一条路径读到未初始化/过期的槽。判据只看重建后真正落地的局部名。
 fn phi_has_mixed_sources(func: &Function, phi: &crate::ssa::ir::Phi) -> bool {
-    let dst = func.local_splits.ast_name(&phi.dest);
+    if func.local_splits.is_empty() {
+        return false;
+    }
+    let dst = func.local_splits.ast_name_cow(&phi.dest);
     phi.incoming
         .iter()
-        .any(|(src, _)| func.local_splits.ast_name(src) != dst)
+        .any(|(src, _)| func.local_splits.ast_name_cow(src).as_ref() != dst.as_ref())
 }
 
 /// 在 `from -> to` 这条边上发射 `to` 的 phi 副本赋值。
@@ -3179,8 +3315,8 @@ fn phi_has_mixed_sources(func: &Function, phi: &crate::ssa::ir::Phi) -> bool {
 /// 因此按 incoming 顺序逐条发不会串味 (循环回边读的是本迭代已写好的值)。
 fn emit_phi_copies(
     func: &Function,
-    subst: &HashMap<String, Option<Expr>>,
-    env: &HashMap<String, SsaVar>,
+    subst: &SsaMap<Option<Expr>>,
+    env: &SsaMap<SsaVar>,
     from: &str,
     to: &str,
     out: &mut Vec<BlockItem>,
@@ -3189,7 +3325,7 @@ fn emit_phi_copies(
         return;
     };
     for phi in &bb.phis {
-        let dst_name = func.local_splits.ast_name(&phi.dest);
+        let dst_name = func.local_splits.ast_name_cow(&phi.dest);
         for (src, pred) in &phi.incoming {
             if pred != from {
                 continue;
@@ -3201,7 +3337,7 @@ fn emit_phi_copies(
             // 且变量名逐字相同时抑制。`DCC_SSA_OFF=phicopy` 可恢复旧形态做对照。
             let identical_local = matches!(
                 &rhs,
-                Expr::Ident { name, .. } if name.name.as_str() == dst_name.as_str()
+                Expr::Ident { name, .. } if name.name.as_str() == dst_name.as_ref()
             ) && rhs.ty() == phi.dest.ty
                 && !crate::ast::type_has_volatile(&phi.dest.ty);
             if identical_local && !phi_self_copy_off() {
@@ -3212,7 +3348,7 @@ fn emit_phi_copies(
                     op: crate::ast::BinOp::Add,
                     l: Box::new(Expr::Ident {
                         name: crate::ast::Ident {
-                            name: dst_name.clone().into(),
+                            name: dst_name.as_ref().into(),
                             span: phi.dest.span.clone(),
                         },
                         span: phi.dest.span.clone(),
@@ -3262,7 +3398,7 @@ fn walk_to_join(
 /// 循环尾部那次续体发射 (见 `rebuild_bb` 的 `join` 计算)。
 fn fold_join(target: &str, func: &Function, stop_at: Option<&str>) -> String {
     let mut cur = target.to_string();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::default();
     loop {
         if !seen.insert(cur.clone()) {
             return cur;
@@ -3294,9 +3430,15 @@ fn fold_join(target: &str, func: &Function, stop_at: Option<&str>) -> String {
 ///
 /// 续体由 [`loop_exit_plan_cached`] 唯一给出 —— 与所有权模型同一个真源: 「续体只能发
 /// 一次」在入口边上就等价于「续体就是汇聚点」。
-fn loop_entry_join(t: &str, f: &str, func: &Function, doms: &Dominators) -> Option<String> {
+fn loop_entry_join(
+    t: &str,
+    f: &str,
+    func: &Function,
+    doms: &Dominators,
+    cycle_heads: &HashSet<String>,
+) -> Option<String> {
     for (entry, other) in [(t, f), (f, t)] {
-        if !is_cycle_entry(entry, func, doms) {
+        if !cycle_heads.contains(entry) {
             continue;
         }
         let Some((latches, body)) = loop_shape_cached(func, entry, doms) else {
@@ -3326,7 +3468,7 @@ fn can_reach_block(start: &str, target: &str, func: &Function) -> bool {
         return true;
     }
     let mut stack = vec![start.to_string()];
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::default();
     seen.insert(start.to_string());
     while let Some(name) = stack.pop() {
         let Some(bb) = func.blocks.get(&name) else {
@@ -3368,12 +3510,23 @@ pub(super) fn branch_join(
     func: &Function,
     ipdom: &HashMap<String, String>,
 ) -> Option<String> {
+    let preds = predecessor_counts(func);
+    branch_join_with_preds(from, t, f, func, ipdom, &preds)
+}
+
+fn branch_join_with_preds(
+    from: &str,
+    t: &str,
+    f: &str,
+    func: &Function,
+    ipdom: &HashMap<String, String>,
+    preds: &HashMap<String, usize>,
+) -> Option<String> {
     if t == f {
         return Some(t.to_string());
     }
-    let preds = predecessor_counts(func);
-    let jt = walk_to_join(t, func, &preds, &mut HashSet::new());
-    let jf = walk_to_join(f, func, &preds, &mut HashSet::new());
+    let jt = walk_to_join(t, func, preds, &mut HashSet::default());
+    let jf = walk_to_join(f, func, preds, &mut HashSet::default());
     if let (Some(a), Some(b)) = (&jt, &jf) {
         if a == b {
             return Some(a.clone());
@@ -3412,7 +3565,7 @@ pub(super) fn branch_join(
         // `arg_going=0` 全被跳过 (xgcc `greater_than_spec_func` argc=0 即此)。
         // `side_only_exits` 与 arm_join 的死侧判据同源, 这里补齐快路径的同款判据。
         let other_reaches = can_reach_block(other, cand, func)
-            || (other_join.is_none() && side_only_exits(other, func, &preds, cand));
+            || (other_join.is_none() && side_only_exits(other, func, preds, cand));
         // 候选还须能从给出它的那条臂自身可达 (walk_to_join 已保证), 且不能是分支块自己。
         if other_reaches && cand != from {
             return Some(cand.clone());
@@ -3440,8 +3593,8 @@ pub(super) fn branch_join(
     // `pItem=&pList->a[…]` 与 `return pList` 全被跳过, 任何两表 JOIN 段错误)。
     // 这里用 [`arm_join`] 穿过嵌套分支再试一次, 只接受真实存在的汇聚块。
     let arm_join_depth = 4;
-    let at = arm_join(t, func, &preds, &mut HashSet::new(), arm_join_depth);
-    let af = arm_join(f, func, &preds, &mut HashSet::new(), arm_join_depth);
+    let at = arm_join(t, func, preds, &mut HashSet::default(), arm_join_depth);
+    let af = arm_join(f, func, preds, &mut HashSet::default(), arm_join_depth);
     if let (Some(a), Some(b)) = (&at, &af) {
         if a == b && a != from && func.blocks.contains_key(a.as_str()) {
             return Some(a.clone());
@@ -3465,7 +3618,7 @@ pub(super) fn branch_join(
     // `if(pSrc->nSrc>1){...嵌套...}else{...早退 return...for...}`)。这时真正的
     // 汇聚点满足一个更朴素的事实: 两臂都能到达、且入边数 >1。取创建序最靠前的
     // 这种块即可 —— 内层 merge 只被单侧可达, 不会误选。
-    if let Some(c) = nearest_common_block(t, f, from, func, &preds) {
+    if let Some(c) = nearest_common_block(t, f, from, func, preds) {
         return Some(c);
     }
     j
@@ -3503,7 +3656,7 @@ fn nearest_common_block(
 
 /// 从 `start` 出发沿任意后继可达的块集合（`Ret`/`Unreachable` 自然终止）。
 fn reachable_blocks(start: &str, func: &Function) -> HashSet<String> {
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::default();
     let mut stack = vec![start.to_string()];
     seen.insert(start.to_string());
     while let Some(name) = stack.pop() {
@@ -3598,7 +3751,7 @@ fn side_only_exits(
     stop: &str,
 ) -> bool {
     let mut stack = vec![start.to_string()];
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::default();
     seen.insert(start.to_string());
     while let Some(name) = stack.pop() {
         if name == stop {
@@ -3649,9 +3802,9 @@ fn side_only_exits(
 fn emit_rebuild_inst(
     inst: &Inst,
     out: &mut Vec<BlockItem>,
-    env: &mut HashMap<String, SsaVar>,
-    subst: &HashMap<String, Option<Expr>>,
-    discard_result: &HashSet<String>,
+    env: &mut SsaMap<SsaVar>,
+    subst: &SsaMap<Option<Expr>>,
+    discard_result: &SsaMap<()>,
     func: &Function,
 ) {
     // PreservedDecl: 直接输出原始变量声明 (跳过 SSA 化)
@@ -3660,13 +3813,12 @@ fn emit_rebuild_inst(
         return;
     }
     if let Some(d) = &inst.dest {
-        env.insert(d.name(), d.clone());
-        let ssa_name = d.name();
-        if let Some(Some(_)) = subst.get(&ssa_name) {
+        env.insert(d, d.clone());
+        if let Some(Some(_)) = subst.get(d) {
             return;
         }
         let rhs = inst_to_expr_resolved(&inst.kind, subst, &inst.span, func, Some(d));
-        if discard_result.contains(&ssa_name) {
+        if discard_result.contains_key(d) {
             out.push(BlockItem::Stmt(Stmt::Expr {
                 e: rhs,
                 span: inst.span.clone(),
@@ -3734,7 +3886,7 @@ mod tests {
     fn emit_phi_copies_drops_identical_local_copy() {
         let func = func_with_phi(sv("x", 1, Type::Int), sv("x", 2, Type::Int));
         let mut out = Vec::new();
-        emit_phi_copies(&func, &HashMap::new(), &HashMap::new(), "entry", "merge", &mut out);
+        emit_phi_copies(&func, &SsaMap::new(), &SsaMap::new(), "entry", "merge", &mut out);
         assert!(out.is_empty(), "重建到同一局部名的 phi 副本必须消失");
     }
 
@@ -3742,7 +3894,7 @@ mod tests {
     fn emit_phi_copies_keeps_real_copy() {
         let func = func_with_phi(sv("y", 1, Type::Int), sv("x", 2, Type::Int));
         let mut out = Vec::new();
-        emit_phi_copies(&func, &HashMap::new(), &HashMap::new(), "entry", "merge", &mut out);
+        emit_phi_copies(&func, &SsaMap::new(), &SsaMap::new(), "entry", "merge", &mut out);
         assert_eq!(out.len(), 1, "不同局部名之间仍是真实赋值");
     }
 
@@ -3750,7 +3902,7 @@ mod tests {
     fn emit_phi_copies_keeps_type_changing_copy() {
         let func = func_with_phi(sv("x", 1, Type::LongLong), sv("x", 2, Type::Int));
         let mut out = Vec::new();
-        emit_phi_copies(&func, &HashMap::new(), &HashMap::new(), "entry", "merge", &mut out);
+        emit_phi_copies(&func, &SsaMap::new(), &SsaMap::new(), "entry", "merge", &mut out);
         assert_eq!(out.len(), 1, "同型抑制不能吞掉带转换的赋值");
     }
 }

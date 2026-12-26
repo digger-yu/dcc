@@ -415,6 +415,73 @@ fn struct_of_member_ty(obj_ty: &Type, is_arrow: bool) -> Option<Type> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum U32DivMagic {
+    /// `q = (x * m) >> shift` (64-bit product, logical shift).
+    Mul { m: u32, shift: u32 },
+    /// `t = (x * m) >> 32; q = (t + ((x - t) >> 1)) >> (shift - 1)`.
+    Add { m: u32, shift: u32 },
+    /// Divisor > 2^31: quotient is 0 or 1 (`x >= d`).
+    Cmp,
+}
+
+/// Find a 32-bit unsigned constant-division magic.  This is the classic
+/// Granlund-Montgomery bound with the full `0..=u32::MAX` dividend range.
+fn u32_div_magic(d: u32) -> U32DivMagic {
+    if d > 0x8000_0000 {
+        return U32DivMagic::Cmp;
+    }
+    let xmax = u32::MAX as u128;
+    for s in 0u32..32 {
+        let p = 1u128 << (32 + s);
+        let m = p.div_ceil(d as u128);
+        if m < (1u128 << 32) {
+            let e = m * d as u128 - p;
+            if e * xmax < p {
+                return U32DivMagic::Mul {
+                    m: m as u32,
+                    shift: 32 + s,
+                };
+            }
+        }
+    }
+    for s in 1u32..32 {
+        let p = 1u128 << (32 + s);
+        let m = p.div_ceil(d as u128);
+        if ((1u128 << 32)..(1u128 << 33)).contains(&m) {
+            let e = m * d as u128 - p;
+            if e * xmax < p {
+                return U32DivMagic::Add {
+                    m: (m - (1u128 << 32)) as u32,
+                    shift: s,
+                };
+            }
+        }
+    }
+    U32DivMagic::Cmp
+}
+
+/// Find a magic for signed 32-bit division by `abs_d`, using the fact that
+/// `|x| <= 2^31`: divide the absolute value with an unsigned 32-bit magic
+/// (no add-correction is needed on this half range) and re-apply the sign.
+fn s32_div_magic_abs(abs_d: u32) -> Option<(u32, u32)> {
+    if abs_d < 2 {
+        return None;
+    }
+    let xmax = 1u128 << 31;
+    for s in 0u32..32 {
+        let p = 1u128 << (32 + s);
+        let m = p.div_ceil(abs_d as u128);
+        if m < (1u128 << 32) {
+            let e = m * abs_d as u128 - p;
+            if e * xmax < p {
+                return Some((m as u32, 32 + s));
+            }
+        }
+    }
+    None
+}
+
 struct Lowerer<'a> {
     mir: MirFunction,
     f: &'a FuncDecl,
@@ -439,6 +506,9 @@ struct Lowerer<'a> {
     sret_ptr: Option<Reg>,
     early_return: Option<(u32, Value)>,
     stop_block: bool,
+    /// Function contains inline asm that may set DF (`std`), matching the
+    /// legacy emitter's `asm_sets_direction` fact.
+    sets_direction: bool,
 }
 
 impl<'a> Lowerer<'a> {
@@ -1870,6 +1940,549 @@ impl<'a> Lowerer<'a> {
         dst
     }
 
+    /// Lower 32-bit integer division/modulo by a constant without `idiv`.
+    /// Returns false for the cases intentionally left to the generic path
+    /// (zero divisor, unsupported width, or a signed magic that could not be
+    /// proven on the full `[-2^31, 2^31-1]` range).
+    fn emit_const_divmod_32(
+        &mut self,
+        dst: Reg,
+        lhs: Value,
+        d_imm: i64,
+        signed: bool,
+        is_mod: bool,
+        span: &Span,
+    ) -> bool {
+        let lhs_reg = match lhs {
+            Value::Reg(r) => r,
+            Value::Imm(x) => {
+                let r = self.tmp_reg(RegClass::Gp, 4);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: r,
+                        src: Value::Imm(x),
+                        width: 4,
+                    },
+                    span,
+                );
+                r
+            },
+        };
+        let lhs_val = Value::Reg(lhs_reg);
+        let emit_mod_tail = |this: &mut Self, q64: Reg, d: i64| {
+            let q32 = this.tmp_reg(RegClass::Gp, 4);
+            this.emit(
+                MirInstKind::Mov {
+                    dst: q32,
+                    src: Value::Reg(q64),
+                    width: 4,
+                },
+                span,
+            );
+            let prod = this.tmp_reg(RegClass::Gp, 4);
+            this.emit(
+                MirInstKind::Mov {
+                    dst: prod,
+                    src: Value::Reg(q32),
+                    width: 4,
+                },
+                span,
+            );
+            this.emit(
+                MirInstKind::Imul {
+                    dst: prod,
+                    src: Value::Imm(d),
+                    width: 4,
+                },
+                span,
+            );
+            this.emit(
+                MirInstKind::Mov {
+                    dst,
+                    src: lhs_val.clone(),
+                    width: 4,
+                },
+                span,
+            );
+            this.emit(
+                MirInstKind::Alu {
+                    op: AluOp::Sub,
+                    dst,
+                    src: Value::Reg(prod),
+                    width: 4,
+                },
+                span,
+            );
+        };
+        if signed {
+            let d = d_imm as i32;
+            if d == 0 {
+                return false;
+            }
+            if d == 1 || d == -1 {
+                if is_mod {
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst,
+                            src: Value::Imm(0),
+                            width: 4,
+                        },
+                        span,
+                    );
+                } else {
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst,
+                            src: lhs_val.clone(),
+                            width: 4,
+                        },
+                        span,
+                    );
+                    if d == -1 {
+                        self.emit(
+                            MirInstKind::Unary {
+                                op: UnaryOp::Neg,
+                                dst,
+                                width: 4,
+                            },
+                            span,
+                        );
+                    }
+                }
+                return true;
+            }
+            let abs_d = d.unsigned_abs();
+            let Some((m, shift)) = s32_div_magic_abs(abs_d) else {
+                return false;
+            };
+            // x64 = sign-extend(x); sign = x >> 63; absx = (x ^ sign) - sign.
+            let x64 = self.tmp_reg(RegClass::Gp, 8);
+            self.emit(
+                MirInstKind::Convert {
+                    dst: x64,
+                    src: lhs_val.clone(),
+                    from: CvtType {
+                        width: 4,
+                        signed: true,
+                        is_float: false,
+                    },
+                    to: CvtType {
+                        width: 8,
+                        signed: true,
+                        is_float: false,
+                    },
+                },
+                span,
+            );
+            let sign = self.tmp_reg(RegClass::Gp, 8);
+            self.emit(
+                MirInstKind::Mov {
+                    dst: sign,
+                    src: Value::Reg(x64),
+                    width: 8,
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Shift {
+                    op: ShiftOp::Sar,
+                    dst: sign,
+                    count: Value::Imm(63),
+                    width: 8,
+                },
+                span,
+            );
+            let absx = self.tmp_reg(RegClass::Gp, 8);
+            self.emit(
+                MirInstKind::Mov {
+                    dst: absx,
+                    src: Value::Reg(x64),
+                    width: 8,
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Alu {
+                    op: AluOp::Xor,
+                    dst: absx,
+                    src: Value::Reg(sign),
+                    width: 8,
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Alu {
+                    op: AluOp::Sub,
+                    dst: absx,
+                    src: Value::Reg(sign),
+                    width: 8,
+                },
+                span,
+            );
+            let mreg = self.tmp_reg(RegClass::Gp, 8);
+            self.emit(
+                MirInstKind::Mov {
+                    dst: mreg,
+                    src: Value::Imm(m as i64),
+                    width: 8,
+                },
+                span,
+            );
+            let prod = self.tmp_reg(RegClass::Gp, 8);
+            self.emit(
+                MirInstKind::Mov {
+                    dst: prod,
+                    src: Value::Reg(absx),
+                    width: 8,
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Imul {
+                    dst: prod,
+                    src: Value::Reg(mreg),
+                    width: 8,
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Shift {
+                    op: ShiftOp::Shr,
+                    dst: prod,
+                    count: Value::Imm(shift as i64),
+                    width: 8,
+                },
+                span,
+            );
+            // Result sign mask: dividend sign XOR divisor sign.
+            let signres = self.tmp_reg(RegClass::Gp, 8);
+            self.emit(
+                MirInstKind::Mov {
+                    dst: signres,
+                    src: Value::Reg(sign),
+                    width: 8,
+                },
+                span,
+            );
+            if d < 0 {
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::Xor,
+                        dst: signres,
+                        src: Value::Imm(-1),
+                        width: 8,
+                    },
+                    span,
+                );
+            }
+            let q64 = self.tmp_reg(RegClass::Gp, 8);
+            self.emit(
+                MirInstKind::Mov {
+                    dst: q64,
+                    src: Value::Reg(prod),
+                    width: 8,
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Alu {
+                    op: AluOp::Xor,
+                    dst: q64,
+                    src: Value::Reg(signres),
+                    width: 8,
+                },
+                span,
+            );
+            self.emit(
+                MirInstKind::Alu {
+                    op: AluOp::Sub,
+                    dst: q64,
+                    src: Value::Reg(signres),
+                    width: 8,
+                },
+                span,
+            );
+            if is_mod {
+                emit_mod_tail(self, q64, d as i64);
+            } else {
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: Value::Reg(q64),
+                        width: 4,
+                    },
+                    span,
+                );
+            }
+            return true;
+        }
+        let d = (d_imm as i32) as u32;
+        if d == 0 {
+            return false;
+        }
+        if d == 1 {
+            if is_mod {
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: Value::Imm(0),
+                        width: 4,
+                    },
+                    span,
+                );
+            } else {
+                self.emit(
+                    MirInstKind::Mov {
+                        dst,
+                        src: lhs_val.clone(),
+                        width: 4,
+                    },
+                    span,
+                );
+            }
+            return true;
+        }
+        let q64 = match u32_div_magic(d) {
+            U32DivMagic::Mul { m, shift } => {
+                let x64 = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::Convert {
+                        dst: x64,
+                        src: lhs_val.clone(),
+                        from: CvtType {
+                            width: 4,
+                            signed: false,
+                            is_float: false,
+                        },
+                        to: CvtType {
+                            width: 8,
+                            signed: false,
+                            is_float: false,
+                        },
+                    },
+                    span,
+                );
+                let mreg = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: mreg,
+                        src: Value::Imm(m as i64),
+                        width: 8,
+                    },
+                    span,
+                );
+                let prod = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: prod,
+                        src: Value::Reg(x64),
+                        width: 8,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Imul {
+                        dst: prod,
+                        src: Value::Reg(mreg),
+                        width: 8,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Shift {
+                        op: ShiftOp::Shr,
+                        dst: prod,
+                        count: Value::Imm(shift as i64),
+                        width: 8,
+                    },
+                    span,
+                );
+                prod
+            },
+            U32DivMagic::Add { m, shift } => {
+                let x64 = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::Convert {
+                        dst: x64,
+                        src: lhs_val.clone(),
+                        from: CvtType {
+                            width: 4,
+                            signed: false,
+                            is_float: false,
+                        },
+                        to: CvtType {
+                            width: 8,
+                            signed: false,
+                            is_float: false,
+                        },
+                    },
+                    span,
+                );
+                let mreg = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: mreg,
+                        src: Value::Imm(m as i64),
+                        width: 8,
+                    },
+                    span,
+                );
+                let t = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: t,
+                        src: Value::Reg(x64),
+                        width: 8,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Imul {
+                        dst: t,
+                        src: Value::Reg(mreg),
+                        width: 8,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Shift {
+                        op: ShiftOp::Shr,
+                        dst: t,
+                        count: Value::Imm(32),
+                        width: 8,
+                    },
+                    span,
+                );
+                let diff = self.tmp_reg(RegClass::Gp, 8);
+                self.emit(
+                    MirInstKind::Mov {
+                        dst: diff,
+                        src: Value::Reg(x64),
+                        width: 8,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::Sub,
+                        dst: diff,
+                        src: Value::Reg(t),
+                        width: 8,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Shift {
+                        op: ShiftOp::Shr,
+                        dst: diff,
+                        count: Value::Imm(1),
+                        width: 8,
+                    },
+                    span,
+                );
+                self.emit(
+                    MirInstKind::Alu {
+                        op: AluOp::Add,
+                        dst: t,
+                        src: Value::Reg(diff),
+                        width: 8,
+                    },
+                    span,
+                );
+                if shift > 1 {
+                    self.emit(
+                        MirInstKind::Shift {
+                            op: ShiftOp::Shr,
+                            dst: t,
+                            count: Value::Imm((shift - 1) as i64),
+                            width: 8,
+                        },
+                        span,
+                    );
+                }
+                t
+            },
+            U32DivMagic::Cmp => {
+                if is_mod {
+                    let q = self.tmp_reg(RegClass::Gp, 4);
+                    self.emit(
+                        MirInstKind::CmpSet {
+                            dst: q,
+                            lhs: lhs_val.clone(),
+                            rhs: Value::Imm(d as i64),
+                            width: 4,
+                            signed: false,
+                            is_float: false,
+                            cc: Cc::Ge,
+                        },
+                        span,
+                    );
+                    let prod = self.tmp_reg(RegClass::Gp, 4);
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst: prod,
+                            src: Value::Reg(q),
+                            width: 4,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Imul {
+                            dst: prod,
+                            src: Value::Imm(d as i64),
+                            width: 4,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst,
+                            src: lhs_val.clone(),
+                            width: 4,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        MirInstKind::Alu {
+                            op: AluOp::Sub,
+                            dst,
+                            src: Value::Reg(prod),
+                            width: 4,
+                        },
+                        span,
+                    );
+                } else {
+                    self.emit(
+                        MirInstKind::CmpSet {
+                            dst,
+                            lhs: lhs_val.clone(),
+                            rhs: Value::Imm(d as i64),
+                            width: 4,
+                            signed: false,
+                            is_float: false,
+                            cc: Cc::Ge,
+                        },
+                        span,
+                    );
+                }
+                return true;
+            },
+        };
+        if is_mod {
+            emit_mod_tail(self, q64, d as i64);
+        } else {
+            self.emit(
+                MirInstKind::Mov {
+                    dst,
+                    src: Value::Reg(q64),
+                    width: 4,
+                },
+                span,
+            );
+        }
+        true
+    }
+
     fn emit_int_divmod(
         &mut self,
         dst: Reg,
@@ -1881,6 +2494,13 @@ impl<'a> Lowerer<'a> {
         span: &Span,
     ) -> Option<()> {
         let w = width.max(4);
+        if w == 4 {
+            if let Value::Imm(d) = rhs {
+                if self.emit_const_divmod_32(dst, lhs.clone(), d, signed, is_mod, span) {
+                    return Some(());
+                }
+            }
+        }
         self.emit(
             MirInstKind::Mov {
                 dst: Reg::Phys(PhysReg::gp(0)),
@@ -17035,16 +17655,25 @@ pub struct ProgramSigs {
     /// set instead of the union of all label addresses in the function.
     pub(crate) static_table_labels: HashMap<String, Vec<String>>,
     pub(crate) struct_defs: HashMap<String, (Vec<crate::ast::Field>, bool)>,
+    /// SSA inner-pass context (built once when optimizer hands SSA to MIR).
+    pub(crate) ssa_return_ranges:
+        crate::common::fast_hash::FastMap<String, crate::ssa::passes::SsaReturnRange>,
+    pub(crate) ssa_no_write_calls: crate::common::fast_hash::FastSet<String>,
+    /// Functions admitted to the unified SSA pass pipeline in MIR.
+    pub(crate) ssa_pass_funcs: crate::common::fast_hash::FastSet<String>,
+    pub(crate) fenv_access: bool,
 }
 
 impl ProgramSigs {
     pub(crate) fn build(prog: &Program) -> Self {
-        Self::build_with_static_map(prog, None)
+        Self::build_with_static_map(prog, None, 2, None)
     }
 
     pub(crate) fn build_with_static_map(
         prog: &Program,
         actual_static_map: Option<&crate::static_locals::StaticLocalMap>,
+        opt_level: u8,
+        unified_pass_funcs: Option<&HashSet<String>>,
     ) -> Self {
         let mut names = HashSet::new();
         let mut defined = HashSet::new();
@@ -17135,6 +17764,19 @@ impl ProgramSigs {
                 }
             }
         }
+        let (ssa_return_ranges, ssa_no_write_calls, ssa_pass_funcs) = match unified_pass_funcs {
+            Some(pass_funcs) if opt_level >= 2 && !pass_funcs.is_empty() => {
+                let return_ranges = crate::ssa::passes::direct_return_ranges(prog);
+                let no_write_calls = if crate::facts::any_func_has_loop(prog) {
+                    crate::ipa::no_write_functions(prog).into_iter().collect()
+                } else {
+                    Default::default()
+                };
+                let pass_set = pass_funcs.iter().cloned().collect();
+                (return_ranges, no_write_calls, pass_set)
+            },
+            Some(_) | None => (Default::default(), Default::default(), Default::default()),
+        };
         let mut struct_defs: HashMap<String, (Vec<crate::ast::Field>, bool)> = HashMap::new();
         fn scan_decls(
             decls: &[crate::ast::Decl],
@@ -17175,6 +17817,10 @@ impl ProgramSigs {
             runtime_init_static_locals,
             static_table_labels,
             struct_defs,
+            ssa_return_ranges,
+            ssa_no_write_calls,
+            ssa_pass_funcs,
+            fenv_access: prog.fenv_access,
         }
     }
 }
@@ -17271,7 +17917,11 @@ impl<'a> Lowerer<'a> {
                     push_input(self, Value::Reg(dst_reg), "D", 8);
                     push_input(self, Value::Reg(src_reg), "S", 8);
                     push_input(self, Value::Imm(n), "c", 8);
-                    "cld\n\trep movsb"
+                    if self.sets_direction {
+                        "cld\n\trep movsb"
+                    } else {
+                        "rep movsb"
+                    }
                 } else {
                     let int_sc = Scalar {
                         is_bool: false,
@@ -17284,7 +17934,11 @@ impl<'a> Lowerer<'a> {
                     push_input(self, Value::Reg(dst_reg), "D", 8);
                     push_input(self, Value::Imm(n), "c", 8);
                     push_input(self, val, "a", 1);
-                    "cld\n\trep stosb"
+                    if self.sets_direction {
+                        "cld\n\trep stosb"
+                    } else {
+                        "rep stosb"
+                    }
                 };
             self.emit(
                 MirInstKind::InlineAsm(Box::new(MirInlineAsm {
@@ -18680,6 +19334,8 @@ pub(crate) fn lower_function(
         MirFunction::new(f.name.name.to_string(), f.ret_ty.clone(), params, f.is_variadic);
     mir.is_noreturn = f.is_noreturn;
     mir.is_naked = f.is_naked;
+    mir.is_hot = f.is_hot;
+    mir.is_cold = f.is_cold;
     let mut order: Vec<String> = ssa
         .block_order
         .iter()
@@ -18763,6 +19419,10 @@ pub(crate) fn lower_function(
         sret_ptr: None,
         early_return: None,
         stop_block: false,
+        sets_direction: f
+            .body
+            .as_ref()
+            .is_some_and(|b| crate::ast_asm::collect_asm_facts(b).sets_direction),
     };
 
     // Pre-allocate stack slots for aggregate locals and address-taken objects

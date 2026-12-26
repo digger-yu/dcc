@@ -615,6 +615,7 @@ fn static_locals_validation_rejects_missing_owner() {
             fp_contract: false,
             cx_limited_range: false,
         },
+        ssa_pass_funcs: None,
     };
     let err = validate(&module).expect_err("should reject static local without owner");
     assert!(err.iter().any(|d| d.code == "E1090"), "expected E1090, got: {err:?}");
@@ -648,6 +649,7 @@ fn static_locals_validation_rejects_non_mangled_name() {
             fp_contract: false,
             cx_limited_range: false,
         },
+        ssa_pass_funcs: None,
     };
     let err = validate(&module).expect_err("should reject non-mangled static local");
     assert!(err.iter().any(|d| d.code == "E1091"), "expected E1091, got: {err:?}");

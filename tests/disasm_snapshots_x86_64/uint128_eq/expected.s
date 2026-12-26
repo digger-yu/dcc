@@ -9,9 +9,9 @@ mov -0x8(%r13),%rax
 xor %rdx,%rsi
 xor %rax,%rcx
 or %rcx,%rsi
-cmp $0x0,%rsi
+test %rsi,%rsi
 sete %al
-movzbq %al,%rax
+movzbl %al,%eax
 add $0x20,%rsp
 pop %r13
 ret

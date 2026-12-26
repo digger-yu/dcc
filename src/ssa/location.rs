@@ -340,10 +340,29 @@ pub struct Splits {
 impl Splits {
     /// SSA 版本在 AST 里该用的局部名（没分裂就是基名）。
     pub fn ast_name(&self, v: &crate::ssa::ir::SsaVar) -> String {
+        if self.by_ssa.is_empty() {
+            return v.base.clone();
+        }
         self.by_ssa
             .get(&v.name())
             .cloned()
             .unwrap_or_else(|| v.base.clone())
+    }
+
+    /// Borrowed variant for the rebuild hot path: without version splits this
+    /// is simply the SSA base and allocates nothing.
+    pub(crate) fn ast_name_cow<'a>(
+        &'a self,
+        v: &'a crate::ssa::ir::SsaVar,
+    ) -> std::borrow::Cow<'a, str> {
+        if self.by_ssa.is_empty() {
+            return std::borrow::Cow::Borrowed(v.base.as_str());
+        }
+        if let Some(name) = self.by_ssa.get(&v.name()) {
+            std::borrow::Cow::Borrowed(name.as_str())
+        } else {
+            std::borrow::Cow::Borrowed(v.base.as_str())
+        }
     }
 
     /// 某个 SSA 名的条目在 AST 里落到哪个局部名（没分裂就是它的基名）。

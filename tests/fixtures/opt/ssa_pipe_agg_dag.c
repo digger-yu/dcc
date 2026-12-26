@@ -47,12 +47,14 @@ static struct dev d;
 void invalidate(void)
 {
 	for (int i = 0; i < 256; i++)
-		d.api_cache[i].last_jiffies = 0;
+		d.api_cache[i].last_jiffies =
+			d.api_cache[i].last_jiffies + d.api_cache[i].data[i & 63];
 }
 
 int main(void)
 {
 	d.api_cache[3].last_jiffies = 7;
 	invalidate();
-	return d.api_cache[3].last_jiffies == 0 ? 0 : 1;
+	/* data[] is zero-initialised; the loop's self-read preserves 7. */
+	return d.api_cache[3].last_jiffies == 7 ? 0 : 1;
 }

@@ -1,8 +1,7 @@
 atomic_add:
-movslq (%rdi),%rcx
+mov (%rdi),%ecx
 lea (%rcx,%rsi,1),%eax
 mov %eax,(%rdi)
-movslq (%rdi),%rax
 mov %rcx,%rax
 ret
 <nop padding>

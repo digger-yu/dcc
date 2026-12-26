@@ -36,7 +36,7 @@
 //   * R10 (emitter scratch) and RSP (implicit stack adjustments) are never
 //     trusted as value holders.
 
-use std::collections::{HashMap, HashSet};
+use crate::common::fast_hash::{FastMap as HashMap, FastSet as HashSet};
 
 use super::ir::*;
 use super::regalloc::{
@@ -219,7 +219,7 @@ struct ValueTable {
 impl ValueTable {
     fn new() -> Self {
         Self {
-            intern: HashMap::new(),
+            intern: HashMap::default(),
             props: Vec::new(),
             next: 0,
         }
@@ -2505,8 +2505,8 @@ pub(crate) fn optimize(mir: &mut MirFunction) -> bool {
         }
     }
     let dom = compute_dom_tree(mir, &succs, &preds);
-    let mut def_counts: HashMap<Reg, usize> = HashMap::new();
-    let mut use_sites: HashMap<Reg, Vec<(u32, usize)>> = HashMap::new();
+    let mut def_counts: HashMap<Reg, usize> = HashMap::default();
+    let mut use_sites: HashMap<Reg, Vec<(u32, usize)>> = HashMap::default();
     for bb in &mir.blocks {
         for (idx, inst) in bb.insts.iter().enumerate() {
             visit_inst_uses_defs(
@@ -2522,7 +2522,7 @@ pub(crate) fn optimize(mir: &mut MirFunction) -> bool {
     // A virtual register written by an adjacent Mov+two-address pair has one
     // logical definition even though it has two static instruction defs.  It
     // can serve as an immutable value holder and be eliminated as a pair.
-    let mut logical_single: HashSet<Reg> = HashSet::new();
+    let mut logical_single: HashSet<Reg> = HashSet::default();
     for bb in &mir.blocks {
         for idx in 0..bb.insts.len().saturating_sub(1) {
             if bb.insts[idx].call_group.is_some() || bb.insts[idx + 1].call_group.is_some() {
@@ -2554,8 +2554,8 @@ pub(crate) fn optimize(mir: &mut MirFunction) -> bool {
         use_sites,
         dom,
         preds,
-        holders: HashMap::new(),
-        renames: HashMap::new(),
+        holders: HashMap::default(),
+        renames: HashMap::default(),
         term_folds: Vec::new(),
         mem_gen: 0,
         fp_epoch: 0,
@@ -3044,7 +3044,7 @@ fn forward_memory_ops(mir: &mut MirFunction) -> bool {
     let vmeta: Vec<(RegClass, u8)> = mir.vregs.iter().map(|i| (i.class, i.width)).collect();
     let mut block_in: Vec<Option<MemState>> = vec![None; nblocks];
     if (mir.entry as usize) < nblocks {
-        block_in[mir.entry as usize] = Some(MemState::new());
+        block_in[mir.entry as usize] = Some(MemState::default());
     }
     let mut rounds = 0usize;
     loop {
@@ -3193,7 +3193,7 @@ fn cross_dom_numbering(mir: &mut MirFunction) -> bool {
         One(u32),
         Many,
     }
-    let mut defs: HashMap<Reg, DefLoc> = HashMap::new();
+    let mut defs: HashMap<Reg, DefLoc> = HashMap::default();
     for bb in &mir.blocks {
         for inst in &bb.insts {
             visit_inst_uses_defs(
@@ -3247,7 +3247,7 @@ fn cross_dom_numbering(mir: &mut MirFunction) -> bool {
     }
     // Deterministic collection order: block id / instruction index.
     let mut groups: Vec<(CrossKey, Vec<Cand>)> = Vec::new();
-    let mut key_index: HashMap<CrossKey, usize> = HashMap::new();
+    let mut key_index: HashMap<CrossKey, usize> = HashMap::default();
     for bb in &mir.blocks {
         for (idx, inst) in bb.insts.iter().enumerate() {
             if inst.branch_only || inst.call_group.is_some() {

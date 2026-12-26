@@ -27,21 +27,17 @@ mov %rcx,0x8(%r8)
 mov %rax,0x10(%r8)
 mov $0x0,%eax
 cmp %edi,%eax
-jl <va_sum_int>
-mov $0x0,%edx
-mov %rdx,%rax
-mov -0x8(%r13),%rbx
-add $0xd0,%rsp
-pop %r13
-ret
+jge <va_sum_int>
 mov $0x0,%ecx
 mov $0x0,%edx
+jmp <va_sum_int>
+mov %ecx,%ecx
 mov (%r8),%ebx
 cmp $0x28,%ebx
 setbe %r11b
-movzbq %r11b,%r11
-mov 0x10(%r8),%rax
-lea (%rax,%rbx,1),%rax
+movzbl %r11b,%r11d
+mov %rbx,%rax
+add 0x10(%r8),%rax
 mov 0x8(%r8),%rdi
 test %r11d,%r11d
 mov %rdi,%rsi
@@ -54,16 +50,17 @@ lea 0x8(%rdi),%rax
 test %r11d,%r11d
 cmovne %rdi,%rax
 mov %rax,0x8(%r8)
-movslq (%rsi),%rax
-lea (%rax,%rdx,1),%edx
+add (%rsi),%edx
 lea 0x1(%rcx),%ecx
 cmp %r9d,%ecx
 jge <va_sum_int>
-mov %ecx,%ecx
-mov %edx,%edx
 jmp <va_sum_int>
-mov %edx,%edx
-jmp <va_sum_int>
+mov $0x0,%edx
+mov %rdx,%rax
+mov -0x8(%r13),%rbx
+add $0xd0,%rsp
+pop %r13
+ret
 <nop padding>
 va_sum_dbl:
 push %r13
@@ -99,12 +96,14 @@ cmp %r8d,%eax
 jge <va_sum_dbl>
 mov $0x0,%ecx
 movsd %xmm1,%xmm0
+jmp <va_sum_dbl>
+mov %ecx,%ecx
 mov 0x4(%rdi),%r11d
 cmp $0xa0,%r11d
 setbe %r9b
-movzbq %r9b,%r9
-mov 0x10(%rdi),%rax
-lea (%rax,%r11,1),%rax
+movzbl %r9b,%r9d
+mov %r11,%rax
+add 0x10(%rdi),%rax
 mov 0x8(%rdi),%rsi
 test %r9d,%r9d
 mov %rsi,%rdx
@@ -122,7 +121,6 @@ addsd %xmm1,%xmm0
 lea 0x1(%rcx),%ecx
 cmp %r8d,%ecx
 jge <va_sum_dbl>
-mov %ecx,%ecx
 jmp <va_sum_dbl>
 movsd %xmm1,%xmm0
 add $0xd0,%rsp

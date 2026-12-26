@@ -1467,9 +1467,9 @@ pub(crate) fn propagate_const_locals_in_program(prog: &mut crate::ast::Program) 
     CPROP_BLOCK_VISITS.store(0, std::sync::atomic::Ordering::Relaxed);
     CPROP_ITEMS_VISITS.store(0, std::sync::atomic::Ordering::Relaxed);
     let t_pass = std::time::Instant::now();
-    let mut fn_count = 0usize;
-    for decl in &mut prog.decls {
-        let Decl::Func(f) = decl else { continue };
+    let fn_count = std::sync::atomic::AtomicUsize::new(0);
+    crate::optimize::par::par_for_decls(&mut prog.decls, |decl| {
+        let Decl::Func(f) = decl else { return };
         // 形参名先离开 `f.body` 的可变借用拿出来（两者同时借同一个对象会撞 borrowck），
         // 并且只拿名字：后面的候选判据只问「这个名字是不是形参」。
         let param_names: std::collections::HashSet<String> = f
@@ -1477,21 +1477,21 @@ pub(crate) fn propagate_const_locals_in_program(prog: &mut crate::ast::Program) 
             .iter()
             .filter_map(|p| p.name.as_ref().map(|id| id.name.to_string()))
             .collect();
-        let Some(body) = &mut f.body else { continue };
+        let Some(body) = &mut f.body else { return };
         // 本 pass 不改控制流，只在条件/选择子里做等值替换；要定位哪个函数被改过，
         // 开 `DCC_OPT_SKIP=propagate_const_locals_in_conditions` 对比产物就够了。
         let fname = f.name.name.to_string();
         let t_fn = std::time::Instant::now();
-        fn_count += 1;
+        fn_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let ch = propagate_one_func(body, &param_names);
         if trace {
             eprintln!("[cprop] fn={fname} dt={}ms changed={ch}", t_fn.elapsed().as_millis());
         }
-    }
+    });
     if std::env::var_os("DCC_CPROP_COUNT").is_some() {
         eprintln!(
             "[cprop-count] fns={} blocks={} items={} dt={}ms",
-            fn_count,
+            fn_count.load(std::sync::atomic::Ordering::Relaxed),
             CPROP_BLOCK_VISITS.load(std::sync::atomic::Ordering::Relaxed),
             CPROP_ITEMS_VISITS.load(std::sync::atomic::Ordering::Relaxed),
             t_pass.elapsed().as_millis()

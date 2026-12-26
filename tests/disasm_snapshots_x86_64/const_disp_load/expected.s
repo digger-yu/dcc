@@ -1,5 +1,5 @@
 get:
-movslq 0xc(%rdi),%rax
+mov 0xc(%rdi),%eax
 ret
 <nop padding>
 getu:

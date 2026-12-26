@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 use super::ir::*;
 use super::regalloc::{visit_inst_uses_defs, visit_term_uses};
 
-fn term_succs(term: &MirTerm, out: &mut Vec<u32>) {
+pub(crate) fn term_succs(term: &MirTerm, out: &mut Vec<u32>) {
     out.clear();
     match term {
         MirTerm::Jmp(t) => out.push(*t),
@@ -80,14 +80,14 @@ fn licm_enabled() -> bool {
 
 /// Dominator information over the reachable CFG (Cooper-Harvey-Kennedy
 /// iterative immediate dominators, plus DFS intervals for dominance queries).
-struct Dominators {
+pub(crate) struct Dominators {
     reachable: Vec<bool>,
     tin: Vec<u32>,
     tout: Vec<u32>,
 }
 
 impl Dominators {
-    fn dominates(&self, a: u32, b: u32) -> bool {
+    pub(crate) fn dominates(&self, a: u32, b: u32) -> bool {
         let (ai, bi) = (a as usize, b as usize);
         if ai >= self.reachable.len() || bi >= self.reachable.len() {
             return false;
@@ -117,7 +117,12 @@ fn intersect_dom(mut a: u32, mut b: u32, idom: &[Option<u32>], rpo_num: &[usize]
     a
 }
 
-fn compute_dominators(n: usize, entry: u32, succs: &[Vec<u32>], preds: &[Vec<u32>]) -> Dominators {
+pub(crate) fn compute_dominators(
+    n: usize,
+    entry: u32,
+    succs: &[Vec<u32>],
+    preds: &[Vec<u32>],
+) -> Dominators {
     let mut reachable = vec![false; n];
     let mut post: Vec<u32> = Vec::new();
     if (entry as usize) < n {

@@ -8,11 +8,11 @@ jnp <bar>
 mov $0x1,%eax
 jmp <bar>
 setne %al
-movzbq %al,%rax
+movzbl %al,%eax
 test %eax,%eax
-jne <bar>
-ret
+je <bar>
 jmp <bar>
+ret
 <nop padding>
 main:
 push %r13
@@ -27,7 +27,7 @@ movsd %xmm1,-0x8(%r13)
 movsd -0x8(%r13),%xmm1
 ucomisd %xmm0,%xmm1
 seta %al
-movzbq %al,%rax
+movzbl %al,%eax
 test %eax,%eax
 jne <main>
 mov %ecx,%ecx
@@ -62,7 +62,7 @@ jnp <__dcc_spec_bar_1>
 mov $0x1,%eax
 jmp <__dcc_spec_bar_1>
 setne %al
-movzbq %al,%rax
+movzbl %al,%eax
 test %eax,%eax
 je <__dcc_spec_bar_1>
 jmp <__dcc_spec_bar_1>

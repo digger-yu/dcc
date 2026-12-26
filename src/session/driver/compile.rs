@@ -1094,6 +1094,7 @@ fn emit_native_program(
             crate::codegen::shared::homes::HomeSupport::StackAndRegister
         ),
         cfg.target.arch == crate::cli::Arch::X86_64,
+        false,
     );
     // C++ native 专有：vague（weak）定义在 C 里被 `drop_unused_static_inline_defs`
     // 一律放行，C++ 的 inline/模板副本因此全量发射。此 pass 只在这条路径调用，

@@ -3,7 +3,6 @@ use super::*;
 use crate::ast::{Expr, Type};
 use crate::diagnostics::Span;
 use crate::ssa::expr_rebuild::inst_to_expr_resolved;
-use std::collections::HashMap;
 
 fn un(op: crate::ast::UnOp, inner_ty: Type) -> InstKind {
     let sp = Span::point("t.c", 1, 1);
@@ -29,7 +28,7 @@ fn rebuilt(kind: &InstKind, dest_ty: Option<&Type>) -> Expr {
         ty: ty.clone(),
         span: sp.clone(),
     });
-    inst_to_expr_resolved(kind, &HashMap::new(), &sp, &f, dest.as_ref())
+    inst_to_expr_resolved(kind, &crate::ssa::ir::SsaMap::new(), &sp, &f, dest.as_ref())
 }
 
 #[test]

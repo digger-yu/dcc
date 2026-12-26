@@ -11,8 +11,9 @@
 // Keeping this in one place means frame geometry, callee-save set, CFI and
 // prologue/epilogue are all driven by the same MIR + RA facts.
 
+use crate::common::fast_hash::{FastMap as HashMap, FastSet as HashSet};
 use std::collections::VecDeque;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::ir::*;
 use super::lower::scalar_of;
@@ -747,7 +748,7 @@ fn rewrite_spills(
                 }
             }
         }
-        let mut group_range: HashMap<u32, (usize, usize)> = HashMap::new();
+        let mut group_range: HashMap<u32, (usize, usize)> = HashMap::default();
         for (idx, inst) in old_insts.iter().enumerate() {
             if let Some(g) = inst.call_group {
                 let e = group_range.entry(g).or_insert((idx, idx));
@@ -803,8 +804,8 @@ fn rewrite_spills(
             let all_regs: Vec<Reg> = uses.iter().chain(defs.iter()).copied().collect();
             let live = &live_after_flat[idx * words..(idx + 1) * words];
             let mut occ = Occupied::from_live_bits(&alloc.locs, live, nv, &all_regs, frame_pointer);
-            let mut use_scratch: HashMap<u32, Reg> = HashMap::new();
-            let mut def_scratch: HashMap<u32, Reg> = HashMap::new();
+            let mut use_scratch: HashMap<u32, Reg> = HashMap::default();
+            let mut def_scratch: HashMap<u32, Reg> = HashMap::default();
             let mut pre: Vec<MirInst> = Vec::new();
             let mut post: Vec<MirInst> = Vec::new();
             let mut restores: Vec<MirInst> = Vec::new();
@@ -1415,7 +1416,7 @@ fn rewrite_spills(
         }
         let mut occ =
             Occupied::from_live_bits(&alloc.locs, &term_live, nv, &term_regs, frame_pointer);
-        let mut scratch: HashMap<u32, Reg> = HashMap::new();
+        let mut scratch: HashMap<u32, Reg> = HashMap::default();
         let mut pre = Vec::new();
         for r in &term_regs {
             if let Reg::Virt(v) = r {
@@ -1499,7 +1500,7 @@ fn remap_def(
 }
 
 fn collect_phys_used(mir: &MirFunction) -> HashSet<PhysReg> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for bb in &mir.blocks {
         for inst in &bb.insts {
             visit_inst_uses(&inst.kind, |r| {
@@ -1577,7 +1578,7 @@ fn block_needs_frame(mir: &MirFunction, bb: &MirBlock, saved: &HashSet<u8>) -> b
 /// blocks.  Straightforward iterative algorithm; the CFG sizes in MIR are
 /// modest and this only runs once per function.
 fn dominators(mir: &MirFunction, reachable: &HashSet<u32>) -> HashMap<u32, HashSet<u32>> {
-    let mut preds: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut preds: HashMap<u32, Vec<u32>> = HashMap::default();
     for &b in reachable {
         for s in mir.succs(b) {
             if reachable.contains(&s) {
@@ -1586,10 +1587,10 @@ fn dominators(mir: &MirFunction, reachable: &HashSet<u32>) -> HashMap<u32, HashS
         }
     }
     let all: HashSet<u32> = reachable.iter().copied().collect();
-    let mut dom: HashMap<u32, HashSet<u32>> = HashMap::new();
+    let mut dom: HashMap<u32, HashSet<u32>> = HashMap::default();
     for &b in reachable {
         if b == mir.entry {
-            let mut s = HashSet::new();
+            let mut s = HashSet::default();
             s.insert(b);
             dom.insert(b, s);
         } else {
@@ -1628,7 +1629,7 @@ fn dominators(mir: &MirFunction, reachable: &HashSet<u32>) -> HashMap<u32, HashS
 }
 
 fn reachable_from(mir: &MirFunction, start: u32) -> HashSet<u32> {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut q = VecDeque::new();
     seen.insert(start);
     q.push_back(start);
@@ -1660,7 +1661,7 @@ fn canonicalize_targets(mir: &mut MirFunction, pinned: &HashSet<u32>) -> HashMap
     let n = mir.blocks.len();
     let canonical = |mir: &MirFunction, id: u32| -> u32 {
         let mut cur = id;
-        let mut seen: HashSet<u32> = HashSet::new();
+        let mut seen: HashSet<u32> = HashSet::default();
         while !pinned.contains(&cur) && (cur as usize) < n {
             let bb = &mir.blocks[cur as usize];
             if !bb.insts.is_empty() {
@@ -1697,7 +1698,7 @@ fn canonicalize_targets(mir: &mut MirFunction, pinned: &HashSet<u32>) -> HashMap
             MirTerm::Ret { .. } | MirTerm::Unreachable => {},
         }
     }
-    let mut alias = HashMap::new();
+    let mut alias = HashMap::default();
     for b in 0..n as u32 {
         if pinned.contains(&b) {
             continue;
@@ -1726,14 +1727,14 @@ fn layout_block_order(
         .filter(|b| !alias.contains_key(b))
         .collect();
     let all_set: HashSet<u32> = all.iter().copied().collect();
-    let mut pred_count: HashMap<u32, usize> = HashMap::new();
+    let mut pred_count: HashMap<u32, usize> = HashMap::default();
     for &b in &all {
         for s in mir.succs(b) {
             *pred_count.entry(s).or_insert(0) += 1;
         }
     }
     let reachable = reachable_from(mir, mir.entry);
-    let mut placed: HashSet<u32> = HashSet::new();
+    let mut placed: HashSet<u32> = HashSet::default();
     let mut order: Vec<u32> = Vec::with_capacity(all.len());
     for &b in prefix {
         if all_set.contains(&b) && placed.insert(b) {
@@ -1755,10 +1756,14 @@ fn layout_block_order(
                 }
                 let pref = match &mir.blocks[b as usize].term {
                     MirTerm::Jmp(t) if *t == s => 3u8,
+                    // Prefer the true edge (source `then` / loop-continue edge)
+                    // as the fallthrough when weights tie; this keeps hot loop
+                    // bodies contiguous with their exit blocks and avoids a
+                    // second unconditional backedge jump.
                     MirTerm::Branch { t, f, .. } => {
-                        if s == *f {
+                        if s == *t {
                             2u8
-                        } else if s == *t {
+                        } else if s == *f {
                             1u8
                         } else {
                             0u8
@@ -1800,11 +1805,48 @@ fn layout_block_order(
             order.push(b);
         }
     }
+    // Rotate simple loop latches before their header when the header branches
+    // back to the latch.  Besides shortening the backedge branch to one
+    // conditional jump, this lets a latch containing real phi-copy moves fall
+    // through into the header instead of executing Movs + unconditional JMP.
+    let n = mir.blocks.len();
+    let mut idx = 0usize;
+    while idx < order.len() {
+        let b = order[idx];
+        if prefix.contains(&b) || b == mir.entry {
+            idx += 1;
+            continue;
+        }
+        let MirTerm::Jmp(h) = mir.blocks[b as usize].term else {
+            idx += 1;
+            continue;
+        };
+        if (h as usize) >= n || h == b || prefix.contains(&h) {
+            idx += 1;
+            continue;
+        }
+        let header_has_edge = matches!(
+            &mir.blocks[h as usize].term,
+            MirTerm::Branch { t, f, .. } if *t == b || *f == b
+        );
+        let only_pred_is_header =
+            (0..n).all(|p| p == h as usize || !mir.succs(p as u32).contains(&b));
+        if header_has_edge && only_pred_is_header {
+            if let Some(hp) = order.iter().position(|&x| x == h) {
+                if hp < idx {
+                    order.remove(idx);
+                    order.insert(hp, b);
+                    continue;
+                }
+            }
+        }
+        idx += 1;
+    }
     if !alias.is_empty() {
         // Empty jump blocks are pure labels: place them immediately before
         // their resolved target so their `jmp target` is a fallthrough and the
         // label addresses the target's first byte.
-        let mut before: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut before: HashMap<u32, Vec<u32>> = HashMap::default();
         let mut orphans: Vec<u32> = Vec::new();
         let mut aliases: Vec<u32> = alias.keys().copied().collect();
         aliases.sort_unstable();
@@ -1827,6 +1869,189 @@ fn layout_block_order(
         order = out;
     }
     order
+}
+
+/// True when a machine instruction writing `dst` leaves the upper 32 bits of
+/// the 64-bit GP register zeroed.  Only forms whose encoder always uses a
+/// 32-bit destination (which zeroes the upper half on x86_64) qualify.
+fn phys_def_zeroes_upper32(kind: &MirInstKind, dst: PhysReg) -> bool {
+    if dst.class != RegClass::Gp {
+        return false;
+    }
+    match kind {
+        MirInstKind::Mov {
+            dst: d, width: 4, ..
+        }
+        | MirInstKind::Lea {
+            dst: d, width: 4, ..
+        }
+        | MirInstKind::Alu {
+            dst: d, width: 4, ..
+        }
+        | MirInstKind::Imul {
+            dst: d, width: 4, ..
+        }
+        | MirInstKind::Shift {
+            dst: d, width: 4, ..
+        }
+        | MirInstKind::Unary {
+            dst: d, width: 4, ..
+        }
+        | MirInstKind::Bswap {
+            dst: d, width: 4, ..
+        }
+        | MirInstKind::Cmov {
+            dst: d, width: 4, ..
+        }
+        | MirInstKind::CmovCmp {
+            dst: d, width: 4, ..
+        } => *d == Reg::Phys(dst),
+        MirInstKind::AluMem { dst: d, mem, .. } => *d == Reg::Phys(dst) && mem.width == 4,
+        MirInstKind::Load {
+            dst: d,
+            width,
+            signed,
+            ..
+        }
+        | MirInstKind::SpillLoad {
+            dst: d,
+            width,
+            signed,
+            ..
+        } => *d == Reg::Phys(dst) && !*signed && *width <= 4,
+        MirInstKind::Convert { dst: d, to, .. } => {
+            *d == Reg::Phys(dst) && !to.is_float && to.width <= 4
+        },
+        _ => false,
+    }
+}
+
+/// Post-RA counterpart of `cfgopt::remove_redundant_narrow_self_moves`.
+///
+/// After coalescing, a `movl d, d` can appear because the virtual source and
+/// destination were assigned the same physical register.  It is only
+/// observable if a later 64-bit use relies on the zero-extension, or if an
+/// earlier 64-bit definition left the upper half dirty.  Remove it when every
+/// definition of that physical register already zeroes the upper 32 bits, or
+/// every use reads at most 32 bits.  This lets empty phi-edge blocks collapse
+/// and removes a redundant instruction on every hot loop backedge.
+fn remove_redundant_width4_self_moves(mir: &mut MirFunction) -> bool {
+    let mut cands: HashSet<PhysReg> = HashSet::default();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            if let MirInstKind::Mov {
+                dst: Reg::Phys(d),
+                src: Value::Reg(Reg::Phys(s)),
+                width: 4,
+            } = &inst.kind
+            {
+                if d == s && d.class == RegClass::Gp {
+                    cands.insert(*d);
+                }
+            }
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    let mut def_zero: HashMap<PhysReg, bool> = HashMap::default();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            let (_u, defs) = super::regalloc::inst_uses_defs_raw(inst);
+            for d in defs.as_slice() {
+                if let Reg::Phys(p) = *d {
+                    if cands.contains(&p) {
+                        let ok = phys_def_zeroes_upper32(&inst.kind, p);
+                        def_zero.entry(p).and_modify(|v| *v &= ok).or_insert(ok);
+                    }
+                }
+            }
+        }
+    }
+    // A candidate register that was never explicitly defined (for example
+    // only touched by an implicit ABI use) is not provably zero-extended.
+    for p in &cands {
+        def_zero.entry(*p).or_insert(false);
+    }
+    let mut wide_used: HashSet<PhysReg> = HashSet::default();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            let (uses, _) = super::regalloc::inst_uses_defs_raw(inst);
+            let mut totals: HashMap<PhysReg, usize> = HashMap::default();
+            for u in uses.as_slice() {
+                if let Reg::Phys(p) = *u {
+                    if cands.contains(&p) {
+                        *totals.entry(p).or_insert(0) += 1;
+                    }
+                }
+            }
+            if totals.is_empty() {
+                continue;
+            }
+            let mut clone = inst.kind.clone();
+            let mut mapped: HashMap<PhysReg, usize> = HashMap::default();
+            map_use_regs_in_kind(&mut clone, 4, &mut |r| {
+                if let Reg::Phys(p) = *r {
+                    if cands.contains(&p) {
+                        *mapped.entry(p).or_insert(0) += 1;
+                    }
+                }
+            });
+            for (p, total) in totals {
+                if mapped.get(&p).copied().unwrap_or(0) != total {
+                    wide_used.insert(p);
+                }
+            }
+        }
+        let mut tu = Vec::new();
+        term_uses(&bb.term, &mut tu);
+        let mut totals: HashMap<PhysReg, usize> = HashMap::default();
+        for u in &tu {
+            if let Reg::Phys(p) = *u {
+                if cands.contains(&p) {
+                    *totals.entry(p).or_insert(0) += 1;
+                }
+            }
+        }
+        if !totals.is_empty() {
+            let mut clone = bb.term.clone();
+            let mut mapped: HashMap<PhysReg, usize> = HashMap::default();
+            map_use_regs_in_term(&mut clone, 4, &mut |r| {
+                if let Reg::Phys(p) = *r {
+                    if cands.contains(&p) {
+                        *mapped.entry(p).or_insert(0) += 1;
+                    }
+                }
+            });
+            for (p, total) in totals {
+                if mapped.get(&p).copied().unwrap_or(0) != total {
+                    wide_used.insert(p);
+                }
+            }
+        }
+    }
+    let removable: HashSet<PhysReg> = cands
+        .into_iter()
+        .filter(|p| !wide_used.contains(p) || def_zero.get(p).copied().unwrap_or(false))
+        .collect();
+    let mut changed = false;
+    for bb in &mut mir.blocks {
+        for inst in &mut bb.insts {
+            if let MirInstKind::Mov {
+                dst: Reg::Phys(d),
+                src: Value::Reg(Reg::Phys(s)),
+                width: 4,
+            } = &inst.kind
+            {
+                if d == s && removable.contains(d) {
+                    inst.kind = MirInstKind::Nop;
+                    changed = true;
+                }
+            }
+        }
+        bb.insts.retain(|i| !matches!(i.kind, MirInstKind::Nop));
+    }
+    changed
 }
 
 /// Remove no-op instructions that only become visible after allocation
@@ -3674,7 +3899,7 @@ fn promote_block_spill_slots(mir: &mut MirFunction, frame_pointer: bool) {
             first_is_store: bool,
             seen: bool,
         }
-        let mut slots: HashMap<u32, SlotInfo> = HashMap::new();
+        let mut slots: HashMap<u32, SlotInfo> = HashMap::default();
         for inst in &mir.blocks[bid].insts {
             match &inst.kind {
                 MirInstKind::SpillLoad {
@@ -3745,7 +3970,7 @@ fn promote_block_spill_slots(mir: &mut MirFunction, frame_pointer: bool) {
         if free.is_empty() {
             continue;
         }
-        let mut promoted: HashMap<u32, u8> = HashMap::new();
+        let mut promoted: HashMap<u32, u8> = HashMap::default();
         let mut entry: Vec<MirInst> = Vec::new();
         let span = mir.blocks[bid]
             .insts
@@ -3969,7 +4194,7 @@ fn reuse_spill_loads(mir: &mut MirFunction) {
     let nblocks = mir.blocks.len();
     let mut block_in: Vec<Option<State>> = vec![None; nblocks];
     if (mir.entry as usize) < nblocks {
-        block_in[mir.entry as usize] = Some(State::new());
+        block_in[mir.entry as usize] = Some(State::default());
     }
     let mut rounds = 0usize;
     loop {
@@ -4105,7 +4330,7 @@ fn forward_frame_store_loads(mir: &mut MirFunction, slot_offsets: &[i64], frame_
     for bb in &mut mir.blocks {
         let old = std::mem::take(&mut bb.insts);
         let mut out: Vec<MirInst> = Vec::with_capacity(old.len());
-        let mut pending: HashMap<i64, (u8, Value)> = HashMap::new();
+        let mut pending: HashMap<i64, (u8, Value)> = HashMap::default();
         for mut inst in old {
             if inst.kind.is_volatile_mem() {
                 // A volatile access is an observable operation and an ordering
@@ -4594,10 +4819,21 @@ pub(crate) fn prepare(
         }
         return None;
     }
-    timed_pass!("promote_block_spill_slots", promote_block_spill_slots(mir, frame_pointer));
-    timed_pass!("remove_dead_spill_loads", remove_dead_spill_loads(mir));
-    timed_pass!("reuse_spill_loads", reuse_spill_loads(mir));
+    // Spill-slot passes only do work when rewrite_spills actually emitted
+    // SpillLoad/SpillStore.  Functions without register pressure (the vast
+    // majority) skip four whole-function analyses.
+    let has_spill = mir.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| {
+            matches!(i.kind, MirInstKind::SpillLoad { .. } | MirInstKind::SpillStore { .. })
+        })
+    });
+    if has_spill {
+        timed_pass!("promote_block_spill_slots", promote_block_spill_slots(mir, frame_pointer));
+        timed_pass!("remove_dead_spill_loads", remove_dead_spill_loads(mir));
+        timed_pass!("reuse_spill_loads", reuse_spill_loads(mir));
+    }
     timed_pass!("strip_redundant_converts", strip_redundant_converts(mir));
+    timed_pass!("remove_redundant_width4_self_moves", remove_redundant_width4_self_moves(mir));
     timed_pass!("strip_post_ra_noops", strip_post_ra_noops(mir));
     // Run copy propagation before the callee-saved register set is collected:
     // the set must describe the final code, not a version with extra copies.
@@ -4670,7 +4906,9 @@ pub(crate) fn prepare(
         "forward_frame_store_loads",
         forward_frame_store_loads(mir, &slot_offsets, frame_base)
     );
-    timed_pass!("fuse_spill_loads", fuse_spill_loads(mir, &spill_offsets, frame_base));
+    if has_spill {
+        timed_pass!("fuse_spill_loads", fuse_spill_loads(mir, &spill_offsets, frame_base));
+    }
     timed_pass!("mark_tail_calls", mark_tail_calls(mir));
 
     // Compute which blocks need frame resources.
@@ -4743,7 +4981,7 @@ pub(crate) fn prepare(
     // single header dominates every block that actually needs frame/callee
     // resources.
     let mut prologue_block: Option<u32> = if needs_frame { Some(mir.entry) } else { None };
-    let mut restore_blocks: HashSet<u32> = HashSet::new();
+    let mut restore_blocks: HashSet<u32> = HashSet::default();
     let mut emit_order: Vec<u32> = Vec::new();
     let all_ids: Vec<u32> = mir.blocks.iter().map(|b| b.id).collect();
 
@@ -4914,7 +5152,7 @@ pub(crate) fn prepare(
     }
     // Make sure newly-created exit blocks were included even in full-prologue
     // path (shouldn't be created there) and all IDs are present once.
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     emit_order.retain(|b| seen.insert(*b));
     for &id in &all_ids {
         if seen.insert(id) {
@@ -5055,7 +5293,7 @@ pub(crate) fn prepare(
             slot_offsets,
             spill_offsets,
             prologue_block: None,
-            restore_blocks: HashSet::new(),
+            restore_blocks: HashSet::default(),
             emit_order,
             escaped_frame_addr,
         })
@@ -5707,7 +5945,7 @@ mod copy_prop_tests {
             },
             sp(),
         );
-        let saved = HashSet::new();
+        let saved = HashSet::default();
         let mut bb = block(0, vec![], ret());
         bb.insts.push(inst.clone());
         let f = func(vec![bb.clone()]);

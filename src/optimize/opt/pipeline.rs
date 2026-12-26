@@ -150,7 +150,7 @@ pub fn optimize_with_target(module: &mut Module, level: u8, has_vnni: bool, vec_
     // `optimize_with_full_target`)。`register_homes=true`：这条入口的既有调用方
     // 都是 x86_64 单测与宿主路径。
     optimize_with_full_target(
-        module, level, has_vnni, vec_bits, true, false, true, false, false, true, true,
+        module, level, has_vnni, vec_bits, true, false, true, false, false, true, true, false,
     );
 }
 
@@ -182,6 +182,7 @@ pub fn optimize_with_full_target(
     code16: bool,
     register_homes: bool,
     x86_backend: bool,
+    mir_owns_ra: bool,
 ) {
     // 体检（`DCC_PASS_STATS=1`，见 `pass_probe` 模块）：记下 -O 档并清空上一模块的累计。
     // 必须在第一个 `probe` 调用点之前，否则首个 pass 的统计会算进上一个模块。
@@ -286,12 +287,19 @@ pub fn optimize_with_full_target(
     // 不代回就只能拿到寄存器（产物里的 `.altinstructions`/`__bug_table` 条目会坏掉，
     // 而编译本身不报错）。
     if !opt_skipped("fold_asm_immediate_consts") {
-        crate::facts::run_pass(
+        if gate_skips(
             "fold_asm_immediate_consts",
-            module,
-            &mut facts,
-            fold_asm_immediate_consts,
-        );
+            !crate::facts::any_func_has_inline_asm(module.source()),
+        ) {
+            gate_check_noop("fold_asm_immediate_consts", module, fold_asm_immediate_consts);
+        } else {
+            crate::facts::run_pass(
+                "fold_asm_immediate_consts",
+                module,
+                &mut facts,
+                fold_asm_immediate_consts,
+            );
+        }
     }
     // Unified IPA: drop discarded direct calls to leaf helpers proven
     // readnone/no-write/terminating, when every argument is side-effect-free.
@@ -563,6 +571,14 @@ pub fn optimize_with_full_target(
         // 补 `opt_skipped` 守卫（以前只有 `probe_fn` 调用，
         // `scripts/opt/pass_audit.sh:39-43` 从 `opt_skipped("…")` 抽名字时抽不到它）。
         let narrowed = if opt_skipped("narrow_switch_by_excluded_guard") {
+            false
+        } else if gate_skips(
+            "narrow_switch_by_excluded_guard",
+            !crate::facts::any_func_has_switch(module.source()),
+        ) {
+            gate_check_noop("narrow_switch_by_excluded_guard", module, |m| {
+                let _ = narrow_switch_by_excluded_guard(m);
+            });
             false
         } else {
             let snap = crate::facts::pre_pass("narrow_switch_by_excluded_guard", module, &facts);
@@ -843,6 +859,7 @@ pub fn optimize_with_full_target(
                     debug_info,
                     pic,
                     register_homes,
+                    mir_owns_ra,
                     &mut facts,
                 )
             });
@@ -1098,6 +1115,690 @@ fn home_param_names(f: &crate::ast::FuncDecl, enabled: bool) -> std::collections
 /// analysis-only（可约族可被 `DCC_SSA_UNSTRUCT` 提升回严格重建）；稠密且可忠实
 /// 表达的 switch 保留 `SwitchTable` 进 SSA，重建后再由 `lower_switch_tables`
 /// 统一改写成跳表分派。
+/// 单函数 SSA 往返的产物：是否改写了 AST、是否需要让模块事实失效。
+struct SsaFuncOutcome {
+    modified: bool,
+    dirty: bool,
+}
+
+/// 对单个顶层函数执行 SSA 往返（构建 → inner passes → rebuild/regalloc）。
+fn run_ssa_pass_on_func(
+    f: &mut crate::ast::FuncDecl,
+    level: u8,
+    strict_aliasing: bool,
+    debug_info: bool,
+    pic: bool,
+    register_homes: bool,
+    home_params_on: bool,
+    facts_on: bool,
+    memdbg: bool,
+    shape_probe: bool,
+    ssa_only: Option<&String>,
+    ssa_only_list: Option<&std::collections::HashSet<String>>,
+    return_ranges: &crate::common::fast_hash::FastMap<String, crate::ssa::passes::SsaReturnRange>,
+    no_write_calls: &crate::common::fast_hash::FastSet<String>,
+    volatile_globals: &std::collections::HashSet<String>,
+    taken_regs: &std::collections::HashSet<u8>,
+    rt_cone: &std::collections::HashSet<String>,
+    facts_snapshot: Option<&std::sync::Arc<crate::facts::ModuleFacts>>,
+    fenv_access: bool,
+    memdbg_idx: &std::sync::atomic::AtomicUsize,
+) -> SsaFuncOutcome {
+    let _facts_scope = facts_snapshot.map(|a| crate::facts::install(a.clone()));
+    let mut modified = false;
+    let mut dirty = false;
+    // Prototypes have no body and need no SSA round-trip.  Skipping
+    // them early removes thousands of no-op gate/build spans per TU.
+    if f.body.is_none() {
+        return SsaFuncOutcome { modified, dirty };
+    }
+    let fkey = f.name.name.to_string();
+    // 含循环的函数**从本轮起进入** SSA 管线。旧实现在此 `continue`, 理由是
+    // 「rebuild_cycle 对循环 CFG 的重建尚不完全正确」; 逐层查下去, 真正缺的是
+    // 四个上游不变式, 本轮已逐项修完并有测试兜底:
+    //   * `insert_loop_phis` 只从 header 收集使用且不改写体内引用 ⇒ 循环携带值
+    //     在 IR 里根本没经过 phi (SCCP 因此能把 `s=0` 直传进循环体);
+    //   * `bb.preds`/`succs` 缓存改过 terminator 后不刷新 ⇒ `find_loop_body_multi`
+    //     沿旧边循环体算错;
+    //   * 构建器把 `for.cond` 的入口 Branch 改写成 `Jump` ⇒ 零次迭代的 `for`
+    //     多跑一圈 (`nest(0)` 由 0 变 1);
+    //   * 调度/值编号/投机上提只看 SSA 依赖, 而重建按**基名塌缩**成可变量 ⇒
+    //     同基名的读写序就是语义。
+    // 证据: `tests/fixtures/opt/ssa_loop_shapes.c` 与 326 个夹具的 -O0≡-O2≡-O3
+    // 扫描在解锁下与不解锁持平, 零额外失效。
+    // 非结构化控制流（goto / label / computed goto）的判据：决定 SSA 通道
+    // **怎么落地**，不再决定准入（见 `ssa::structure::has_unstructured_flow`）。
+    // 它在准入判据之前算：`func_has_unsafe_ssa_pattern` 里「static const 局部」
+    // 那一条只对**会重建**的通道成立（重建会丢掉 `is_static`），analysis-only
+    // 不重建、不产代码，所以那里要放行（见该函数内的注释）。
+    let mut unstructured = {
+        let _s = crate::pass_probe::span("run_ssa_passes#gate_unstructured");
+        f.body
+            .as_ref()
+            .is_some_and(crate::ssa::structure::has_unstructured_flow)
+    };
+    // Skip functions with unsafe SSA patterns
+    let unsafe_pattern = {
+        let _s = crate::pass_probe::span("run_ssa_passes#gate_unsafe_pattern");
+        func_has_unsafe_ssa_pattern(f, unstructured)
+    };
+    if unsafe_pattern {
+        opt_skip_trace(f, "unsafe-ssa-pattern");
+        return SsaFuncOutcome { modified, dirty };
+    }
+    // returns_twice 影响域 (含 setjmp 的函数及其调用链): 二次返回会让 SSA 在
+    // 调用点两侧做的移动/寄存器提升 / 实参槽位重叠破坏栈态 —— 整函数退出 SSA
+    // 往返, 退回与 -O1 同口径的 AST 路径 (经验证 -O0/-O1 完全正确)。
+    if rt_cone.contains(f.name.name.as_str()) {
+        if std::env::var("DCC_SSA_BAIL").is_ok() {
+            eprintln!("dcc: SSA bail: returns_twice cone ({})", f.name.name);
+        }
+        opt_skip_trace(f, "returns-twice-cone");
+        return SsaFuncOutcome { modified, dirty };
+    }
+    if let Some(only) = ssa_only {
+        if &f.name.name != only {
+            return SsaFuncOutcome { modified, dirty };
+        }
+    }
+    if let Some(set) = ssa_only_list {
+        if !set.contains(f.name.name.as_str()) {
+            return SsaFuncOutcome { modified, dirty };
+        }
+    }
+    // 诊断窗口 `DCC_SSA_SHAPE=1`：逐函数打 AST 规模读数（语句上界 / 最大
+    // switch 臂数 / 臂数总和）。阈值是拿这份读数在真实语料上定的
+    // （`sqlite3.c`、`lua`、gcc-torture），改阈值前先重跑它，别凭感觉调。
+    if shape_probe {
+        if let Some(body) = &f.body {
+            let sh = crate::ssa::structure::ssa_shape(body);
+            eprintln!(
+                "dcc: ssa-shape {} stmts={} max_arms={} arms_total={}",
+                f.name.name, sh.statements, sh.max_switch_arms, sh.switch_arms_total
+            );
+        }
+    }
+    // SSA 往返的规模准入（`ssa::structure::{MAX_SSA_STATEMENTS,
+    // MAX_IFCHAIN_ARMS, ssa_admission_reject}`）。放在 `lower_switches_in_func`
+    // **之前**：降级本身就把 switch 展开成一层深 if-chain，先降级再拒收等于
+    // 白付代价（十万臂的输入在降级那一步就会把 AST 撑成十万层）。
+    // 判据只看 AST 形态 ⇒ 与档位无关，-O2/-O3 的「进不进」答案必须一致。
+    let shape_reject = {
+        let _s = crate::pass_probe::span("run_ssa_passes#gate_shape_budget");
+        crate::ssa::structure::ssa_admission_reject(f)
+    };
+    if let Some(why) = shape_reject {
+        if std::env::var("DCC_SSA_BAIL").is_ok() {
+            let shape = f
+                .body
+                .as_ref()
+                .map(crate::ssa::structure::ssa_shape)
+                .unwrap_or(crate::ssa::structure::SsaShape {
+                    statements: 0,
+                    max_switch_arms: 0,
+                    switch_arms_total: 0,
+                });
+            eprintln!(
+                "dcc: SSA bail: {why} ({}, stmts={}, max_arms={}, arms_total={})",
+                f.name.name, shape.statements, shape.max_switch_arms, shape.switch_arms_total
+            );
+        }
+        opt_skip_trace(f, "ssa-shape-budget");
+        return SsaFuncOutcome { modified, dirty };
+    }
+    // Skip functions that access volatile objects. 除了 volatile 全局,
+    // **volatile 局部/参数**同样要跳过: SSA pass 会在它们上面做常量传播与
+    // 值复用, 把第二次读换成前一次的求值结果 (volatile 要求每次读都真的访存),
+    // 且 int128 一类的宽值在 SSA 往返后会被拼错 (`s128 = u128` 这条
+    // 128 位搬运实测在 -O2 变成 high+high, 结果整个量级错掉)。
+    let refs_volatile = {
+        let _s = crate::pass_probe::span("run_ssa_passes#gate_volatile");
+        func_refs_volatile(f, volatile_globals)
+    };
+    if refs_volatile {
+        opt_skip_trace(f, "volatile-access");
+        return SsaFuncOutcome { modified, dirty };
+    }
+    // 稠密 switch 换跳表分派，**只对非结构化函数做**。
+    // 理由在 `ssa::structure` 的头注释里：结构化函数的 switch 要走
+    // `lower_switches_in_func` 降级成 if 链交给 SSA 重建，那个通道重建不了
+    // 合成的 label/goto/静态局部表；非结构化函数不重建，AST 改成什么样就
+    // 发什么样，用的就是 Lua 解释器每天在走的 `&&label` + `goto *` 通路。
+    // 开关 `DCC_SWITCHTABLE` **默认开**（与 `ssa::structure::jumptable_enabled()` 同一
+    // 事实：默认值已由 15 轮配对实测定为开，
+    // median(r)=0.7245、95%CI [0.713,0.755]、15/15 轮同向）；`DCC_SWITCHTABLE=0` 仍是
+    // 那条归因用的反向闸：实测单是布局就能让 SQLite 动 10%，链/表两臂必须
+    // 能在同一二进制里交替配对。
+    // PIC 下不能上表：表项是 `.quad 标号` 的**绝对** 64 位地址（
+    // `R_X86_64_64`）。EFI stub 用 `-fPIC` 编，它禁止任何绝对重定位
+    // （`libstub/Makefile` 的 STUBCPY 发现 vsprintf.o 的 `.data` 表就
+    // 直接报 “absolute symbol references not allowed in the EFI stub”）；
+    // PIC 的语义也不允许把地址固定在表里。退回比较链分派。
+    // 非 PIC（内核主体 `-fno-PIE`）不变，跳表照旧。
+    let jumptable_changed = {
+        let _s = crate::pass_probe::span("run_ssa_passes#gate_jumptable");
+        unstructured && !pic && crate::ssa::lower_switches_to_jumptable_in_func(f)
+    };
+    if jumptable_changed && std::env::var("DCC_SWITCHTABLE_DUMP").is_ok() {
+        eprintln!("dcc: switch 跳表已降级：{}", f.name.name);
+    }
+    // 先将 switch 降级为 if-chain, 使含 switch 的函数也能 SSA 化
+    let lowered = {
+        let _s = crate::pass_probe::span("run_ssa_passes#gate_switch_lower");
+        crate::ssa::lower_switches_in_func(f)
+    };
+    // 降级改写了本函数 ⇒ 只把这一个函数标脏（`escaped_names` 等按需重算）。
+    if (jumptable_changed || lowered) && facts_on {
+        dirty = true;
+    }
+    // regalloc 决策（重建前）的地址逃逸读 `FuncFacts.escaped_names`。
+    // `DCC_FACTS_OFF=1` 时给 `None`，由 regalloc 现场计算（旧路径）。
+    let escaped_names = if facts_on {
+        let _s = crate::pass_probe::span("run_ssa_passes#fact_escaped");
+        if dirty {
+            f.body.as_ref().map(crate::ast_gvn::ssa_addr_escaped_names)
+        } else {
+            facts_snapshot
+                .and_then(|a| a.funcs.get(&fkey).map(|ff| ff.escaped_names.clone()))
+                .or_else(|| f.body.as_ref().map(crate::ast_gvn::ssa_addr_escaped_names))
+        }
+    } else {
+        None
+    };
+    let memdbg_t0 = memdbg.then(std::time::Instant::now);
+    let mut memdbg_ir = (0usize, 0usize);
+    let mut memdbg_marks: Vec<(&'static str, u64)> = Vec::new();
+    // 逐段进入/离开的现场。`memdbg` 只在函数**结束**时打一行；某个阶段自己把
+    // 进程撑死（栈溢出 / OOM）时那一行永远打不出来，现场就只剩 `stack overflow`
+    // 或 E1137 一句。这三条 enter 让「死在 build 还是死在 passes」当场可读。
+    if memdbg {
+        eprintln!(
+            "dcc: memdbg #{} {} enter",
+            f.name.name,
+            memdbg_idx.load(std::sync::atomic::Ordering::Relaxed) + 1
+        );
+    }
+    let built = {
+        // 子阶段计时：`DCC_PASS_STATS=1` 时打印 `run_ssa_passes#build`。
+        let _s = crate::pass_probe::span("run_ssa_passes#build");
+        if unstructured {
+            // 非结构化通道：不因「急切求值」退避（那条危害只存在于重建后的产物上）。
+            crate::ssa::build_from_func_analysis(f)
+        } else {
+            crate::ssa::build_from_func(f)
+        }
+    };
+    if memdbg {
+        eprintln!(
+            "dcc: memdbg #{} {} built rss={}KB dt={}ms",
+            f.name.name,
+            memdbg_idx.load(std::sync::atomic::Ordering::Relaxed) + 1,
+            memdbg_rss_kb(),
+            memdbg_t0.map(|t| t.elapsed().as_millis()).unwrap_or(0)
+        );
+    }
+    if let Some(mut ssa) = built {
+        // 非结构化函数里「CFG 可约」的那一族也走完整 SSA 往返（开关
+        // `DCC_SSA_UNSTRUCT`，默认开）。
+        //
+        // 判据与重建器同源，两条都会让重建沉默地出错，所以只认它们的反面：
+        //   * `has_multi_exit_cycle` —— 循环体与续体共享，结构化 AST 表达不了
+        //     （结构化通道本来就因此整函数退出）。`Dispatch`（`goto *expr`）
+        //     不再是退出理由：非结构化通道用 `force_flat` 线性直译，终结符
+        //     把目标表达式原样发回 `goto *expr`；结构化重建仍拒绝它。
+        //
+        // 为什么必须换一份 IR：上面那次是按 `analysis_only` 建的，它放松了
+        // 「短路右操作数带副作用」与「三元两侧都执行」两条拒收判据（见
+        // `Builder::analysis_only`）—— 那份 IR 若直接重建，被保护的求值会
+        // 提前发生。所以这里用严格通道重建一次；它拒收（`None`）就退回分析
+        // 通道的结果，行为与旧路径逐字相同。
+        // L3 dispatch-aware：含 `Dispatch` 的函数走严格通道 + 结构化重建。
+        // `has_multi_exit_cycle` 是结构化重建的约束，但派发环的多出口由
+        // `Dispatch` 的多路分支承载（重建器新增派发臂），不再是退出理由。
+        let has_dispatch_ir = ssa
+            .blocks
+            .values()
+            .any(|b| matches!(b.term, crate::ssa::ir::Terminator::Dispatch { .. }));
+        let dispatch_struct =
+            crate::ssa::structure::dispatch_struct_rebuild_enabled() && has_dispatch_ir;
+        // 严格派发的 IR 规模质量门：重建后的临时槽/条件 CFG 在超大派发函数上
+        // 仍会把静态码和动态 Ir 撑高（`sqlite3VdbeExec` analysis IR 实测 2417 块，
+        // 严格重建静态 13 984 vs 基线 11 571、`main` Ir 38.82 B vs 37.04 B）。
+        // 越过预算就保持 analysis-only；等全局寄存器分配/条件重建把严格路径
+        // 做到不慢于基线后再抬阈值。默认关时这条不参与产物。
+        let dispatch_budget = dispatch_strict_ir_block_budget();
+        let dispatch_budget_ok = !dispatch_struct || ssa.blocks.len() <= dispatch_budget;
+        if dispatch_struct
+            && !dispatch_budget_ok
+            && std::env::var_os("DCC_SSA_STRUCT_PROBE").is_some()
+        {
+            eprintln!(
+                "dcc: ssa-struct fn={} family=dispatch-skip-budget blocks={} limit={}",
+                f.name.name,
+                ssa.blocks.len(),
+                dispatch_budget
+            );
+        }
+        if unstructured
+            && crate::ssa::structure::unstructured_rebuild_enabled()
+            && crate::ssa::structure::unstructured_rebuild_only_allows(&f.name.name)
+            && dispatch_budget_ok
+            && (dispatch_struct || !crate::ssa::has_multi_exit_cycle(&ssa))
+        {
+            if let Some(mut strict) = crate::ssa::build_from_func(f) {
+                // 预筛读的是 analysis IR；严格通道可能因拒收而改变形状，
+                // 所以两条门禁在真正要重建的 IR 上再确认一次。
+                if dispatch_struct || !crate::ssa::has_multi_exit_cycle(&strict) {
+                    if dispatch_struct {
+                        // 派发感知重建：不设 force_flat，交给重建器的
+                        // `rebuild_dispatch_linear` 按 Dispatch 目标逐边安排
+                        // phi 拷贝并做落入布局。
+                        strict.force_flat = false;
+                        if std::env::var_os("DCC_SSA_STRUCT_PROBE").is_some() {
+                            eprintln!(
+                                "dcc: ssa-struct fn={} family=dispatch-struct blocks={}",
+                                f.name.name,
+                                strict.blocks.len()
+                            );
+                        }
+                    } else {
+                        // 这类函数的块与边是 `goto` 拼出来的：结构化重建要把标签块
+                        // 压回 while/if 树，而「标签块同时是汇合点、前驱里有一条
+                        // `return` 边」的形状会丢块体（实测 `sqlite3Malloc` 的
+                        // `sqlite3_mutex_leave` 消失 ⇒ 死锁）。改走已验证的线性
+                        // CFG 直译：块序、标签与内边拷贝逐块机械展开。
+                        strict.force_flat = true;
+                        if std::env::var_os("DCC_SSA_STRUCT_PROBE").is_some() {
+                            eprintln!(
+                                "dcc: ssa-struct fn={} family=rebuildable-promoted-flat blocks={}",
+                                f.name.name,
+                                strict.blocks.len()
+                            );
+                        }
+                    }
+                    ssa = strict;
+                    unstructured = false;
+                }
+            }
+        }
+        // CFG 规模闸门（精确读数，AST 那条预算只是上界估计）。超过它：
+        // 结构化重建本来就已改走线性 CFG 直译，而 passes 的代价随块数
+        // 超线性（实测 4005 块 = 82 s、16k 块 = E1137 OOM）⇒ 整函数退回
+        // AST（correct-by-bail）。必须放在 passes **之前**：那一阶段正是
+        // 会 OOM/挂死的阶段，跑完再拒收等于没拒。
+        //
+        // 注意 `analysis_only`（非结构化）通道不走这里：它只算活性/家，
+        // 不跑 passes、不重建，代价与块数是线性的（16k 块实测可接受）。
+        if !unstructured
+            && !dispatch_struct
+            && ssa.blocks.len() > crate::ssa::structure::MAX_SSA_BLOCKS
+        {
+            if std::env::var("DCC_SSA_BAIL").is_ok() {
+                eprintln!(
+                    "dcc: SSA bail: CFG 块数超预算 ({}, blocks={} > {})",
+                    f.name.name,
+                    ssa.blocks.len(),
+                    crate::ssa::structure::MAX_SSA_BLOCKS
+                );
+            }
+            opt_skip_trace(f, "ssa-block-budget");
+            return SsaFuncOutcome { modified, dirty };
+        }
+        // 诊断窗口：`DCC_SSA_IR_PRE=1` 打印**进 pass 之前**的 IR（`DCC_SSA_IR_DUMP`
+        // 打的是过完 pass 的）。区别这两份才能分清「构建器造错了」与「某个 pass
+        // 改错了」——`DCC_SSA_UNSTRUCT` 这条通道上的重建错误以前只能二选一地猜。
+        if std::env::var_os("DCC_SSA_IR_PRE").is_some() {
+            let want = std::env::var("DCC_SSA_IR_PRE_FN").ok();
+            if want.as_deref().map(|w| f.name.name == w).unwrap_or(true) {
+                eprintln!(
+                    "==== [SSA IR PRE] {} ====\n{}",
+                    f.name.name,
+                    crate::ssa::dump_function(&ssa)
+                );
+            }
+        }
+        if memdbg {
+            memdbg_ir = (
+                ssa.blocks.len(),
+                ssa.blocks
+                    .values()
+                    .map(|b| b.insts.len() + b.phis.len())
+                    .sum(),
+            );
+            memdbg_marks.push(("built", memdbg_rss_kb()));
+        }
+        // TU 级 FENV_ACCESS 事实随 IR 下去: GVN 等值编号 pass 靠它判定
+        // 「浮点运算不得复用」(舍入模式可在运行期被 fesetround 改掉)。
+        ssa.fenv_access = fenv_access;
+        // analysis-only 通道：含 goto/label/computed goto 的函数**不重建**。
+        //
+        // 它要的只是两件事实：哪些局部其实一直活在一个号上（活性/干涉），
+        // 以及它们的家该是哪个号。这两件事在 IR 上算得准，而「把不可约 CFG
+        // 重新结构化成一棵 while/if 树」是重建器做不到的（`rebuild_cycle` 按
+        // 循环头展开路径，要求 CFG 可约）。旧口径是整函数连准入都拒掉，于是
+        // 解释器主循环里的 `base/pc/cl/k` 连候选都不是。
+        //
+        // 分配结果直接写回**原封不动的 AST** 声明（`VarDecl::home`），所以这条
+        // 路径上没有 phi 物化、没有表达式内联、没有块序重排 —— 产物只在
+        // 「某个局部从栈槽变成了 callee-saved 号」这一件事上变化。
+        if unstructured {
+            // 普查窗口 `DCC_SSA_STRUCT_PROBE=1`：把**仍留在 analysis-only** 的
+            // 非结构化函数分成三族。`rebuildable` 一族说明它本可走
+            // `DCC_SSA_UNSTRUCT` 通道却被挡下（开关关闭，或严格构建拒收）：
+            //   * `Dispatch`（`goto *expr`）—— 重建只能表达常量标号，无法枚举边；
+            //   * `has_multi_exit_cycle` —— 循环体与续体共享，结构化重建表达不了；
+            //   * 其余 —— CFG 可约，走 `force_flat` 的线性直译即可重建。
+            // 只写 stderr，不进任何判据，也不影响产物。
+            if std::env::var_os("DCC_SSA_STRUCT_PROBE").is_some() {
+                let has_dispatch = ssa
+                    .blocks
+                    .values()
+                    .any(|b| matches!(b.term, crate::ssa::ir::Terminator::Dispatch { .. }));
+                let multi_exit = !has_dispatch && crate::ssa::has_multi_exit_cycle(&ssa);
+                let insts: usize = ssa
+                    .blocks
+                    .values()
+                    .map(|b| b.insts.len() + b.phis.len())
+                    .sum();
+                let family = if has_dispatch {
+                    "dispatch"
+                } else if multi_exit {
+                    "multi-exit-cycle"
+                } else {
+                    "rebuildable"
+                };
+                eprintln!(
+                    "dcc: ssa-struct fn={} family={} blocks={} insts={}",
+                    f.name.name,
+                    family,
+                    ssa.blocks.len(),
+                    insts
+                );
+            }
+            // 只有「后端认寄存器家」的目标才跑分配。非 x86_64 后端的变量模型
+            // 只有栈（`codegen::shared::homes::home_support`），给出 `Reg` 家会被
+            // 发射前的 `check_program_homes` 判成 E1130 硬错误 —— 实测
+            // `dcc --target aarch64-linux-gnu -O2` 对任何一个拿到家的函数都编不过。
+            if register_homes && !opt_skipped("ssa_regalloc") {
+                // 诊断：analysis-only 通道的决策 + 交付（不重建、只改家）。
+                let _s = crate::pass_probe::span("run_ssa_passes#regalloc_analysis_only");
+                let ctx = crate::ssa::regalloc::Ctx {
+                    debug_info,
+                    taken_regs: taken_regs.clone(),
+                    unstructured: true,
+                    home_params: home_param_names(f, home_params_on),
+                    escaped_names: escaped_names.clone(),
+                    opt_level: level,
+                };
+                let plan = {
+                    let _s = crate::pass_probe::span("run_ssa_passes#plan_only");
+                    f.body
+                        .as_ref()
+                        .map(|orig| crate::ssa::regalloc::plan_and_split(&mut ssa, orig, &ctx))
+                };
+                if let (Some(mut plan), Some(body)) = (plan, f.body.as_mut()) {
+                    let ps = f.params.as_mut_slice();
+                    let _s = crate::pass_probe::span("run_ssa_passes#deliver_only");
+                    crate::ssa::regalloc::deliver(&ssa, &mut plan, body, ps);
+                    modified = true;
+                    // 本函数的 AST 被改写 ⇒ 只把本函数标脏。
+                    if facts_on {
+                        dirty = true;
+                    }
+                }
+            }
+            if let Some(t0) = memdbg_t0 {
+                let _ = memdbg_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                eprintln!(
+                    "dcc: memdbg #{} {} ir={}b/{}i analysis-only dt={}ms",
+                    memdbg_idx.load(std::sync::atomic::Ordering::Relaxed),
+                    f.name.name,
+                    ssa.blocks.len(),
+                    ssa.blocks
+                        .values()
+                        .map(|b| b.insts.len() + b.phis.len())
+                        .sum::<usize>(),
+                    t0.elapsed().as_millis()
+                );
+            }
+            return SsaFuncOutcome { modified, dirty };
+        }
+        {
+            let _s = crate::pass_probe::span("run_ssa_passes#inner_passes");
+            crate::ssa::passes::run_with_opts_and_return_ranges(
+                &mut ssa,
+                level,
+                strict_aliasing,
+                return_ranges,
+                no_write_calls,
+            );
+        }
+        if memdbg {
+            eprintln!(
+                "dcc: memdbg #{} {} passes rss={}KB dt={}ms",
+                f.name.name,
+                memdbg_idx.load(std::sync::atomic::Ordering::Relaxed) + 1,
+                memdbg_rss_kb(),
+                memdbg_t0.map(|t| t.elapsed().as_millis()).unwrap_or(0)
+            );
+        }
+        if memdbg {
+            memdbg_marks.push(("post-passes", memdbg_rss_kb()));
+        }
+        // 诊断窗口：`DCC_SSA_IR_DUMP=1` 打印过完 SSA 管线的 IR 与重建后的 AST。
+        // 为什么必须有：这两样之间发生的事（内联、类型还原、基名塌缩）在产物上
+        // 常常只剩一个错值或一个丢掉的限定符，没窗口就只能猜。只在报障时打开，
+        // 不进任何判据。
+        if std::env::var("DCC_SSA_IR_DUMP").is_ok() {
+            let want = std::env::var("DCC_SSA_IR_DUMP_FN").ok();
+            if want.as_deref().map(|w| f.name.name == w).unwrap_or(true) {
+                eprintln!(
+                    "==== [SSA IR] {} ====\n{}",
+                    f.name.name,
+                    crate::ssa::dump_function(&ssa)
+                );
+            }
+        }
+        // 注：这里曾有一个 `stabilize_addr_def_use` 事后把被落到后面的地址生产者
+        // 往前搬的补丁。它的根因（`ssa::passes::collect_uses` 对 `IndexAddr`/`MemberAddr`/`Invoke`
+        // 盲视，导致调度/投机在块内造出 use-before-def）已在那一份依赖判据里穷举修掉，
+        // 所以上面那个搬动不再需要（实测：去掉它之后 lvalue_addr_rows 夹具仍逐档与 gcc 一致）。
+        // 循环的续体与外层构造共享时，结构化重建表达不了（判据与实测两端失败见
+        // `has_multi_exit_cycle`）⇒ 整函数退出 SSA 往返，f 保持 AST 原形。
+        let multi_exit = {
+            let _s = crate::pass_probe::span("run_ssa_passes#multi_exit_check");
+            // L3 dispatch-aware：派发环的多出口由重建器的 Dispatch 多路分支承载。
+            !dispatch_struct && crate::ssa::has_multi_exit_cycle(&ssa)
+        };
+        if multi_exit {
+            if std::env::var("DCC_SSA_BAIL").is_ok() {
+                eprintln!("dcc: SSA bail: 共享续体的循环 ({})", f.name.name);
+            }
+            return SsaFuncOutcome { modified, dirty };
+        }
+        // **决策在重建之前**。`plan_and_split` 只看 IR 与重建前的体，
+        // 并把版本分裂表写进 `ssa.local_splits` —— 重建必须看得见它，才能给不同
+        // 版本生成各自的局部。只有 x86_64 后端读这张表，其他后端产物不受影响。
+        let regalloc_plan = if !register_homes || opt_skipped("ssa_regalloc") {
+            None
+        } else {
+            let ctx = crate::ssa::regalloc::Ctx {
+                debug_info,
+                taken_regs: taken_regs.clone(),
+                unstructured: false,
+                home_params: home_param_names(f, home_params_on),
+                escaped_names: escaped_names.clone(),
+                opt_level: level,
+            };
+            let _s = crate::pass_probe::span("run_ssa_passes#regalloc_plan");
+            f.body
+                .as_ref()
+                .map(|orig| crate::ssa::regalloc::plan_and_split(&mut ssa, orig, &ctx))
+        };
+        if memdbg {
+            memdbg_marks.push(("post-regalloc-plan", memdbg_rss_kb()));
+        }
+        // 原形是作废路径的退路：重建失败时把它原样放回，所以这里**借**而不是克隆
+        // （克隆会把整棵 AST 再抄一份，正是要避免的那种开销）。
+        let cond_trace = ssa.cond_retry && std::env::var_os("DCC_COND_TRACE").is_some();
+        let max_grow_pct = std::env::var("DCC_COND_MAX_GROW_PCT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        let need_node_count = cond_trace || max_grow_pct.is_some();
+        let orig_nodes = if need_node_count {
+            f.body
+                .as_ref()
+                .map(|b| b.items.iter().map(item_node_count).sum::<usize>())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let orig_body = f.body.take();
+        let rebuilt = {
+            let _s = crate::pass_probe::span("run_ssa_passes#rebuild");
+            crate::ssa::rebuild_block(&ssa)
+        };
+        let (dump_on, dump_fn) = rebuild_dump_cfg();
+        if *dump_on && dump_fn.as_deref().map(|w| f.name.name == w).unwrap_or(true) {
+            eprintln!("==== [SSA REBUILD] {} ====\n{:#?}", f.name.name, rebuilt);
+        }
+        if std::env::var("DCC_DUPARG_DUMP").is_ok() {
+            dbg_dup_call_args(&f.name.name, &rebuilt);
+        }
+        if memdbg {
+            memdbg_marks.push(("rebuilt", memdbg_rss_kb()));
+        }
+        let rebuilt_nodes = if need_node_count {
+            rebuilt.items.iter().map(item_node_count).sum::<usize>()
+        } else {
+            0
+        };
+        if cond_trace {
+            eprintln!(
+                "dcc: cond-retry fn={} orig_nodes={} rebuilt_nodes={}",
+                f.name.name, orig_nodes, rebuilt_nodes
+            );
+        }
+        let cond_reject = ssa.cond_retry
+            && orig_nodes > 0
+            && max_grow_pct
+                .is_some_and(|pct| rebuilt_nodes > orig_nodes.saturating_mul(100 + pct) / 100 + 32);
+        if crate::ssa::rebuild_over_budget() || cond_reject {
+            // 路径展开超预算 ⇒ 本次重建作废，函数保持 SSA 往返之前的 AST 原形
+            // （correct-by-bail，与 `has_multi_exit_cycle` 的退路同一处置）。
+            if std::env::var("DCC_SSA_BAIL").is_ok() {
+                eprintln!(
+                    "dcc: SSA bail: 重建展开超预算 ({}, steps={}, 单头 peak={})",
+                    f.name.name,
+                    crate::ssa::rebuild_steps(),
+                    crate::ssa::rebuild_expansion_peak()
+                );
+            }
+            f.body = orig_body;
+        } else if crate::ssa::rebuild_broke_lazy_guard() {
+            // `&&` / `||` 的右操作数没能整体内联 ⇒ 那个值会作为一条独立语句发在
+            // 带守卫的分支之前, 被守卫保护的那次求值因此提前发生 (读未初始化的值、
+            // 或直接打空)。SSA 通道不为短路求值造块, 重建之后没有任何地方还能把它
+            // 搬回去 ⇒ 整函数退出 SSA 往返 (correct-by-bail，判据真源见
+            // `crate::ssa::inline_temps::lazy_operand_landed`)。
+            if std::env::var("DCC_SSA_BAIL").is_ok() {
+                eprintln!("dcc: SSA bail: 短路右操作数被落到守卫之外 ({})", f.name.name);
+            }
+            f.body = orig_body;
+        } else {
+            f.body = Some(rebuilt);
+            if let (Some(mut plan), Some(body)) = (regalloc_plan, f.body.as_mut()) {
+                // 交付（重建之后）：先校验后置事实（拿的就是重建后的体），再把位置表写进 AST。
+                // 决策阶段已经用完重建前的体，这里不再需要它。
+                let _s = crate::pass_probe::span("run_ssa_passes#deliver");
+                // **交付前的最终形态复核**：号是按 IR 发的，而重建会把临时量
+                // 内联进使用点（把一次「读变量」推迟到别的局部之后）⇒ 重建后
+                // 的 AST 上两个局部可能真的同时活着，而号已经共用。撞号时把
+                // 更冷的那个退回栈槽（撤掉它的家）—— 少绑一个只是少一点收益，
+                // 撞号则是静默错值。口径见 `docs/architecture/p12-physreg-spill-design.md` §5。
+                let _s = crate::pass_probe::span("run_ssa_passes#ast_live_recheck");
+                crate::ssa::regalloc::revoke_ast_live_conflicts(&mut ssa, &mut plan, body);
+                crate::ssa::regalloc::deliver(&ssa, &mut plan, body, f.params.as_mut_slice());
+            }
+            if memdbg {
+                memdbg_marks.push(("post-deliver", memdbg_rss_kb()));
+            }
+            modified = true;
+            // 重建改写了本函数的 AST ⇒ 只把本函数标脏。
+            if facts_on {
+                dirty = true;
+            }
+        }
+    } else {
+        // P0 的保守半边：严格通道因短路/三元 bail 的函数不重建（保留 AST
+        // 布局与码尺寸），但仍用 analysis-only IR 跑一次寄存器分配，把家写回
+        // 原封不动的 AST。这是「22.2% frame traffic 来自根本不进 SSA 的函数」
+        // 里最安全的一段收益：没有 phi 物化、没有路径展开、没有产物形状变化，
+        // 只有局部从栈槽变成 callee-saved 号。
+        //
+        // 只对**能建出 analysis IR** 的函数生效；其他 bail（聚合赋值、无法
+        // 降级的表达式）在 analysis 通道同样失败，行为与旧路径逐字相同。
+        let mut delivered = false;
+        if register_homes && !opt_skipped("ssa_regalloc") && cond_home_fallback_enabled() {
+            if let Some(mut ssa) = crate::ssa::build_from_func_analysis(f) {
+                // 结构化函数的数据流与 rebuild 无关，这里只借它的活性/干涉；
+                // `unstructured: true` 让分配器按「不重建、只改家」的准入走。
+                let ctx = crate::ssa::regalloc::Ctx {
+                    debug_info,
+                    taken_regs: taken_regs.clone(),
+                    unstructured: true,
+                    home_params: home_param_names(f, home_params_on),
+                    escaped_names: escaped_names.clone(),
+                    opt_level: level,
+                };
+                let plan = {
+                    let _s = crate::pass_probe::span("run_ssa_passes#plan_only_cond_home");
+                    f.body
+                        .as_ref()
+                        .map(|orig| crate::ssa::regalloc::plan_and_split(&mut ssa, orig, &ctx))
+                };
+                if let (Some(mut plan), Some(body)) = (plan, f.body.as_mut()) {
+                    let ps = f.params.as_mut_slice();
+                    let _s = crate::pass_probe::span("run_ssa_passes#deliver_cond_home");
+                    crate::ssa::regalloc::deliver(&ssa, &mut plan, body, ps);
+                    modified = true;
+                    delivered = true;
+                    if facts_on {
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        if !delivered {
+            opt_skip_trace(f, "ssa-build-none");
+        }
+    }
+    // 残留的稠密 `Stmt::Switch` 由 `lower_switch_tables` 模块 pass 统一
+    // 改写成跳表（在 run_ssa_passes 之后运行，覆盖 include 重建/退避/跳门）。
+    // 本函数的 SSA `Function` 已随上面的 `if let` 块结束而释放，此刻的 RSS 才是
+    // 「留给下一个函数的存量」——单调上涨就是留存，个别尖峰就是单函数 IR 爆炸。
+    if let Some(t0) = memdbg_t0 {
+        let _ = memdbg_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let marks = memdbg_marks
+            .iter()
+            .map(|(l, r)| format!("{l}={r}KB"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!(
+            "dcc: memdbg #{} {} ir={}b/{}i steps={} exp={} {marks} kept={}KB dt={}ms",
+            memdbg_idx.load(std::sync::atomic::Ordering::Relaxed),
+            f.name.name,
+            memdbg_ir.0,
+            memdbg_ir.1,
+            crate::ssa::rebuild_steps(),
+            crate::ssa::rebuild_expansion_peak(),
+            memdbg_rss_kb(),
+            t0.elapsed().as_millis()
+        );
+    }
+    SsaFuncOutcome { modified, dirty }
+}
+
 fn run_ssa_passes(
     module: &mut Module,
     level: u8,
@@ -1105,8 +1806,66 @@ fn run_ssa_passes(
     debug_info: bool,
     pic: bool,
     register_homes: bool,
+    mir_owns_ra: bool,
     facts: &mut crate::facts::ModuleFacts,
 ) {
+    // O1 的 SSA 往返只跑 die/dbe，随后 MIR 会从最终 AST 重新建 SSA 并跑自己的
+    // known_bits；在 MIR 接管且不允许静默回退的普通路径上，这一整遍（含 switch
+    // 降级）是重复成本。MIR 拒绝函数时会报 E0323 硬错误，因此跳过不会留下
+    // “回退到 legacy 却没做清理”的缺口。保留诊断/回退环境走旧路径做 A/B。
+    if mir_owns_ra && level >= 1 {
+        // x86_64 MIR 路径在 codegen 里直接用同一份 SSA 跑 inner passes / lower，
+        // 不再在优化阶段重建 AST 后再让 MIR 重算一遍 SSA（P2 一条函数只构建一次）。
+        // 先把「哪些函数原本会被 run_ssa_passes 准入」在**当前 AST**（switch 尚未被
+        // lower_switch_tables 改成跳表之前）算好，连同 Module 交给 MIR：否则大 switch
+        // 函数（如 SQLite yy_reduce）的形状预算门会失效，把整段 SSA pass 搬进 MIR 后
+        // 反而在 dispatch CFG 上跑出病态成本。
+        let mut pass_funcs = std::collections::HashSet::new();
+        if level >= 2 {
+            let facts_on = crate::facts::facts_enabled();
+            if facts_on {
+                let _s = crate::pass_probe::span("run_ssa_passes#setup_materialize");
+                facts.materialize_all(module.source());
+            }
+            let prog = module.source();
+            let volatile_globals = if facts_on {
+                facts.volatile_globals.clone()
+            } else {
+                crate::frame_guard::volatile_global_names(prog)
+            };
+            let rt_cone = ssa_rt_cone_for(prog, if facts_on { Some(facts) } else { None });
+            for d in &prog.decls {
+                let Decl::Func(f) = d else { continue };
+                let Some(body) = &f.body else { continue };
+                let unstructured = crate::ssa::structure::has_unstructured_flow(body);
+                if crate::ssa::structure::ssa_admission_reject(f).is_some()
+                    || func_has_unsafe_ssa_pattern(f, unstructured)
+                    || func_refs_volatile(f, &volatile_globals)
+                    || rt_cone.contains(f.name.name.as_str())
+                    || unstructured
+                    || (!unstructured && crate::ssa::structure::structured_reject(body).is_some())
+                {
+                    continue;
+                }
+                pass_funcs.insert(f.name.name.to_string());
+            }
+        }
+        // 与旧 run_ssa_passes 同一顺序：对准入函数先把稠密 switch 降成 if-chain，
+        // 再构建 SSA。这样 MIR 侧见到的 SSA 形状与旧路径一致（否则 yy_reduce 的
+        // 跳表 dispatch CFG 会让 VRP 进入病态循环），而后续 lower_switch_tables 只
+        // 处理未准入/非结构化函数（保持旧路径的 goto* 跳表形态）。
+        if !pic && !pass_funcs.is_empty() {
+            for d in &mut module.source_mut().decls {
+                if let Decl::Func(f) = d {
+                    if pass_funcs.contains(f.name.name.as_str()) {
+                        crate::ssa::lower_switches_in_func(f);
+                    }
+                }
+            }
+        }
+        module.ssa_pass_funcs = Some(pass_funcs);
+        return;
+    }
     // `DCC_HOME_PARAMS`：形参能不能进家的候选表（默认关 ⇒ 空集 ⇒ 今天的行为）。
     // 进程内只读一次：同一个 TU 里两个函数按不同规则发号，产物就没人能复现。
     static HP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1134,12 +1893,14 @@ fn run_ssa_passes(
         let _s = crate::pass_probe::span("run_ssa_passes#setup_return_ranges");
         crate::ssa::passes::direct_return_ranges(module.source())
     };
-    let no_write_calls = {
+    let no_write_calls: crate::common::fast_hash::FastSet<String> = {
         let _s = crate::pass_probe::span("run_ssa_passes#setup_ipa_no_write");
         if level >= 2 && crate::facts::any_func_has_loop(module.source()) {
             crate::ipa::no_write_functions(module.source())
+                .into_iter()
+                .collect()
         } else {
-            std::collections::HashSet::new()
+            Default::default()
         }
     };
     let prog = module.source_mut();
@@ -1169,7 +1930,6 @@ fn run_ssa_passes(
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         ON.get_or_init(|| std::env::var_os("DCC_SSA_SHAPE").is_some())
     };
-    let mut memdbg_idx = 0usize;
     // 诊断窗口：`DCC_SSA_ONLY_FN=<name>` 只让同名函数进 SSA 管线，其余保持 AST 原形。
     // 用途：把「单函数的病理」（实测 `updateAccumulator` 一次 SSA 往返吃 938 MB / 22.8 s）
     // 与整文件的固定成本（AST pass + 后端）分开，一次实验从分钟级降到十秒级。
@@ -1214,658 +1974,56 @@ fn run_ssa_passes(
             compute_rt_cone(prog, &rt_names)
         }
     };
-    let mut modified = false;
-    for decl in &mut prog.decls {
-        if let Decl::Func(f) = decl {
-            // Prototypes have no body and need no SSA round-trip.  Skipping
-            // them early removes thousands of no-op gate/build spans per TU.
-            if f.body.is_none() {
-                continue;
-            }
-            let fkey = f.name.name.to_string();
-            // 含循环的函数**从本轮起进入** SSA 管线。旧实现在此 `continue`, 理由是
-            // 「rebuild_cycle 对循环 CFG 的重建尚不完全正确」; 逐层查下去, 真正缺的是
-            // 四个上游不变式, 本轮已逐项修完并有测试兜底:
-            //   * `insert_loop_phis` 只从 header 收集使用且不改写体内引用 ⇒ 循环携带值
-            //     在 IR 里根本没经过 phi (SCCP 因此能把 `s=0` 直传进循环体);
-            //   * `bb.preds`/`succs` 缓存改过 terminator 后不刷新 ⇒ `find_loop_body_multi`
-            //     沿旧边循环体算错;
-            //   * 构建器把 `for.cond` 的入口 Branch 改写成 `Jump` ⇒ 零次迭代的 `for`
-            //     多跑一圈 (`nest(0)` 由 0 变 1);
-            //   * 调度/值编号/投机上提只看 SSA 依赖, 而重建按**基名塌缩**成可变量 ⇒
-            //     同基名的读写序就是语义。
-            // 证据: `tests/fixtures/opt/ssa_loop_shapes.c` 与 326 个夹具的 -O0≡-O2≡-O3
-            // 扫描在解锁下与不解锁持平, 零额外失效。
-            // 非结构化控制流（goto / label / computed goto）的判据：决定 SSA 通道
-            // **怎么落地**，不再决定准入（见 `ssa::structure::has_unstructured_flow`）。
-            // 它在准入判据之前算：`func_has_unsafe_ssa_pattern` 里「static const 局部」
-            // 那一条只对**会重建**的通道成立（重建会丢掉 `is_static`），analysis-only
-            // 不重建、不产代码，所以那里要放行（见该函数内的注释）。
-            let mut unstructured = {
-                let _s = crate::pass_probe::span("run_ssa_passes#gate_unstructured");
-                f.body
-                    .as_ref()
-                    .is_some_and(crate::ssa::structure::has_unstructured_flow)
-            };
-            // Skip functions with unsafe SSA patterns
-            let unsafe_pattern = {
-                let _s = crate::pass_probe::span("run_ssa_passes#gate_unsafe_pattern");
-                func_has_unsafe_ssa_pattern(f, unstructured)
-            };
-            if unsafe_pattern {
-                opt_skip_trace(f, "unsafe-ssa-pattern");
-                continue;
-            }
-            // returns_twice 影响域 (含 setjmp 的函数及其调用链): 二次返回会让 SSA 在
-            // 调用点两侧做的移动/寄存器提升 / 实参槽位重叠破坏栈态 —— 整函数退出 SSA
-            // 往返, 退回与 -O1 同口径的 AST 路径 (经验证 -O0/-O1 完全正确)。
-            if rt_cone.contains(f.name.name.as_str()) {
-                if std::env::var("DCC_SSA_BAIL").is_ok() {
-                    eprintln!("dcc: SSA bail: returns_twice cone ({})", f.name.name);
-                }
-                opt_skip_trace(f, "returns-twice-cone");
-                continue;
-            }
-            if let Some(only) = &ssa_only {
-                if &f.name.name != only {
-                    continue;
-                }
-            }
-            if let Some(set) = &ssa_only_list {
-                if !set.contains(f.name.name.as_str()) {
-                    continue;
-                }
-            }
-            // 诊断窗口 `DCC_SSA_SHAPE=1`：逐函数打 AST 规模读数（语句上界 / 最大
-            // switch 臂数 / 臂数总和）。阈值是拿这份读数在真实语料上定的
-            // （`sqlite3.c`、`lua`、gcc-torture），改阈值前先重跑它，别凭感觉调。
-            if *shape_probe {
-                if let Some(body) = &f.body {
-                    let sh = crate::ssa::structure::ssa_shape(body);
-                    eprintln!(
-                        "dcc: ssa-shape {} stmts={} max_arms={} arms_total={}",
-                        f.name.name, sh.statements, sh.max_switch_arms, sh.switch_arms_total
-                    );
-                }
-            }
-            // SSA 往返的规模准入（`ssa::structure::{MAX_SSA_STATEMENTS,
-            // MAX_IFCHAIN_ARMS, ssa_admission_reject}`）。放在 `lower_switches_in_func`
-            // **之前**：降级本身就把 switch 展开成一层深 if-chain，先降级再拒收等于
-            // 白付代价（十万臂的输入在降级那一步就会把 AST 撑成十万层）。
-            // 判据只看 AST 形态 ⇒ 与档位无关，-O2/-O3 的「进不进」答案必须一致。
-            let shape_reject = {
-                let _s = crate::pass_probe::span("run_ssa_passes#gate_shape_budget");
-                crate::ssa::structure::ssa_admission_reject(f)
-            };
-            if let Some(why) = shape_reject {
-                if std::env::var("DCC_SSA_BAIL").is_ok() {
-                    let shape = f
-                        .body
-                        .as_ref()
-                        .map(crate::ssa::structure::ssa_shape)
-                        .unwrap_or(crate::ssa::structure::SsaShape {
-                            statements: 0,
-                            max_switch_arms: 0,
-                            switch_arms_total: 0,
-                        });
-                    eprintln!(
-                        "dcc: SSA bail: {why} ({}, stmts={}, max_arms={}, arms_total={})",
-                        f.name.name,
-                        shape.statements,
-                        shape.max_switch_arms,
-                        shape.switch_arms_total
-                    );
-                }
-                opt_skip_trace(f, "ssa-shape-budget");
-                continue;
-            }
-            // Skip functions that access volatile objects. 除了 volatile 全局,
-            // **volatile 局部/参数**同样要跳过: SSA pass 会在它们上面做常量传播与
-            // 值复用, 把第二次读换成前一次的求值结果 (volatile 要求每次读都真的访存),
-            // 且 int128 一类的宽值在 SSA 往返后会被拼错 (`s128 = u128` 这条
-            // 128 位搬运实测在 -O2 变成 high+high, 结果整个量级错掉)。
-            let refs_volatile = {
-                let _s = crate::pass_probe::span("run_ssa_passes#gate_volatile");
-                func_refs_volatile(f, &volatile_globals)
-            };
-            if refs_volatile {
-                opt_skip_trace(f, "volatile-access");
-                continue;
-            }
-            // 稠密 switch 换跳表分派，**只对非结构化函数做**。
-            // 理由在 `ssa::structure` 的头注释里：结构化函数的 switch 要走
-            // `lower_switches_in_func` 降级成 if 链交给 SSA 重建，那个通道重建不了
-            // 合成的 label/goto/静态局部表；非结构化函数不重建，AST 改成什么样就
-            // 发什么样，用的就是 Lua 解释器每天在走的 `&&label` + `goto *` 通路。
-            // 开关 `DCC_SWITCHTABLE` **默认开**（与 `ssa::structure::jumptable_enabled()` 同一
-            // 事实：默认值已由 15 轮配对实测定为开，
-            // median(r)=0.7245、95%CI [0.713,0.755]、15/15 轮同向）；`DCC_SWITCHTABLE=0` 仍是
-            // 那条归因用的反向闸：实测单是布局就能让 SQLite 动 10%，链/表两臂必须
-            // 能在同一二进制里交替配对。
-            // PIC 下不能上表：表项是 `.quad 标号` 的**绝对** 64 位地址（
-            // `R_X86_64_64`）。EFI stub 用 `-fPIC` 编，它禁止任何绝对重定位
-            // （`libstub/Makefile` 的 STUBCPY 发现 vsprintf.o 的 `.data` 表就
-            // 直接报 “absolute symbol references not allowed in the EFI stub”）；
-            // PIC 的语义也不允许把地址固定在表里。退回比较链分派。
-            // 非 PIC（内核主体 `-fno-PIE`）不变，跳表照旧。
-            let jumptable_changed = {
-                let _s = crate::pass_probe::span("run_ssa_passes#gate_jumptable");
-                unstructured && !pic && crate::ssa::lower_switches_to_jumptable_in_func(f)
-            };
-            if jumptable_changed && std::env::var("DCC_SWITCHTABLE_DUMP").is_ok() {
-                eprintln!("dcc: switch 跳表已降级：{}", f.name.name);
-            }
-            // 先将 switch 降级为 if-chain, 使含 switch 的函数也能 SSA 化
-            let lowered = {
-                let _s = crate::pass_probe::span("run_ssa_passes#gate_switch_lower");
-                crate::ssa::lower_switches_in_func(f)
-            };
-            // 降级改写了本函数 ⇒ 只把这一个函数标脏（`escaped_names` 等按需重算）。
-            if (jumptable_changed || lowered) && facts_on {
-                facts.mark_dirty(&fkey);
-            }
-            // regalloc 决策（重建前）的地址逃逸读 `FuncFacts.escaped_names`。
-            // `DCC_FACTS_OFF=1` 时给 `None`，由 regalloc 现场计算（旧路径）。
-            let escaped_names = if facts_on {
-                let _s = crate::pass_probe::span("run_ssa_passes#fact_escaped");
-                Some(facts.get(&fkey, f).escaped_names.clone())
-            } else {
-                None
-            };
-            let memdbg_t0 = memdbg.then(std::time::Instant::now);
-            let mut memdbg_ir = (0usize, 0usize);
-            let mut memdbg_marks: Vec<(&'static str, u64)> = Vec::new();
-            // 逐段进入/离开的现场。`memdbg` 只在函数**结束**时打一行；某个阶段自己把
-            // 进程撑死（栈溢出 / OOM）时那一行永远打不出来，现场就只剩 `stack overflow`
-            // 或 E1137 一句。这三条 enter 让「死在 build 还是死在 passes」当场可读。
-            if memdbg {
-                eprintln!("dcc: memdbg #{} {} enter", f.name.name, memdbg_idx + 1);
-            }
-            let built = {
-                // 子阶段计时：`DCC_PASS_STATS=1` 时打印 `run_ssa_passes#build`。
-                let _s = crate::pass_probe::span("run_ssa_passes#build");
-                if unstructured {
-                    // 非结构化通道：不因「急切求值」退避（那条危害只存在于重建后的产物上）。
-                    crate::ssa::build_from_func_analysis(f)
-                } else {
-                    crate::ssa::build_from_func(f)
-                }
-            };
-            if memdbg {
-                eprintln!(
-                    "dcc: memdbg #{} {} built rss={}KB dt={}ms",
-                    f.name.name,
-                    memdbg_idx + 1,
-                    memdbg_rss_kb(),
-                    memdbg_t0.map(|t| t.elapsed().as_millis()).unwrap_or(0)
-                );
-            }
-            if let Some(mut ssa) = built {
-                // 非结构化函数里「CFG 可约」的那一族也走完整 SSA 往返（开关
-                // `DCC_SSA_UNSTRUCT`，默认开）。
-                //
-                // 判据与重建器同源，两条都会让重建沉默地出错，所以只认它们的反面：
-                //   * `has_multi_exit_cycle` —— 循环体与续体共享，结构化 AST 表达不了
-                //     （结构化通道本来就因此整函数退出）。`Dispatch`（`goto *expr`）
-                //     不再是退出理由：非结构化通道用 `force_flat` 线性直译，终结符
-                //     把目标表达式原样发回 `goto *expr`；结构化重建仍拒绝它。
-                //
-                // 为什么必须换一份 IR：上面那次是按 `analysis_only` 建的，它放松了
-                // 「短路右操作数带副作用」与「三元两侧都执行」两条拒收判据（见
-                // `Builder::analysis_only`）—— 那份 IR 若直接重建，被保护的求值会
-                // 提前发生。所以这里用严格通道重建一次；它拒收（`None`）就退回分析
-                // 通道的结果，行为与旧路径逐字相同。
-                // L3 dispatch-aware：含 `Dispatch` 的函数走严格通道 + 结构化重建。
-                // `has_multi_exit_cycle` 是结构化重建的约束，但派发环的多出口由
-                // `Dispatch` 的多路分支承载（重建器新增派发臂），不再是退出理由。
-                let has_dispatch_ir = ssa
-                    .blocks
-                    .values()
-                    .any(|b| matches!(b.term, crate::ssa::ir::Terminator::Dispatch { .. }));
-                let dispatch_struct =
-                    crate::ssa::structure::dispatch_struct_rebuild_enabled() && has_dispatch_ir;
-                // 严格派发的 IR 规模质量门：重建后的临时槽/条件 CFG 在超大派发函数上
-                // 仍会把静态码和动态 Ir 撑高（`sqlite3VdbeExec` analysis IR 实测 2417 块，
-                // 严格重建静态 13 984 vs 基线 11 571、`main` Ir 38.82 B vs 37.04 B）。
-                // 越过预算就保持 analysis-only；等全局寄存器分配/条件重建把严格路径
-                // 做到不慢于基线后再抬阈值。默认关时这条不参与产物。
-                let dispatch_budget = dispatch_strict_ir_block_budget();
-                let dispatch_budget_ok = !dispatch_struct || ssa.blocks.len() <= dispatch_budget;
-                if dispatch_struct
-                    && !dispatch_budget_ok
-                    && std::env::var_os("DCC_SSA_STRUCT_PROBE").is_some()
-                {
-                    eprintln!(
-                        "dcc: ssa-struct fn={} family=dispatch-skip-budget blocks={} limit={}",
-                        f.name.name,
-                        ssa.blocks.len(),
-                        dispatch_budget
-                    );
-                }
-                if unstructured
-                    && crate::ssa::structure::unstructured_rebuild_enabled()
-                    && crate::ssa::structure::unstructured_rebuild_only_allows(&f.name.name)
-                    && dispatch_budget_ok
-                    && (dispatch_struct || !crate::ssa::has_multi_exit_cycle(&ssa))
-                {
-                    if let Some(mut strict) = crate::ssa::build_from_func(f) {
-                        // 预筛读的是 analysis IR；严格通道可能因拒收而改变形状，
-                        // 所以两条门禁在真正要重建的 IR 上再确认一次。
-                        if dispatch_struct || !crate::ssa::has_multi_exit_cycle(&strict) {
-                            if dispatch_struct {
-                                // 派发感知重建：不设 force_flat，交给重建器的
-                                // `rebuild_dispatch_linear` 按 Dispatch 目标逐边安排
-                                // phi 拷贝并做落入布局。
-                                strict.force_flat = false;
-                                if std::env::var_os("DCC_SSA_STRUCT_PROBE").is_some() {
-                                    eprintln!(
-                                        "dcc: ssa-struct fn={} family=dispatch-struct blocks={}",
-                                        f.name.name,
-                                        strict.blocks.len()
-                                    );
-                                }
-                            } else {
-                                // 这类函数的块与边是 `goto` 拼出来的：结构化重建要把标签块
-                                // 压回 while/if 树，而「标签块同时是汇合点、前驱里有一条
-                                // `return` 边」的形状会丢块体（实测 `sqlite3Malloc` 的
-                                // `sqlite3_mutex_leave` 消失 ⇒ 死锁）。改走已验证的线性
-                                // CFG 直译：块序、标签与内边拷贝逐块机械展开。
-                                strict.force_flat = true;
-                                if std::env::var_os("DCC_SSA_STRUCT_PROBE").is_some() {
-                                    eprintln!(
-                                        "dcc: ssa-struct fn={} family=rebuildable-promoted-flat blocks={}",
-                                        f.name.name,
-                                        strict.blocks.len()
-                                    );
-                                }
-                            }
-                            ssa = strict;
-                            unstructured = false;
-                        }
-                    }
-                }
-                // CFG 规模闸门（精确读数，AST 那条预算只是上界估计）。超过它：
-                // 结构化重建本来就已改走线性 CFG 直译，而 passes 的代价随块数
-                // 超线性（实测 4005 块 = 82 s、16k 块 = E1137 OOM）⇒ 整函数退回
-                // AST（correct-by-bail）。必须放在 passes **之前**：那一阶段正是
-                // 会 OOM/挂死的阶段，跑完再拒收等于没拒。
-                //
-                // 注意 `analysis_only`（非结构化）通道不走这里：它只算活性/家，
-                // 不跑 passes、不重建，代价与块数是线性的（16k 块实测可接受）。
-                if !unstructured
-                    && !dispatch_struct
-                    && ssa.blocks.len() > crate::ssa::structure::MAX_SSA_BLOCKS
-                {
-                    if std::env::var("DCC_SSA_BAIL").is_ok() {
-                        eprintln!(
-                            "dcc: SSA bail: CFG 块数超预算 ({}, blocks={} > {})",
-                            f.name.name,
-                            ssa.blocks.len(),
-                            crate::ssa::structure::MAX_SSA_BLOCKS
-                        );
-                    }
-                    opt_skip_trace(f, "ssa-block-budget");
-                    continue;
-                }
-                // 诊断窗口：`DCC_SSA_IR_PRE=1` 打印**进 pass 之前**的 IR（`DCC_SSA_IR_DUMP`
-                // 打的是过完 pass 的）。区别这两份才能分清「构建器造错了」与「某个 pass
-                // 改错了」——`DCC_SSA_UNSTRUCT` 这条通道上的重建错误以前只能二选一地猜。
-                if std::env::var_os("DCC_SSA_IR_PRE").is_some() {
-                    let want = std::env::var("DCC_SSA_IR_PRE_FN").ok();
-                    if want.as_deref().map(|w| f.name.name == w).unwrap_or(true) {
-                        eprintln!(
-                            "==== [SSA IR PRE] {} ====\n{}",
-                            f.name.name,
-                            crate::ssa::dump_function(&ssa)
-                        );
-                    }
-                }
-                if memdbg {
-                    memdbg_ir = (
-                        ssa.blocks.len(),
-                        ssa.blocks
-                            .values()
-                            .map(|b| b.insts.len() + b.phis.len())
-                            .sum(),
-                    );
-                    memdbg_marks.push(("built", memdbg_rss_kb()));
-                }
-                // TU 级 FENV_ACCESS 事实随 IR 下去: GVN 等值编号 pass 靠它判定
-                // 「浮点运算不得复用」(舍入模式可在运行期被 fesetround 改掉)。
-                ssa.fenv_access = prog.fenv_access;
-                // analysis-only 通道：含 goto/label/computed goto 的函数**不重建**。
-                //
-                // 它要的只是两件事实：哪些局部其实一直活在一个号上（活性/干涉），
-                // 以及它们的家该是哪个号。这两件事在 IR 上算得准，而「把不可约 CFG
-                // 重新结构化成一棵 while/if 树」是重建器做不到的（`rebuild_cycle` 按
-                // 循环头展开路径，要求 CFG 可约）。旧口径是整函数连准入都拒掉，于是
-                // 解释器主循环里的 `base/pc/cl/k` 连候选都不是。
-                //
-                // 分配结果直接写回**原封不动的 AST** 声明（`VarDecl::home`），所以这条
-                // 路径上没有 phi 物化、没有表达式内联、没有块序重排 —— 产物只在
-                // 「某个局部从栈槽变成了 callee-saved 号」这一件事上变化。
-                if unstructured {
-                    // 普查窗口 `DCC_SSA_STRUCT_PROBE=1`：把**仍留在 analysis-only** 的
-                    // 非结构化函数分成三族。`rebuildable` 一族说明它本可走
-                    // `DCC_SSA_UNSTRUCT` 通道却被挡下（开关关闭，或严格构建拒收）：
-                    //   * `Dispatch`（`goto *expr`）—— 重建只能表达常量标号，无法枚举边；
-                    //   * `has_multi_exit_cycle` —— 循环体与续体共享，结构化重建表达不了；
-                    //   * 其余 —— CFG 可约，走 `force_flat` 的线性直译即可重建。
-                    // 只写 stderr，不进任何判据，也不影响产物。
-                    if std::env::var_os("DCC_SSA_STRUCT_PROBE").is_some() {
-                        let has_dispatch = ssa
-                            .blocks
-                            .values()
-                            .any(|b| matches!(b.term, crate::ssa::ir::Terminator::Dispatch { .. }));
-                        let multi_exit = !has_dispatch && crate::ssa::has_multi_exit_cycle(&ssa);
-                        let insts: usize = ssa
-                            .blocks
-                            .values()
-                            .map(|b| b.insts.len() + b.phis.len())
-                            .sum();
-                        let family = if has_dispatch {
-                            "dispatch"
-                        } else if multi_exit {
-                            "multi-exit-cycle"
-                        } else {
-                            "rebuildable"
-                        };
-                        eprintln!(
-                            "dcc: ssa-struct fn={} family={} blocks={} insts={}",
-                            f.name.name,
-                            family,
-                            ssa.blocks.len(),
-                            insts
-                        );
-                    }
-                    // 只有「后端认寄存器家」的目标才跑分配。非 x86_64 后端的变量模型
-                    // 只有栈（`codegen::shared::homes::home_support`），给出 `Reg` 家会被
-                    // 发射前的 `check_program_homes` 判成 E1130 硬错误 —— 实测
-                    // `dcc --target aarch64-linux-gnu -O2` 对任何一个拿到家的函数都编不过。
-                    if register_homes && !opt_skipped("ssa_regalloc") {
-                        // 诊断：analysis-only 通道的决策 + 交付（不重建、只改家）。
-                        let _s = crate::pass_probe::span("run_ssa_passes#regalloc_analysis_only");
-                        let ctx = crate::ssa::regalloc::Ctx {
-                            debug_info,
-                            taken_regs: taken_regs.clone(),
-                            unstructured: true,
-                            home_params: home_param_names(f, home_params_on),
-                            escaped_names: escaped_names.clone(),
-                            opt_level: level,
-                        };
-                        let plan = {
-                            let _s = crate::pass_probe::span("run_ssa_passes#plan_only");
-                            f.body.as_ref().map(|orig| {
-                                crate::ssa::regalloc::plan_and_split(&mut ssa, orig, &ctx)
-                            })
-                        };
-                        if let (Some(mut plan), Some(body)) = (plan, f.body.as_mut()) {
-                            let ps = f.params.as_mut_slice();
-                            let _s = crate::pass_probe::span("run_ssa_passes#deliver_only");
-                            crate::ssa::regalloc::deliver(&ssa, &mut plan, body, ps);
-                            modified = true;
-                            // 本函数的 AST 被改写 ⇒ 只把本函数标脏。
-                            if facts_on {
-                                facts.mark_dirty(&fkey);
-                            }
-                        }
-                    }
-                    if let Some(t0) = memdbg_t0 {
-                        memdbg_idx += 1;
-                        eprintln!(
-                            "dcc: memdbg #{memdbg_idx} {} ir={}b/{}i analysis-only dt={}ms",
-                            f.name.name,
-                            ssa.blocks.len(),
-                            ssa.blocks
-                                .values()
-                                .map(|b| b.insts.len() + b.phis.len())
-                                .sum::<usize>(),
-                            t0.elapsed().as_millis()
-                        );
-                    }
-                    continue;
-                }
-                {
-                    let _s = crate::pass_probe::span("run_ssa_passes#inner_passes");
-                    crate::ssa::passes::run_with_opts_and_return_ranges(
-                        &mut ssa,
-                        level,
-                        strict_aliasing,
-                        &return_ranges,
-                        &no_write_calls,
-                    );
-                }
-                if memdbg {
-                    eprintln!(
-                        "dcc: memdbg #{} {} passes rss={}KB dt={}ms",
-                        f.name.name,
-                        memdbg_idx + 1,
-                        memdbg_rss_kb(),
-                        memdbg_t0.map(|t| t.elapsed().as_millis()).unwrap_or(0)
-                    );
-                }
-                if memdbg {
-                    memdbg_marks.push(("post-passes", memdbg_rss_kb()));
-                }
-                // 诊断窗口：`DCC_SSA_IR_DUMP=1` 打印过完 SSA 管线的 IR 与重建后的 AST。
-                // 为什么必须有：这两样之间发生的事（内联、类型还原、基名塌缩）在产物上
-                // 常常只剩一个错值或一个丢掉的限定符，没窗口就只能猜。只在报障时打开，
-                // 不进任何判据。
-                if std::env::var("DCC_SSA_IR_DUMP").is_ok() {
-                    let want = std::env::var("DCC_SSA_IR_DUMP_FN").ok();
-                    if want.as_deref().map(|w| f.name.name == w).unwrap_or(true) {
-                        eprintln!(
-                            "==== [SSA IR] {} ====\n{}",
-                            f.name.name,
-                            crate::ssa::dump_function(&ssa)
-                        );
-                    }
-                }
-                // 注：这里曾有一个 `stabilize_addr_def_use` 事后把被落到后面的地址生产者
-                // 往前搬的补丁。它的根因（`ssa::passes::collect_uses` 对 `IndexAddr`/`MemberAddr`/`Invoke`
-                // 盲视，导致调度/投机在块内造出 use-before-def）已在那一份依赖判据里穷举修掉，
-                // 所以上面那个搬动不再需要（实测：去掉它之后 lvalue_addr_rows 夹具仍逐档与 gcc 一致）。
-                // 循环的续体与外层构造共享时，结构化重建表达不了（判据与实测两端失败见
-                // `has_multi_exit_cycle`）⇒ 整函数退出 SSA 往返，f 保持 AST 原形。
-                let multi_exit = {
-                    let _s = crate::pass_probe::span("run_ssa_passes#multi_exit_check");
-                    // L3 dispatch-aware：派发环的多出口由重建器的 Dispatch 多路分支承载。
-                    !dispatch_struct && crate::ssa::has_multi_exit_cycle(&ssa)
-                };
-                if multi_exit {
-                    if std::env::var("DCC_SSA_BAIL").is_ok() {
-                        eprintln!("dcc: SSA bail: 共享续体的循环 ({})", f.name.name);
-                    }
-                    continue;
-                }
-                // **决策在重建之前**。`plan_and_split` 只看 IR 与重建前的体，
-                // 并把版本分裂表写进 `ssa.local_splits` —— 重建必须看得见它，才能给不同
-                // 版本生成各自的局部。只有 x86_64 后端读这张表，其他后端产物不受影响。
-                let regalloc_plan = if !register_homes || opt_skipped("ssa_regalloc") {
-                    None
-                } else {
-                    let ctx = crate::ssa::regalloc::Ctx {
-                        debug_info,
-                        taken_regs: taken_regs.clone(),
-                        unstructured: false,
-                        home_params: home_param_names(f, home_params_on),
-                        escaped_names: escaped_names.clone(),
-                        opt_level: level,
-                    };
-                    let _s = crate::pass_probe::span("run_ssa_passes#regalloc_plan");
-                    f.body
-                        .as_ref()
-                        .map(|orig| crate::ssa::regalloc::plan_and_split(&mut ssa, orig, &ctx))
-                };
-                if memdbg {
-                    memdbg_marks.push(("post-regalloc-plan", memdbg_rss_kb()));
-                }
-                // 原形是作废路径的退路：重建失败时把它原样放回，所以这里**借**而不是克隆
-                // （克隆会把整棵 AST 再抄一份，正是要避免的那种开销）。
-                let cond_trace = ssa.cond_retry && std::env::var_os("DCC_COND_TRACE").is_some();
-                let max_grow_pct = std::env::var("DCC_COND_MAX_GROW_PCT")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok());
-                let need_node_count = cond_trace || max_grow_pct.is_some();
-                let orig_nodes = if need_node_count {
-                    f.body
-                        .as_ref()
-                        .map(|b| b.items.iter().map(item_node_count).sum::<usize>())
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-                let orig_body = f.body.take();
-                let rebuilt = {
-                    let _s = crate::pass_probe::span("run_ssa_passes#rebuild");
-                    crate::ssa::rebuild_block(&ssa)
-                };
-                let (dump_on, dump_fn) = rebuild_dump_cfg();
-                if *dump_on && dump_fn.as_deref().map(|w| f.name.name == w).unwrap_or(true) {
-                    eprintln!("==== [SSA REBUILD] {} ====\n{:#?}", f.name.name, rebuilt);
-                }
-                if std::env::var("DCC_DUPARG_DUMP").is_ok() {
-                    dbg_dup_call_args(&f.name.name, &rebuilt);
-                }
-                if memdbg {
-                    memdbg_marks.push(("rebuilt", memdbg_rss_kb()));
-                }
-                let rebuilt_nodes = if need_node_count {
-                    rebuilt.items.iter().map(item_node_count).sum::<usize>()
-                } else {
-                    0
-                };
-                if cond_trace {
-                    eprintln!(
-                        "dcc: cond-retry fn={} orig_nodes={} rebuilt_nodes={}",
-                        f.name.name, orig_nodes, rebuilt_nodes
-                    );
-                }
-                let cond_reject = ssa.cond_retry
-                    && orig_nodes > 0
-                    && max_grow_pct.is_some_and(|pct| {
-                        rebuilt_nodes > orig_nodes.saturating_mul(100 + pct) / 100 + 32
-                    });
-                if crate::ssa::rebuild_over_budget() || cond_reject {
-                    // 路径展开超预算 ⇒ 本次重建作废，函数保持 SSA 往返之前的 AST 原形
-                    // （correct-by-bail，与 `has_multi_exit_cycle` 的退路同一处置）。
-                    if std::env::var("DCC_SSA_BAIL").is_ok() {
-                        eprintln!(
-                            "dcc: SSA bail: 重建展开超预算 ({}, steps={}, 单头 peak={})",
-                            f.name.name,
-                            crate::ssa::rebuild_steps(),
-                            crate::ssa::rebuild_expansion_peak()
-                        );
-                    }
-                    f.body = orig_body;
-                } else if crate::ssa::rebuild_broke_lazy_guard() {
-                    // `&&` / `||` 的右操作数没能整体内联 ⇒ 那个值会作为一条独立语句发在
-                    // 带守卫的分支之前, 被守卫保护的那次求值因此提前发生 (读未初始化的值、
-                    // 或直接打空)。SSA 通道不为短路求值造块, 重建之后没有任何地方还能把它
-                    // 搬回去 ⇒ 整函数退出 SSA 往返 (correct-by-bail，判据真源见
-                    // `crate::ssa::inline_temps::lazy_operand_landed`)。
-                    if std::env::var("DCC_SSA_BAIL").is_ok() {
-                        eprintln!("dcc: SSA bail: 短路右操作数被落到守卫之外 ({})", f.name.name);
-                    }
-                    f.body = orig_body;
-                } else {
-                    f.body = Some(rebuilt);
-                    if let (Some(mut plan), Some(body)) = (regalloc_plan, f.body.as_mut()) {
-                        // 交付（重建之后）：先校验后置事实（拿的就是重建后的体），再把位置表写进 AST。
-                        // 决策阶段已经用完重建前的体，这里不再需要它。
-                        let _s = crate::pass_probe::span("run_ssa_passes#deliver");
-                        // **交付前的最终形态复核**：号是按 IR 发的，而重建会把临时量
-                        // 内联进使用点（把一次「读变量」推迟到别的局部之后）⇒ 重建后
-                        // 的 AST 上两个局部可能真的同时活着，而号已经共用。撞号时把
-                        // 更冷的那个退回栈槽（撤掉它的家）—— 少绑一个只是少一点收益，
-                        // 撞号则是静默错值。口径见 `docs/architecture/p12-physreg-spill-design.md` §5。
-                        let _s = crate::pass_probe::span("run_ssa_passes#ast_live_recheck");
-                        crate::ssa::regalloc::revoke_ast_live_conflicts(&mut ssa, &mut plan, body);
-                        crate::ssa::regalloc::deliver(
-                            &ssa,
-                            &mut plan,
-                            body,
-                            f.params.as_mut_slice(),
-                        );
-                    }
-                    if memdbg {
-                        memdbg_marks.push(("post-deliver", memdbg_rss_kb()));
-                    }
-                    modified = true;
-                    // 重建改写了本函数的 AST ⇒ 只把本函数标脏。
-                    if facts_on {
-                        facts.mark_dirty(&fkey);
-                    }
-                }
-            } else {
-                // P0 的保守半边：严格通道因短路/三元 bail 的函数不重建（保留 AST
-                // 布局与码尺寸），但仍用 analysis-only IR 跑一次寄存器分配，把家写回
-                // 原封不动的 AST。这是「22.2% frame traffic 来自根本不进 SSA 的函数」
-                // 里最安全的一段收益：没有 phi 物化、没有路径展开、没有产物形状变化，
-                // 只有局部从栈槽变成 callee-saved 号。
-                //
-                // 只对**能建出 analysis IR** 的函数生效；其他 bail（聚合赋值、无法
-                // 降级的表达式）在 analysis 通道同样失败，行为与旧路径逐字相同。
-                let mut delivered = false;
-                if register_homes && !opt_skipped("ssa_regalloc") && cond_home_fallback_enabled() {
-                    if let Some(mut ssa) = crate::ssa::build_from_func_analysis(f) {
-                        // 结构化函数的数据流与 rebuild 无关，这里只借它的活性/干涉；
-                        // `unstructured: true` 让分配器按「不重建、只改家」的准入走。
-                        let ctx = crate::ssa::regalloc::Ctx {
-                            debug_info,
-                            taken_regs: taken_regs.clone(),
-                            unstructured: true,
-                            home_params: home_param_names(f, home_params_on),
-                            escaped_names: escaped_names.clone(),
-                            opt_level: level,
-                        };
-                        let plan = {
-                            let _s = crate::pass_probe::span("run_ssa_passes#plan_only_cond_home");
-                            f.body.as_ref().map(|orig| {
-                                crate::ssa::regalloc::plan_and_split(&mut ssa, orig, &ctx)
-                            })
-                        };
-                        if let (Some(mut plan), Some(body)) = (plan, f.body.as_mut()) {
-                            let ps = f.params.as_mut_slice();
-                            let _s = crate::pass_probe::span("run_ssa_passes#deliver_cond_home");
-                            crate::ssa::regalloc::deliver(&ssa, &mut plan, body, ps);
-                            modified = true;
-                            delivered = true;
-                            if facts_on {
-                                facts.mark_dirty(&fkey);
-                            }
-                        }
-                    }
-                }
-                if !delivered {
-                    opt_skip_trace(f, "ssa-build-none");
-                }
-            }
-            // 残留的稠密 `Stmt::Switch` 由 `lower_switch_tables` 模块 pass 统一
-            // 改写成跳表（在 run_ssa_passes 之后运行，覆盖 include 重建/退避/跳门）。
-            // 本函数的 SSA `Function` 已随上面的 `if let` 块结束而释放，此刻的 RSS 才是
-            // 「留给下一个函数的存量」——单调上涨就是留存，个别尖峰就是单函数 IR 爆炸。
-            if let Some(t0) = memdbg_t0 {
-                memdbg_idx += 1;
-                let marks = memdbg_marks
-                    .iter()
-                    .map(|(l, r)| format!("{l}={r}KB"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                eprintln!(
-                    "dcc: memdbg #{memdbg_idx} {} ir={}b/{}i steps={} exp={} {marks} kept={}KB dt={}ms",
-                    f.name.name,
-                    memdbg_ir.0,
-                    memdbg_ir.1,
-                    crate::ssa::rebuild_steps(),
-                    crate::ssa::rebuild_expansion_peak(),
-                    memdbg_rss_kb(),
-                    t0.elapsed().as_millis()
-                );
-            }
+    let facts_snapshot = if facts_on {
+        Some(std::sync::Arc::new(facts.clone()))
+    } else {
+        None
+    };
+    let modified = std::sync::atomic::AtomicBool::new(false);
+    let dirty_keys: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let memdbg_idx = std::sync::atomic::AtomicUsize::new(0);
+    let fenv_access = prog.fenv_access;
+    // memdbg / shape probe / SSA_ONLY_* 是诊断窗口，强制串行以保持逐函数输出顺序。
+    let workers = if memdbg || *shape_probe || ssa_only.is_some() || ssa_only_list.is_some() {
+        1
+    } else {
+        crate::optimize::par::opt_workers(prog.decls.len())
+    };
+    crate::optimize::par::par_for_decls_with(prog.decls.as_mut_slice(), workers, |decl| {
+        let Decl::Func(f) = decl else { return };
+        let outcome = run_ssa_pass_on_func(
+            f,
+            level,
+            strict_aliasing,
+            debug_info,
+            pic,
+            register_homes,
+            home_params_on,
+            facts_on,
+            memdbg,
+            *shape_probe,
+            ssa_only.as_ref(),
+            ssa_only_list.as_ref(),
+            &return_ranges,
+            &no_write_calls,
+            &volatile_globals,
+            &taken_regs,
+            &rt_cone,
+            facts_snapshot.as_ref(),
+            fenv_access,
+            &memdbg_idx,
+        );
+        if outcome.modified {
+            modified.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        if outcome.dirty {
+            dirty_keys.lock().unwrap().push(f.name.name.to_string());
+        }
+    });
+    for key in dirty_keys.into_inner().expect("dirty_keys poisoned") {
+        facts.mark_dirty(&key);
     }
-    let _ = modified;
+    let _ = modified.load(std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `DCC_MEMDBG` 的读数来源：本进程当前常驻集（KB）。
@@ -2629,6 +2787,29 @@ fn compute_rt_cone(
 /// 种子 = `FuncFacts.callees` 里出现 returns_twice 名字的函数；反向传播沿同一张
 /// 调用图。只处理顶层函数（嵌套函数不单独进 SSA 管线）。与 [`compute_rt_cone`]
 /// 同口径：`func_direct_callees` 就是 `FuncFacts.callees` 的真源。
+/// `run_ssa_passes` 的 returns_twice 影响域（供 MIR 侧重建同一准入集合）。
+pub(crate) fn ssa_rt_cone_for(
+    prog: &Program,
+    facts: Option<&crate::facts::ModuleFacts>,
+) -> std::collections::HashSet<String> {
+    let mut rt_names: std::collections::HashSet<String> = KNOWN_RETURNS_TWICE
+        .iter()
+        .map(|n| (*n).to_string())
+        .collect();
+    for d in &prog.decls {
+        if let Decl::Func(f) = d {
+            if f.returns_twice {
+                rt_names.insert(f.name.name.to_string());
+            }
+        }
+    }
+    if let Some(facts) = facts {
+        compute_rt_cone_from_facts(facts, &rt_names)
+    } else {
+        compute_rt_cone(prog, &rt_names)
+    }
+}
+
 fn compute_rt_cone_from_facts(
     facts: &crate::facts::ModuleFacts,
     rt_names: &std::collections::HashSet<String>,
@@ -2667,7 +2848,7 @@ fn compute_rt_cone_from_facts(
 ///
 /// 取址/解引用/索引已由 SSA 指令集 (AddrOf/Load/Store/IndexLoad/IndexStore)
 /// 完整支持, 不再跳过。
-fn func_has_unsafe_ssa_pattern(f: &FuncDecl, allow_static_locals: bool) -> bool {
+pub(crate) fn func_has_unsafe_ssa_pattern(f: &FuncDecl, allow_static_locals: bool) -> bool {
     f.body
         .as_ref()
         .is_some_and(|b| block_has_unsafe_ssa_pattern(b, allow_static_locals))
@@ -3700,13 +3881,13 @@ fn fold_constants(module: &mut Module) {
 }
 
 fn fold_program(prog: &mut Program, fenv_access: bool) {
-    for decl in &mut prog.decls {
+    crate::optimize::par::par_for_decls(&mut prog.decls, |decl| {
         if let Decl::Func(f) = decl {
             if let Some(body) = &mut f.body {
                 fold_block(&mut body.items, fenv_access);
             }
         }
-    }
+    });
 }
 
 fn fold_block(items: &mut [BlockItem], fenv_access: bool) {

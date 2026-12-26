@@ -36,11 +36,14 @@ impl Hasher for FastStrHasher {
         self.0 ^= i as u64;
         self.0 = self.0.wrapping_mul(FNV_PRIME);
     }
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0 ^ i as u64).wrapping_mul(FNV_PRIME);
+    }
     fn write_u64(&mut self, i: u64) {
-        self.write(&i.to_le_bytes());
+        self.0 = (self.0 ^ i).wrapping_mul(FNV_PRIME);
     }
     fn write_usize(&mut self, i: usize) {
-        self.write(&(i as u64).to_le_bytes());
+        self.write_u64(i as u64);
     }
 }
 
@@ -58,3 +61,7 @@ impl BuildHasher for FastStrBuildHasher {
 pub type FastStrMap<V> = std::collections::HashMap<String, V, FastStrBuildHasher>;
 /// 进程内的字符串集合。
 pub type FastStrSet = std::collections::HashSet<String, FastStrBuildHasher>;
+/// 进程内任意键（整数/寄存器 id/元组）的快速哈希表，避免 SipHash。
+pub type FastMap<K, V> = std::collections::HashMap<K, V, FastStrBuildHasher>;
+/// 进程内任意键的快速哈希集合。
+pub type FastSet<K> = std::collections::HashSet<K, FastStrBuildHasher>;

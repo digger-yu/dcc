@@ -13,6 +13,7 @@
 // Register allocation runs after this pass, so every fixed physical register
 // introduced here is visible to liveness and interferes with virtual values.
 
+use crate::common::fast_hash::{FastMap as HashMap, FastSet as HashSet};
 use std::collections::VecDeque;
 
 use super::cfgopt;
@@ -61,25 +62,31 @@ pub(crate) fn select(mir: &mut MirFunction, _frame_pointer: bool) {
     timed_pass!("lower_calls", lower_calls(mir));
     timed_pass!("select_instructions", select_instructions(mir));
     timed_pass!("cleanup_pre_gvn", cleanup_machine(mir));
-    timed_pass!("gvn", gvn::optimize(mir));
-    timed_pass!("licm", licm::optimize(mir));
-    timed_pass!("cleanup_post_gvn", cleanup_machine(mir));
-    timed_pass!("cfgopt", cfgopt::optimize(mir));
-    timed_pass!("cleanup_post_cfgopt", cleanup_machine(mir));
-    timed_pass!("cfgopt_cleanup", cfgopt::cleanup_cfg(mir));
+    let gvn_changed = timed_pass!("gvn", gvn::optimize(mir));
+    let licm_changed = timed_pass!("licm", licm::optimize(mir));
+    if gvn_changed || licm_changed {
+        timed_pass!("cleanup_post_gvn", cleanup_machine(mir));
+    }
+    let cfgopt_changed = timed_pass!("cfgopt", cfgopt::optimize(mir));
+    if cfgopt_changed {
+        timed_pass!("cleanup_post_cfgopt", cleanup_machine(mir));
+        timed_pass!("cfgopt_cleanup", cfgopt::cleanup_cfg(mir));
+    }
     timed_pass!("fuse_memory_ops", fuse_memory_ops(mir));
     timed_pass!("fuse_mem_rmw", fuse_mem_rmw(mir));
     timed_pass!("fuse_address_ops", fuse_address_ops(mir));
+    timed_pass!("fuse_lea_chains", fuse_lea_chains(mir));
+    timed_pass!("if_convert_returns", if_convert_returns(mir));
+    timed_pass!("mark_nonnegative_loop_iv", mark_nonnegative_loop_iv(mir));
+    timed_pass!("narrow_sext_loads", narrow_sign_extend_loads(mir));
     timed_pass!("strip_converts", strip_redundant_converts_pre_ra(mir));
     timed_pass!("mark_branch_cmps", mark_branch_only_cmps(mir));
     timed_pass!("finalize_flags", finalize_operand_flags(mir));
 }
 
-fn reg_use_def_counts(
-    mir: &MirFunction,
-) -> (std::collections::HashMap<Reg, usize>, std::collections::HashMap<Reg, usize>) {
-    let mut uses = std::collections::HashMap::new();
-    let mut defs = std::collections::HashMap::new();
+fn reg_use_def_counts(mir: &MirFunction) -> (HashMap<Reg, usize>, HashMap<Reg, usize>) {
+    let mut uses = HashMap::default();
+    let mut defs = HashMap::default();
     for bb in &mir.blocks {
         for inst in &bb.insts {
             let (u, d) = super::regalloc::inst_uses_defs(mir, inst);
@@ -235,7 +242,17 @@ fn cleanup_machine(mir: &mut MirFunction) {
             if matches!(inst.kind, MirInstKind::Nop) {
                 return false;
             }
-            if inst.call_group.is_some() || !inst.kind.flag_effect().pure {
+            if inst.call_group.is_some() {
+                return true;
+            }
+            let dead_nonvolatile_load = matches!(
+                &inst.kind,
+                MirInstKind::Load {
+                    volatile: false,
+                    ..
+                }
+            );
+            if !inst.kind.flag_effect().pure && !dead_nonvolatile_load {
                 return true;
             }
             let (_u, ds) = super::regalloc::inst_uses_defs_raw(inst);
@@ -672,11 +689,142 @@ fn fuse_address_ops(mir: &mut MirFunction) {
     }
 }
 
+/// Fuse simple LEA chains into one address computation:
+///   lea t, [base + index*s + d1]; lea out, [t + d2]
+///     -> lea out, [base + index*s + d1 + d2]
+/// and
+///   shl d, 1; lea out, [d + disp] -> lea out, [d + d*1 + disp]
+/// (the representable subset of `x*2 + disp`; wider powers need a no-base
+/// LEA form that MIR does not currently represent).
+fn fuse_lea_chains(mir: &mut MirFunction) {
+    // `x << 1` is a 3-operand LEA (`x + x`) on x86; doing it in place also
+    // keeps the source register alive for the other arm of an if-converted
+    // diamond.  Wider shifts need a no-base LEA form and stay as SHL.
+    let vclasses: Vec<RegClass> = mir.vregs.iter().map(|v| v.class).collect();
+    let is_gp = |r: Reg| match r {
+        Reg::Virt(v) => vclasses.get(v as usize).copied() == Some(RegClass::Gp),
+        Reg::Phys(p) => p.class == RegClass::Gp,
+    };
+    for bb in &mut mir.blocks {
+        for inst in &mut bb.insts {
+            if let MirInstKind::Shift {
+                op: ShiftOp::Shl,
+                dst,
+                count: Value::Imm(1),
+                width: w,
+            } = &inst.kind
+            {
+                if matches!(w, 4 | 8) && is_gp(*dst) {
+                    inst.kind = MirInstKind::Lea {
+                        dst: *dst,
+                        base: *dst,
+                        index: Some((*dst, 1)),
+                        disp: 0,
+                        width: *w,
+                    };
+                }
+            }
+        }
+    }
+    let (uses, defs) = reg_use_def_counts(mir);
+    for bb in &mut mir.blocks {
+        let mut i = 0usize;
+        while i + 1 < bb.insts.len() {
+            if bb.insts[i].call_group.is_some()
+                || bb.insts[i + 1].call_group.is_some()
+                || bb.insts[i].branch_only
+                || bb.insts[i + 1].branch_only
+            {
+                i += 1;
+                continue;
+            }
+            let first = bb.insts[i].kind.clone();
+            let second = bb.insts[i + 1].kind.clone();
+            let combined = match (&first, &second) {
+                (
+                    MirInstKind::Lea {
+                        dst: d1,
+                        base,
+                        index,
+                        disp: d1_disp,
+                        width: w1,
+                    },
+                    MirInstKind::Lea {
+                        dst: d2,
+                        base: b2,
+                        index: None,
+                        disp: d2_disp,
+                        width: w2,
+                    },
+                ) if b2 == d1
+                    && w1 == w2
+                    && defs.get(d1).copied().unwrap_or(0) == 1
+                    && uses.get(d1).copied().unwrap_or(0) == 1
+                    && *base != *d1
+                    && !index.is_some_and(|(r, _)| r == *d1)
+                    && *base != *d2 =>
+                {
+                    let disp = *d1_disp + *d2_disp;
+                    if (disp as i32 as i64) == disp {
+                        Some(MirInstKind::Lea {
+                            dst: *d2,
+                            base: *base,
+                            index: *index,
+                            disp,
+                            width: *w2,
+                        })
+                    } else {
+                        None
+                    }
+                },
+                (
+                    MirInstKind::Shift {
+                        op: ShiftOp::Shl,
+                        dst,
+                        count: Value::Imm(1),
+                        width: w1,
+                    },
+                    MirInstKind::Lea {
+                        dst: out,
+                        base,
+                        index: None,
+                        disp,
+                        width: w2,
+                    },
+                ) if base == dst
+                    && w1 == w2
+                    && *dst != *out
+                    && defs.get(dst).copied().unwrap_or(0) == 1
+                    && uses.get(dst).copied().unwrap_or(0) == 2 =>
+                {
+                    Some(MirInstKind::Lea {
+                        dst: *out,
+                        base: *dst,
+                        index: Some((*dst, 1)),
+                        disp: *disp,
+                        width: *w2,
+                    })
+                },
+                _ => None,
+            };
+            if let Some(kind) = combined {
+                bb.insts[i].kind = MirInstKind::Nop;
+                bb.insts[i + 1].kind = kind;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        bb.insts
+            .retain(|inst| !matches!(inst.kind, MirInstKind::Nop));
+    }
+}
+
 /// Fuse adjacent single-use loads into ALU / compare operations using the
 /// shared `MemOperand` addressing description.
 fn fuse_memory_ops(mir: &mut MirFunction) {
     let (uses, defs) = reg_use_def_counts(mir);
-    let mut gp_regs: std::collections::HashSet<Reg> = std::collections::HashSet::new();
+    let mut gp_regs: HashSet<Reg> = HashSet::default();
     for (i, info) in mir.vregs.iter().enumerate() {
         if info.class == RegClass::Gp {
             gp_regs.insert(Reg::Virt(i as u32));
@@ -782,6 +930,83 @@ fn fuse_memory_ops(mir: &mut MirFunction) {
                     out.push(n);
                     i += 3;
                     continue;
+                }
+            }
+            if i + 1 < bb.insts.len()
+                && bb.insts[i].call_group.is_none()
+                && bb.insts[i + 1].call_group.is_none()
+                && !bb.insts[i + 1].branch_only
+            {
+                // Load + two-address LEA add:
+                //   tmp = [mem]; dst = tmp + acc  ->  dst = acc; dst += [mem]
+                // (when dst == acc the move disappears and this becomes a
+                // single memory-source ADD).  Keep the pair as Mov+AluMem so
+                // register allocation can coalesce dst with acc.
+                if let (
+                    MirInstKind::Load {
+                        dst: tmp,
+                        base,
+                        index,
+                        disp,
+                        width: lw,
+                        signed,
+                        volatile: false,
+                    },
+                    MirInstKind::Lea {
+                        dst,
+                        base: lbase,
+                        index: Some((lidxe, scale)),
+                        disp: 0,
+                        width: lw2,
+                    },
+                ) = (&bb.insts[i].kind, &bb.insts[i + 1].kind)
+                {
+                    let acc = if *lbase == *tmp && *scale == 1 {
+                        Some(*lidxe)
+                    } else if *lidxe == *tmp && *scale == 1 {
+                        Some(*lbase)
+                    } else {
+                        None
+                    };
+                    if let Some(acc) = acc {
+                        if (*lw == 4 || *lw == 8)
+                            && *lw2 == *lw
+                            && *dst != *tmp
+                            && uses.get(tmp).copied().unwrap_or(0) == 1
+                            && defs.get(tmp).copied().unwrap_or(0) == 1
+                            && gp_regs.contains(base)
+                            && index.is_none_or(|(r, _)| gp_regs.contains(&r))
+                            && gp_regs.contains(&acc)
+                            && !index.is_some_and(|(r, _)| r == acc)
+                        {
+                            if *dst != acc {
+                                out.push(MirInst {
+                                    kind: MirInstKind::Mov {
+                                        dst: *dst,
+                                        src: Value::Reg(acc),
+                                        width: *lw,
+                                    },
+                                    remat: None,
+                                    span: bb.insts[i + 1].span.clone(),
+                                    call_group: None,
+                                    tail_call: false,
+                                    branch_only: false,
+                                    keep_diamond: false,
+                                    flags: Default::default(),
+                                });
+                            }
+                            let mut n = bb.insts[i + 1].clone();
+                            n.kind = MirInstKind::AluMem {
+                                op: AluOp::Add,
+                                dst: *dst,
+                                mem: MemOperand::new(*base, *index, *disp, *lw, *signed),
+                            };
+                            n.remat = None;
+                            out.push(n);
+                            i += 2;
+                            continue;
+                        }
+                    }
                 }
             }
             if i + 1 < bb.insts.len() {
@@ -1043,8 +1268,8 @@ fn is_gp_index_reg(mir: &MirFunction, r: Reg) -> bool {
     !matches!(r, Reg::Phys(p) if p.class == RegClass::Gp && p.num == 4)
 }
 
-fn inst_uses_count(mir: &MirFunction) -> std::collections::HashMap<Reg, usize> {
-    let mut uses = std::collections::HashMap::new();
+fn inst_uses_count(mir: &MirFunction) -> HashMap<Reg, usize> {
+    let mut uses = HashMap::default();
     for bb in &mir.blocks {
         for inst in &bb.insts {
             let (u, _) = super::regalloc::inst_uses_defs(mir, inst);
@@ -1077,7 +1302,7 @@ fn inst_uses_count(mir: &MirFunction) -> std::collections::HashMap<Reg, usize> {
 ///     (width 4/8, GP operands, non-RSP index, i32 displacement only).
 fn select_instructions(mir: &mut MirFunction) {
     let uses = inst_uses_count(mir);
-    let mut gp_index_ok: std::collections::HashSet<Reg> = std::collections::HashSet::new();
+    let mut gp_index_ok: HashSet<Reg> = HashSet::default();
     for (i, info) in mir.vregs.iter().enumerate() {
         if info.class == RegClass::Gp {
             gp_index_ok.insert(Reg::Virt(i as u32));
@@ -1091,8 +1316,8 @@ fn select_instructions(mir: &mut MirFunction) {
     // Single-definition immediate virtuals can be consumed directly as
     // immediates by a following ALU/imul/shift, even when their defining Mov
     // is not adjacent (SSA constants are often laid down earlier in the block).
-    let mut def_count: std::collections::HashMap<Reg, usize> = std::collections::HashMap::new();
-    let mut imm_def: std::collections::HashMap<Reg, (i64, u8)> = std::collections::HashMap::new();
+    let mut def_count: HashMap<Reg, usize> = HashMap::default();
+    let mut imm_def: HashMap<Reg, (i64, u8)> = HashMap::default();
     for bb in &mir.blocks {
         for inst in &bb.insts {
             let (_, defs) = super::regalloc::inst_uses_defs(mir, inst);
@@ -1116,7 +1341,7 @@ fn select_instructions(mir: &mut MirFunction) {
     });
     for bb in &mut mir.blocks {
         // 0. Fold single-use immediate virtuals into immediate-capable ops.
-        let mut consumed_imm: std::collections::HashSet<Reg> = std::collections::HashSet::new();
+        let mut consumed_imm: HashSet<Reg> = HashSet::default();
         let mut insts = std::mem::take(&mut bb.insts);
         for inst in &mut insts {
             if inst.call_group.is_some() {
@@ -1323,14 +1548,852 @@ fn select_instructions(mir: &mut MirFunction) {
     }
 }
 
+/// Clone a straight-line pure arm block into fresh virtual registers so it
+/// can be evaluated speculatively in the predecessor before a Cmov.  Returns
+/// the cloned instructions and the remapped return value.
+fn clone_if_arm(
+    mir: &mut MirFunction,
+    insts: &[MirInst],
+    result: &Value,
+) -> Option<(Vec<MirInst>, Value)> {
+    let mut map: HashMap<u32, Reg> = HashMap::default();
+    let map_reg = |map: &HashMap<u32, Reg>, r: Reg| -> Reg {
+        match r {
+            Reg::Virt(v) => map.get(&v).copied().unwrap_or(r),
+            p => p,
+        }
+    };
+    let map_val = |map: &HashMap<u32, Reg>, v: &Value| -> Value {
+        match v {
+            Value::Reg(r) => Value::Reg(map_reg(map, *r)),
+            Value::Imm(x) => Value::Imm(*x),
+        }
+    };
+    let mut out: Vec<MirInst> = Vec::new();
+    for inst in insts {
+        if inst.call_group.is_some() || inst.branch_only {
+            return None;
+        }
+        let fe = inst.kind.flag_effect();
+        if !fe.pure
+            || fe.side_effect
+            || fe.reads_memory
+            || fe.writes_memory
+            || fe.reads_eflags
+            || fe.may_trap
+            || fe.memory_barrier
+        {
+            return None;
+        }
+        let span = inst.span.clone();
+        let mk = |kind: MirInstKind| MirInst::new(kind, span.clone());
+        let cloned: Vec<MirInst> = match &inst.kind {
+            MirInstKind::Mov { dst, src, width } => {
+                let mapped_src = map_val(&map, src);
+                let d = match dst {
+                    Reg::Virt(v) => {
+                        let nd = mir.new_vreg(RegClass::Gp, *width, None);
+                        map.insert(*v, nd);
+                        nd
+                    },
+                    _ => return None,
+                };
+                vec![mk(MirInstKind::Mov {
+                    dst: d,
+                    src: mapped_src,
+                    width: *width,
+                })]
+            },
+            MirInstKind::Lea {
+                dst,
+                base,
+                index,
+                disp,
+                width,
+            } => {
+                // Source operands are read before the new destination is
+                // bound: an in-place LEA has dst == base and must still read
+                // the original register, not the fresh temp.
+                let mapped_base = map_reg(&map, *base);
+                let mapped_index = index.map(|(r, s)| (map_reg(&map, r), s));
+                let d = match dst {
+                    Reg::Virt(v) => {
+                        let nd = mir.new_vreg(RegClass::Gp, *width, None);
+                        map.insert(*v, nd);
+                        nd
+                    },
+                    _ => return None,
+                };
+                vec![mk(MirInstKind::Lea {
+                    dst: d,
+                    base: mapped_base,
+                    index: mapped_index,
+                    disp: *disp,
+                    width: *width,
+                })]
+            },
+            MirInstKind::Convert { dst, src, from, to } => {
+                let mapped_src = map_val(&map, src);
+                let d = match dst {
+                    Reg::Virt(v) => {
+                        let nd = mir.new_vreg(RegClass::Gp, to.width.max(4), None);
+                        map.insert(*v, nd);
+                        nd
+                    },
+                    _ => return None,
+                };
+                vec![mk(MirInstKind::Convert {
+                    dst: d,
+                    src: mapped_src,
+                    from: *from,
+                    to: *to,
+                })]
+            },
+            MirInstKind::Alu {
+                op,
+                dst,
+                src,
+                width,
+            } => {
+                let v = match dst {
+                    Reg::Virt(v) => *v,
+                    _ => return None,
+                };
+                let d = if let Some(&nd) = map.get(&v) {
+                    nd
+                } else {
+                    let nd = mir.new_vreg(RegClass::Gp, *width, None);
+                    map.insert(v, nd);
+                    out.push(mk(MirInstKind::Mov {
+                        dst: nd,
+                        src: Value::Reg(*dst),
+                        width: *width,
+                    }));
+                    nd
+                };
+                vec![mk(MirInstKind::Alu {
+                    op: *op,
+                    dst: d,
+                    src: map_val(&map, src),
+                    width: *width,
+                })]
+            },
+            MirInstKind::Imul { dst, src, width } => {
+                let v = match dst {
+                    Reg::Virt(v) => *v,
+                    _ => return None,
+                };
+                let d = if let Some(&nd) = map.get(&v) {
+                    nd
+                } else {
+                    let nd = mir.new_vreg(RegClass::Gp, *width, None);
+                    map.insert(v, nd);
+                    out.push(mk(MirInstKind::Mov {
+                        dst: nd,
+                        src: Value::Reg(*dst),
+                        width: *width,
+                    }));
+                    nd
+                };
+                vec![mk(MirInstKind::Imul {
+                    dst: d,
+                    src: map_val(&map, src),
+                    width: *width,
+                })]
+            },
+            MirInstKind::Shift {
+                op,
+                dst,
+                count,
+                width,
+            } => {
+                let v = match dst {
+                    Reg::Virt(v) => *v,
+                    _ => return None,
+                };
+                let d = if let Some(&nd) = map.get(&v) {
+                    nd
+                } else {
+                    let nd = mir.new_vreg(RegClass::Gp, *width, None);
+                    map.insert(v, nd);
+                    out.push(mk(MirInstKind::Mov {
+                        dst: nd,
+                        src: Value::Reg(*dst),
+                        width: *width,
+                    }));
+                    nd
+                };
+                vec![mk(MirInstKind::Shift {
+                    op: *op,
+                    dst: d,
+                    count: map_val(&map, count),
+                    width: *width,
+                })]
+            },
+            MirInstKind::Unary { op, dst, width } => {
+                let v = match dst {
+                    Reg::Virt(v) => *v,
+                    _ => return None,
+                };
+                let d = if let Some(&nd) = map.get(&v) {
+                    nd
+                } else {
+                    let nd = mir.new_vreg(RegClass::Gp, *width, None);
+                    map.insert(v, nd);
+                    out.push(mk(MirInstKind::Mov {
+                        dst: nd,
+                        src: Value::Reg(*dst),
+                        width: *width,
+                    }));
+                    nd
+                };
+                vec![mk(MirInstKind::Unary {
+                    op: *op,
+                    dst: d,
+                    width: *width,
+                })]
+            },
+            _ => return None,
+        };
+        out.extend(cloned);
+    }
+    let rv = map_val(&map, result);
+    Some((out, rv))
+}
+
+/// If-convert tiny pure return diamonds:
+///   if (cond) { pure computation; return a; } else { pure; return b; }
+/// into a single block computing both arms into fresh temps plus Cmov(Cmp).
+/// Only arms with exactly one predecessor and pure, non-trapping, non-memory
+/// value instructions are accepted; calls/loads/volatile/side effects keep the
+/// branch.
+fn if_convert_returns(mir: &mut MirFunction) -> bool {
+    let n = mir.blocks.len();
+    if n == 0 {
+        return false;
+    }
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for bb in &mir.blocks {
+        let mut succ = Vec::new();
+        super::licm::term_succs(&bb.term, &mut succ);
+        for s in succ {
+            if (s as usize) < n && !preds[s as usize].contains(&bb.id) {
+                preds[s as usize].push(bb.id);
+            }
+        }
+    }
+    struct Cand {
+        bid: u32,
+        cond: Reg,
+        cond_width: u8,
+        t: u32,
+        f: u32,
+        ret_ty: Type,
+        width: u8,
+        cmpset_idx: Option<usize>,
+        cmpset: Option<(Value, Value, u8, bool, Cc)>,
+        then_insts: Vec<MirInst>,
+        else_insts: Vec<MirInst>,
+        then_val: Value,
+        else_val: Value,
+    }
+    let mut cands: Vec<Cand> = Vec::new();
+    for bb in &mir.blocks {
+        let MirTerm::Branch {
+            cond: Reg::Virt(cond),
+            width: cond_width,
+            t,
+            f,
+        } = &bb.term
+        else {
+            continue;
+        };
+        if t == f || (*t as usize) >= n || (*f as usize) >= n {
+            continue;
+        }
+        let tb = &mir.blocks[*t as usize];
+        let fb = &mir.blocks[*f as usize];
+        if preds[*t as usize] != vec![bb.id] || preds[*f as usize] != vec![bb.id] {
+            continue;
+        }
+        let (
+            MirTerm::Ret {
+                val: Some(tv),
+                ret_ty: tty,
+            },
+            MirTerm::Ret {
+                val: Some(fv),
+                ret_ty: fty,
+            },
+        ) = (&tb.term, &fb.term)
+        else {
+            continue;
+        };
+        if tty != fty {
+            continue;
+        }
+        let Some(sc) = scalar_of(tty) else { continue };
+        if sc.is_float || sc.width > 8 {
+            continue;
+        }
+        let width = if sc.width == 8 { 8 } else { 4 };
+        // Condition producer in this header, only used by the branch.
+        let mut cmpset_idx = None;
+        let mut cmpset = None;
+        for (idx, inst) in bb.insts.iter().enumerate() {
+            if let MirInstKind::CmpSet {
+                dst: Reg::Virt(cd),
+                lhs,
+                rhs,
+                width: cw,
+                signed,
+                is_float: false,
+                cc,
+            } = &inst.kind
+            {
+                if cd == cond {
+                    cmpset_idx = Some(idx);
+                    cmpset = Some((lhs.clone(), rhs.clone(), *cw, *signed, *cc));
+                }
+            }
+        }
+        if cmpset.is_some() {
+            // Only fuse/remove the CmpSet if the condition register is dead
+            // elsewhere (branch is its single use).
+            let mut uses = 0usize;
+            for ib in &mir.blocks {
+                for inst in &ib.insts {
+                    let (u, _) = super::regalloc::inst_uses_defs_raw(inst);
+                    uses += u.iter().filter(|&&r| r == Reg::Virt(*cond)).count();
+                }
+                let mut tu = Vec::new();
+                super::regalloc::term_uses(&ib.term, &mut tu);
+                uses += tu.iter().filter(|&&r| r == Reg::Virt(*cond)).count();
+            }
+            if uses != 1 {
+                cmpset_idx = None;
+                cmpset = None;
+            }
+        }
+        cands.push(Cand {
+            bid: bb.id,
+            cond: Reg::Virt(*cond),
+            cond_width: *cond_width,
+            t: *t,
+            f: *f,
+            ret_ty: tty.clone(),
+            width,
+            cmpset_idx,
+            cmpset,
+            then_insts: tb.insts.clone(),
+            else_insts: fb.insts.clone(),
+            then_val: tv.clone(),
+            else_val: fv.clone(),
+        });
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for c in cands {
+        let Some((mut ti, tv)) = clone_if_arm(mir, &c.then_insts, &c.then_val) else {
+            continue;
+        };
+        let Some((mut fi, fv)) = clone_if_arm(mir, &c.else_insts, &c.else_val) else {
+            continue;
+        };
+        let dst = mir.new_vreg(RegClass::Gp, c.width, None);
+        let span = mir.blocks[c.bid as usize]
+            .insts
+            .last()
+            .or_else(|| mir.blocks[c.bid as usize].insts.first())
+            .map(|i| i.span.clone())
+            .unwrap_or_else(Span::unknown);
+        if let Some(idx) = c.cmpset_idx {
+            mir.blocks[c.bid as usize].insts.remove(idx);
+        }
+        let mut new_insts = Vec::new();
+        new_insts.append(&mut ti);
+        new_insts.append(&mut fi);
+        let sel = if let Some((lhs, rhs, cw, signed, cc)) = c.cmpset {
+            MirInst::new(
+                MirInstKind::CmovCmp {
+                    dst,
+                    lhs,
+                    rhs,
+                    cmp_width: cw,
+                    signed,
+                    cc,
+                    then_: tv,
+                    else_: fv,
+                    width: c.width,
+                },
+                span,
+            )
+        } else {
+            MirInst::new(
+                MirInstKind::Cmov {
+                    dst,
+                    cond: Value::Reg(c.cond),
+                    cond_width: c.cond_width,
+                    then_: tv,
+                    else_: fv,
+                    width: c.width,
+                },
+                span,
+            )
+        };
+        new_insts.push(sel);
+        mir.blocks[c.bid as usize].insts.extend(new_insts);
+        mir.blocks[c.bid as usize].term = MirTerm::Ret {
+            val: Some(Value::Reg(dst)),
+            ret_ty: c.ret_ty,
+        };
+        for arm in [c.t, c.f] {
+            let ab = &mut mir.blocks[arm as usize];
+            ab.insts.clear();
+            ab.term = MirTerm::Unreachable;
+        }
+        changed = true;
+    }
+    if changed {
+        let _ = cfgopt::remove_unreachable(mir);
+    }
+    changed
+}
+
+/// Prove the common counted-loop induction variable nonnegative and turn its
+/// signed 32→64 index extension into an unsigned zero-extension.  The proof is
+/// deliberately narrow and sound under dcc's default `-fno-strict-overflow`:
+///
+///   * a natural loop whose latch jumps back to the header;
+///   * the header branch continues to the latch only when `i + 1 < bound`
+///     (signed 32-bit comparison), with `bound` itself a signed 32-bit value;
+///   * `i` has only nonnegative constant definitions outside the loop and the
+///     single latch update `i = next`, where `next = i + 1` is defined once
+///     in the loop header;
+///   * `i` is therefore always in `[0, INT_MAX-1]` on the continue path, so
+///     its 32-bit value fits in a nonnegative signed/unsigned extension.
+///
+/// Once marked unsigned, the existing redundant-Convert pass removes the
+/// sign-extension, letting x86 use the 32-bit zero-extended register directly
+/// as a 64-bit SIB index.
+fn mark_nonnegative_loop_iv(mir: &mut MirFunction) -> bool {
+    let n = mir.blocks.len();
+    if n == 0 || (mir.entry as usize) >= n {
+        return false;
+    }
+    let mut succs: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for bb in &mir.blocks {
+        let i = bb.id as usize;
+        if i >= n {
+            continue;
+        }
+        let mut out = Vec::new();
+        super::licm::term_succs(&bb.term, &mut out);
+        out.retain(|&s| (s as usize) < n);
+        out.sort_unstable();
+        out.dedup();
+        for &s in &out {
+            preds[s as usize].push(bb.id);
+        }
+        succs[i] = out;
+    }
+    let mut color = vec![0u8; n];
+    let mut back_edges: Vec<(u32, u32)> = Vec::new();
+    let mut stack: Vec<(u32, usize)> = vec![(mir.entry, 0)];
+    color[mir.entry as usize] = 1;
+    while let Some(frame) = stack.last_mut() {
+        let u = frame.0;
+        if frame.1 < succs[u as usize].len() {
+            let v = succs[u as usize][frame.1];
+            frame.1 += 1;
+            match color[v as usize] {
+                0 => {
+                    color[v as usize] = 1;
+                    stack.push((v, 0));
+                },
+                1 => back_edges.push((u, v)),
+                _ => {},
+            }
+        } else {
+            color[u as usize] = 2;
+            stack.pop();
+        }
+    }
+    if back_edges.is_empty() {
+        return false;
+    }
+    let dom = super::licm::compute_dominators(n, mir.entry, &succs, &preds);
+    let mut changed = false;
+    let mut loops_by_header: HashMap<u32, Vec<(u32, HashSet<u32>)>> = HashMap::default();
+    for &(latch, header) in &back_edges {
+        if !dom.dominates(header, latch) {
+            continue;
+        }
+        let mut body: HashSet<u32> = HashSet::default();
+        body.insert(header);
+        body.insert(latch);
+        let mut work = vec![latch];
+        while let Some(b) = work.pop() {
+            if b == header {
+                continue;
+            }
+            for &p in &preds[b as usize] {
+                if body.insert(p) {
+                    work.push(p);
+                }
+            }
+        }
+        loops_by_header
+            .entry(header)
+            .or_default()
+            .push((latch, body));
+    }
+    // Definitions of each virtual register (block, instruction kind).
+    let mut def_sites: HashMap<u32, Vec<(u32, MirInstKind)>> = HashMap::default();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            let (_u, defs) = super::regalloc::inst_uses_defs_raw(inst);
+            for d in defs.as_slice() {
+                if let Reg::Virt(v) = *d {
+                    def_sites
+                        .entry(v)
+                        .or_default()
+                        .push((bb.id, inst.kind.clone()));
+                }
+            }
+        }
+    }
+    let mut to_rewrite: HashSet<u32> = HashSet::default();
+    for (header, loops) in &loops_by_header {
+        let hb = &mir.blocks[*header as usize];
+        let MirTerm::Branch {
+            cond: cond_r, t, f, ..
+        } = &hb.term
+        else {
+            continue;
+        };
+        for (latch, body) in loops {
+            // The latch must be the true/continue target and jump straight
+            // back to the header.
+            if t != latch
+                || !matches!(mir.blocks[*latch as usize].term, MirTerm::Jmp(x) if x == *header)
+                || body.contains(f)
+            {
+                continue;
+            }
+            // Header branch condition must be `next < bound` (signed 32-bit).
+            let mut cmp_next: Option<u32> = None;
+            for inst in &hb.insts {
+                if let MirInstKind::CmpSet {
+                    dst,
+                    lhs: Value::Reg(Reg::Virt(next)),
+                    rhs,
+                    width: 4,
+                    signed: true,
+                    is_float: false,
+                    cc: Cc::L,
+                } = &inst.kind
+                {
+                    if dst == cond_r && matches!(rhs, Value::Reg(r) if mir.vreg_width(*r) == 4) {
+                        cmp_next = Some(*next);
+                    }
+                }
+            }
+            let Some(next) = cmp_next else { continue };
+            // `next = i + 1` in header.
+            let mut iv_opt: Option<u32> = None;
+            for inst in &hb.insts {
+                let is_inc = match &inst.kind {
+                    MirInstKind::Lea {
+                        dst,
+                        base: Reg::Virt(base),
+                        index: None,
+                        disp: 1,
+                        width: 4,
+                    } if *dst == Reg::Virt(next) => Some(*base),
+                    _ => None,
+                };
+                if let Some(base) = is_inc {
+                    iv_opt = Some(base);
+                    break;
+                }
+            }
+            let Some(iv) = iv_opt else { continue };
+            if iv == next {
+                continue;
+            }
+            // Latch must copy next -> iv exactly once.
+            let mut latch_ok = false;
+            for inst in &mir.blocks[*latch as usize].insts {
+                if let MirInstKind::Mov {
+                    dst: Reg::Virt(d),
+                    src: Value::Reg(Reg::Virt(s)),
+                    width: 4,
+                } = &inst.kind
+                {
+                    if *d == iv && *s == next {
+                        latch_ok = true;
+                    }
+                }
+            }
+            if !latch_ok {
+                continue;
+            }
+            // All definitions of iv: nonnegative constants outside the loop,
+            // and only the latch copy inside.
+            let Some(sites) = def_sites.get(&iv) else {
+                continue;
+            };
+            let mut ok = true;
+            for (bid, kind) in sites {
+                if body.contains(bid) {
+                    let is_latch_copy = *bid == *latch
+                        && matches!(
+                            kind,
+                            MirInstKind::Mov {
+                                dst: Reg::Virt(d),
+                                src: Value::Reg(Reg::Virt(s)),
+                                width: 4,
+                            } if *d == iv && *s == next
+                        );
+                    if !is_latch_copy {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    let is_nonneg_const = matches!(
+                        kind,
+                        MirInstKind::Mov {
+                            dst: Reg::Virt(d),
+                            src: Value::Imm(k),
+                            width: 4,
+                        } if *d == iv && *k >= 0
+                    );
+                    if !is_nonneg_const {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            to_rewrite.insert(iv);
+        }
+    }
+    if to_rewrite.is_empty() {
+        return false;
+    }
+    for bb in &mut mir.blocks {
+        for inst in &mut bb.insts {
+            if let MirInstKind::Convert {
+                src: Value::Reg(Reg::Virt(src)),
+                from,
+                to,
+                ..
+            } = &mut inst.kind
+            {
+                if to_rewrite.contains(src)
+                    && !from.is_float
+                    && !to.is_float
+                    && from.width == 4
+                    && from.signed
+                    && to.width > 4
+                {
+                    from.signed = false;
+                    to.signed = false;
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Narrow 32-bit sign-extending loads when their result is only consumed as a
+/// 32-bit value.  C `int` arithmetic is 32-bit; emitting `movsxd` for every
+/// `int` load needlessly forces a 64-bit operation and larger encodings.
+/// Keep `signed=true` (i.e. `movsxd`) when the value feeds a 64-bit operation
+/// or a widening signed Convert; explicit Convert instructions remain the
+/// single source of truth for int→long sign extension.
+fn narrow_sign_extend_loads(mir: &mut MirFunction) -> bool {
+    let mut cands: HashSet<Reg> = HashSet::default();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            if let MirInstKind::Load {
+                dst,
+                width: 4,
+                signed: true,
+                ..
+            } = &inst.kind
+            {
+                if dst.virt().is_some() {
+                    cands.insert(*dst);
+                }
+            }
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    let mut wide_used: HashSet<Reg> = HashSet::default();
+    let mut signed_convert: HashSet<Reg> = HashSet::default();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            let (uses, _) = super::regalloc::inst_uses_defs_raw(inst);
+            let mut totals: HashMap<Reg, usize> = HashMap::default();
+            for u in uses.as_slice() {
+                if cands.contains(u) {
+                    *totals.entry(*u).or_insert(0) += 1;
+                }
+            }
+            if totals.is_empty() {
+                continue;
+            }
+            if let MirInstKind::Convert {
+                src: Value::Reg(r),
+                from,
+                to,
+                ..
+            } = &inst.kind
+            {
+                if cands.contains(r)
+                    && !from.is_float
+                    && !to.is_float
+                    && from.width == 4
+                    && from.signed
+                    && to.width > 4
+                {
+                    signed_convert.insert(*r);
+                }
+            }
+            let mut clone = inst.kind.clone();
+            let mut mapped: HashMap<Reg, usize> = HashMap::default();
+            map_use_regs_in_kind(&mut clone, 4, &mut |r| {
+                if cands.contains(r) {
+                    *mapped.entry(*r).or_insert(0) += 1;
+                }
+            });
+            // `map_use_regs_in_kind` only reports source operands for
+            // two-address ALU/shift/unary forms.  Their in-place destination
+            // is also a use; for width-4 operations that use only reads the
+            // low 32 bits and does not require a sign-extended load.
+            match &inst.kind {
+                MirInstKind::Alu { dst, width: 4, .. }
+                | MirInstKind::Imul { dst, width: 4, .. }
+                | MirInstKind::Unary { dst, width: 4, .. }
+                | MirInstKind::Bswap { dst, width: 4, .. } => {
+                    if cands.contains(dst) {
+                        *mapped.entry(*dst).or_insert(0) += 1;
+                    }
+                },
+                MirInstKind::Shift {
+                    dst,
+                    count,
+                    width: 4,
+                    ..
+                } => {
+                    if cands.contains(dst) {
+                        *mapped.entry(*dst).or_insert(0) += 1;
+                    }
+                    if let Value::Reg(c) = count {
+                        if cands.contains(c) {
+                            *mapped.entry(*c).or_insert(0) += 1;
+                        }
+                    }
+                },
+                MirInstKind::AluMem { dst, mem, .. } if mem.width == 4 && cands.contains(dst) => {
+                    *mapped.entry(*dst).or_insert(0) += 1;
+                },
+                _ => {},
+            }
+            // `map_use_regs_in_kind` treats LEA base/index as 64-bit address
+            // operands.  For a 32-bit LEA destination only the low 32 bits of
+            // the sum are observed, so a 32-bit load feeding it is not a wide
+            // use.  Other address operands (memory base/index) really do read
+            // the full 64-bit register and stay wide uses.
+            let mut lea32_addr: HashMap<Reg, usize> = HashMap::default();
+            if let MirInstKind::Lea {
+                base,
+                index,
+                width: 4,
+                ..
+            } = &inst.kind
+            {
+                if cands.contains(base) {
+                    *lea32_addr.entry(*base).or_insert(0) += 1;
+                }
+                if let Some((r, _)) = index {
+                    if cands.contains(r) {
+                        *lea32_addr.entry(*r).or_insert(0) += 1;
+                    }
+                }
+            }
+            for (r, total) in totals {
+                let eligible = total.saturating_sub(lea32_addr.get(&r).copied().unwrap_or(0));
+                if mapped.get(&r).copied().unwrap_or(0) != eligible {
+                    wide_used.insert(r);
+                }
+            }
+        }
+        let mut tu = Vec::new();
+        super::regalloc::term_uses(&bb.term, &mut tu);
+        let mut totals: HashMap<Reg, usize> = HashMap::default();
+        for u in &tu {
+            if cands.contains(u) {
+                *totals.entry(*u).or_insert(0) += 1;
+            }
+        }
+        if !totals.is_empty() {
+            let mut clone = bb.term.clone();
+            let mut mapped: HashMap<Reg, usize> = HashMap::default();
+            map_use_regs_in_term(&mut clone, 4, &mut |r| {
+                if cands.contains(r) {
+                    *mapped.entry(*r).or_insert(0) += 1;
+                }
+            });
+            for (r, total) in totals {
+                // A 32-bit integer return only observes the low 32 bits.
+                let narrow_ret = matches!(
+                    &bb.term,
+                    MirTerm::Ret { ret_ty, .. } if ret_ty.size() <= 4
+                );
+                let got = mapped.get(&r).copied().unwrap_or(0);
+                if got != total && !narrow_ret {
+                    wide_used.insert(r);
+                }
+            }
+        }
+    }
+    let mut changed = false;
+    for bb in &mut mir.blocks {
+        for inst in &mut bb.insts {
+            if let MirInstKind::Load {
+                dst,
+                width: 4,
+                signed,
+                ..
+            } = &mut inst.kind
+            {
+                if *signed && !wide_used.contains(dst) && !signed_convert.contains(dst) {
+                    *signed = false;
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 /// Remove integer widening Convert instructions that are already implied by
 /// the source value's upper-bit state.  Unlike the post-RA cleanup in the
 /// frame pass, this runs while registers are still virtual so the resulting
 /// Mov copies can participate in register-allocation coalescing and vanish
 /// completely when the two values share a colour.
 fn strip_redundant_converts_pre_ra(mir: &mut MirFunction) {
-    use std::collections::HashMap;
-
     fn lookup_prop(
         local: &HashMap<Reg, Option<(u8, bool)>>,
         global: &HashMap<Reg, Option<(u8, bool)>>,
@@ -1355,11 +2418,16 @@ fn strip_redundant_converts_pre_ra(mir: &mut MirFunction) {
                 dst, width, signed, ..
             } => Some((*dst, Some((*width, *signed)))),
             MirInstKind::Mov { dst, src, width } => {
-                let p = match src {
-                    Value::Reg(r) if *width == 8 => lookup_prop(local, global, *r),
-                    Value::Imm(_) => Some((8, false)),
-                    _ if *width == 4 => Some((4, false)),
-                    _ => None,
+                // A 32-bit mov (including an immediate move) writes the low
+                // 32 bits and clears the upper half on x86_64.
+                let p = if *width == 4 {
+                    Some((4, false))
+                } else {
+                    match src {
+                        Value::Reg(r) if *width == 8 => lookup_prop(local, global, *r),
+                        Value::Imm(_) => Some((8, false)),
+                        _ => None,
+                    }
                 };
                 Some((*dst, p))
             },
@@ -1414,8 +2482,8 @@ fn strip_redundant_converts_pre_ra(mir: &mut MirFunction) {
     // Initial cross-block facts are only trusted for single-definition
     // vregs; two-address lowering reuses a vreg for a chain of definitions,
     // which is tracked locally inside each block below.
-    let empty: HashMap<Reg, Option<(u8, bool)>> = HashMap::new();
-    let mut prop_sets: HashMap<Reg, Vec<Option<(u8, bool)>>> = HashMap::new();
+    let empty: HashMap<Reg, Option<(u8, bool)>> = HashMap::default();
+    let mut prop_sets: HashMap<Reg, Vec<Option<(u8, bool)>>> = HashMap::default();
     for bb in &mir.blocks {
         for inst in &bb.insts {
             let (_uses, all_defs) = super::regalloc::inst_uses_defs_raw(inst);
@@ -1431,16 +2499,21 @@ fn strip_redundant_converts_pre_ra(mir: &mut MirFunction) {
             }
         }
     }
-    let mut global_props: HashMap<Reg, Option<(u8, bool)>> = HashMap::new();
+    let mut global_props: HashMap<Reg, Option<(u8, bool)>> = HashMap::default();
     for (r, ps) in prop_sets {
         let first = ps.first().copied().flatten();
-        if ps.len() == 1 && first.is_some() {
-            global_props.insert(r, first);
+        if let Some(p) = first {
+            // Multiple definitions are safe when every def establishes the
+            // same extension fact (e.g. loop induction variables updated by
+            // 32-bit zero-extending operations and copied on the backedge).
+            if ps.iter().all(|q| *q == Some(p)) {
+                global_props.insert(r, Some(p));
+            }
         }
     }
 
     for bb in &mut mir.blocks {
-        let mut state: HashMap<Reg, Option<(u8, bool)>> = HashMap::new();
+        let mut state: HashMap<Reg, Option<(u8, bool)>> = HashMap::default();
         let mut out = Vec::with_capacity(bb.insts.len());
         for mut inst in bb.insts.drain(..) {
             let mut remove = false;
@@ -1507,8 +2580,7 @@ fn strip_redundant_converts_pre_ra(mir: &mut MirFunction) {
 fn mark_branch_only_cmps(mir: &mut MirFunction) {
     // Count uses of every virtual register across instructions and
     // terminators (defs excluded).
-    use std::collections::HashMap;
-    let mut uses: HashMap<Reg, usize> = HashMap::new();
+    let mut uses: HashMap<Reg, usize> = HashMap::default();
     for bb in &mir.blocks {
         for inst in &bb.insts {
             let (u, _) = super::regalloc::inst_uses_defs(mir, inst);

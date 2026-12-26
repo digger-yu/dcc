@@ -2727,8 +2727,8 @@ fn nonnull_condition_truth(expr: &Expr, nonnull_params: &HashSet<String>) -> Opt
 fn fold_constant_branches(module: &mut Module) -> bool {
     let prog = module.source_mut();
     let fenv_access = prog.fenv_access;
-    let mut changed = false;
-    for decl in &mut prog.decls {
+    let changed = std::sync::atomic::AtomicBool::new(false);
+    crate::optimize::par::par_for_decls(&mut prog.decls, |decl| {
         if let Decl::Func(f) = decl {
             if let Some(body) = &mut f.body {
                 // 先把「只写过一次、初值能折成常量」的局部代回读取点，再折分支。
@@ -2752,11 +2752,15 @@ fn fold_constant_branches(module: &mut Module) -> bool {
                         .goto_targets
                         .into_iter()
                         .collect();
-                fold_branches_block(&mut body.items, fenv_access, &live_refs, &mut changed);
+                let mut local = false;
+                fold_branches_block(&mut body.items, fenv_access, &live_refs, &mut local);
+                if local {
+                    changed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
-    }
-    changed
+    });
+    changed.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// 语句（递归）内是否含**可能被外部 `goto` 跳进来**的标号。

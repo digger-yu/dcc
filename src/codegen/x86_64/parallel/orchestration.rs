@@ -68,6 +68,7 @@ impl Codegen {
             cx_limited_range: self.cx_limited_range,
             source_name: self.source_name.clone(),
             mir_program_sigs: self.mir_program_sigs.clone(),
+            ssa_pass_funcs: self.ssa_pass_funcs.clone(),
             mir_tu_eligible: self.mir_tu_eligible,
             line_map: self.line_map.clone(),
             globals_raw: std::sync::Arc::clone(&self.globals_raw),
@@ -129,8 +130,28 @@ impl Codegen {
         ((origin as u64) + (slot as u64) * (span as u64)).min(u32::MAX as u64) as u32
     }
 
-    pub(in crate::codegen::x86_64) fn codegen_from_parallel(ctx: ParallelEmitCtx) -> Self {
-        let mut cg = Self::new(ctx.target);
+    pub(in crate::codegen::x86_64) fn codegen_from_parallel(mut ctx: ParallelEmitCtx) -> Self {
+        let label_base = ctx.label_base;
+        let label_span = ctx.label_span;
+        let rodata = std::mem::take(&mut ctx.rodata);
+        let string_pool = std::mem::take(&mut ctx.string_pool);
+        Self::codegen_from_parallel_parts(&ctx, rodata, string_pool, label_base, label_span)
+    }
+    /// 从只读模板构造一个函数级 Codegen。
+    ///
+    /// 并行路径每个函数都调用本函数：不要先 `template.clone()` 再交给
+    /// `codegen_from_parallel`，那会多构造/丢弃一份 `ParallelEmitCtx`（含
+    /// `Vec<u8>`/`HashMap` 字段的默认值和若干 String/Arc 克隆）。这里直接从
+    /// `&ParallelEmitCtx` 拷贝共享 Arc 与必要的轻量字段，并把 worker 持有的
+    /// rodata/string_pool 移进来。
+    pub(in crate::codegen::x86_64) fn codegen_from_parallel_parts(
+        ctx: &ParallelEmitCtx,
+        rodata: Vec<u8>,
+        string_pool: HashMap<Vec<u8>, u64>,
+        label_base: u32,
+        _label_span: u32,
+    ) -> Self {
+        let mut cg = Self::new(ctx.target.clone());
         cg.relocatable = ctx.relocatable;
         cg.function_sections = ctx.function_sections;
         cg.emit_asm_text = ctx.emit_asm_text;
@@ -147,39 +168,40 @@ impl Codegen {
         cg.fenv_access = ctx.fenv_access;
         cg.fp_contract = ctx.fp_contract;
         cg.cx_limited_range = ctx.cx_limited_range;
-        cg.source_name = ctx.source_name;
-        cg.mir_program_sigs = ctx.mir_program_sigs;
+        cg.source_name = ctx.source_name.clone();
+        cg.mir_program_sigs = ctx.mir_program_sigs.clone();
+        cg.ssa_pass_funcs = ctx.ssa_pass_funcs.clone();
         cg.mir_tu_eligible = ctx.mir_tu_eligible;
-        cg.line_map = ctx.line_map;
-        cg.globals_raw = ctx.globals_raw;
+        cg.line_map = ctx.line_map.clone();
+        cg.globals_raw = ctx.globals_raw.clone();
         // worker 重建 Codegen 时段表必须同时回位，否则段前缀只在主线程路径上出现
-        cg.global_seg = ctx.global_seg;
-        cg.static_local_map = ctx.static_local_map;
-        cg.variadic_funcs = ctx.variadic_funcs;
-        cg.old_style_funcs = ctx.old_style_funcs;
-        cg.nested_funcs = ctx.nested_funcs;
-        cg.nested_func_renames = ctx.nested_func_renames;
-        cg.nested_func_parent = ctx.nested_func_parent;
-        cg.nested_tramp_offsets = ctx.nested_tramp_offsets;
-        cg.nested_chain_offsets = ctx.nested_chain_offsets;
+        cg.global_seg = ctx.global_seg.clone();
+        cg.static_local_map = ctx.static_local_map.clone();
+        cg.variadic_funcs = ctx.variadic_funcs.clone();
+        cg.old_style_funcs = ctx.old_style_funcs.clone();
+        cg.nested_funcs = ctx.nested_funcs.clone();
+        cg.nested_func_renames = ctx.nested_func_renames.clone();
+        cg.nested_func_parent = ctx.nested_func_parent.clone();
+        cg.nested_tramp_offsets = ctx.nested_tramp_offsets.clone();
+        cg.nested_chain_offsets = ctx.nested_chain_offsets.clone();
         cg.nested_func_rename_counter = ctx.nested_func_rename_counter;
-        cg.func_param_types = ctx.func_param_types;
+        cg.func_param_types = ctx.func_param_types.clone();
         // 程序级符号事实下行：worker 从同一份 `defined_funcs`/`func_sizes` 出发，
         // 上行时只多不少 ⇒ 合并可以「只插缺的」（见 `SymbolFacts`）。
-        cg.defined_funcs = ctx.facts.defined_funcs;
-        cg.func_sizes = ctx.facts.func_sizes;
-        cg.error_attr_fns = ctx.error_attr_fns;
-        cg.global_homes = ctx.global_homes;
-        cg.rodata = ctx.rodata;
-        cg.string_pool = ctx.string_pool;
+        cg.defined_funcs = ctx.facts.defined_funcs.clone();
+        cg.func_sizes = ctx.facts.func_sizes.clone();
+        cg.error_attr_fns = ctx.error_attr_fns.clone();
+        cg.global_homes = ctx.global_homes.clone();
+        cg.rodata = rodata;
+        cg.string_pool = string_pool;
         cg.text_align = ctx.text_align;
-        cg.complete_struct_types = ctx.complete_struct_types;
+        cg.complete_struct_types = ctx.complete_struct_types.clone();
         // worker 的标号游标从分区基址起号。这是消除「每个 worker 都从 .L0 开始」
         // 那一路径同名覆盖的唯一插入点: `fresh_label` 本身不动, 保持单一真源。
-        cg.next_label = ctx.label_base;
-        cg.addr_escaped = ctx.addr_escaped;
+        cg.next_label = label_base;
+        cg.addr_escaped = ctx.addr_escaped.clone();
         cg.addr_escaped_done = true;
-        cg.asm_operand_names = ctx.asm_operand_names;
+        cg.asm_operand_names = ctx.asm_operand_names.clone();
         cg.asm_operand_names_done = true;
         cg
     }
@@ -195,15 +217,16 @@ impl Codegen {
         prog: &Program,
     ) -> FuncEmitChunk {
         let keep_insn_records = template.emit_asm_text;
-        let mut c = template.clone();
         // The worker owns the persistent baseline rodata/string_pool buffers.
         // Move them into the fresh per-function Codegen and restore them to the
         // snapshot state after extracting this function's delta.
-        c.rodata = std::mem::take(rodata);
-        c.string_pool = std::mem::take(string_pool);
-        c.label_base = label_base;
-        c.label_span = label_span;
-        let mut cg = Self::codegen_from_parallel(c);
+        let mut cg = Self::codegen_from_parallel_parts(
+            template,
+            std::mem::take(rodata),
+            std::mem::take(string_pool),
+            label_base,
+            label_span,
+        );
         cg.compile_func_l1(f, prog);
         // 本函数实际用掉的标号数。worker 内部就闭合 (不跨函数取号), 因此该值与
         // 调度 / 核数无关。

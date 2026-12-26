@@ -973,6 +973,11 @@ fn emit_cmp(cg: &mut Codegen, lhs: Value, rhs: Value, width: u8) {
         _ => return,
     };
     match rhs {
+        Value::Imm(0) => {
+            // `cmp r, 0` and `test r, r` set ZF/SF/PF identically and both
+            // clear CF/OF, so use the shorter TST encoding (TEST r, r).
+            emit_test_self(cg, Reg::Phys(PhysReg::gp(lhs)), width);
+        },
         Value::Imm(imm) => {
             let mut out = Vec::new();
             if width == 2 {
@@ -1043,8 +1048,11 @@ fn emit_setcc(cg: &mut Codegen, cc: Cc, dst_reg: Reg) {
     push_rex(&mut out, false, 0, 0, dst, dst >= 4);
     out.extend_from_slice(&[0x0F, cc_code(cc)]);
     out.push(modrm_reg(0, dst));
-    // movzx dst64, dst8
-    push_rex(&mut out, true, dst, 0, dst, false);
+    // movzx dst32, dst8 (32-bit destination zeroes the upper half, so this
+    // also produces the full 64-bit 0/1 value with a shorter encoding).
+    // Registers 4..7 need a REX prefix to encode spl/bpl/sil/dil; without it
+    // the same low-byte encoding decodes as ah/ch/dh/bh.
+    push_rex(&mut out, false, dst, 0, dst, dst >= 4);
     out.extend_from_slice(&[0x0F, 0xB6]);
     out.push(modrm_reg(dst, dst));
     emit(cg, &out);
@@ -1977,7 +1985,13 @@ fn emit_cmov_value(cg: &mut Codegen, dst: Reg, cc: Cc, then_: &Value, else_: &Va
     match else_ {
         Value::Reg(r) => {
             if let Some(s) = gp_of(*r) {
-                emit_mov_rr(cg, d, s, opw);
+                // When dst already aliases the else arm, any self move is
+                // redundant (even width-4: value bits are already there and
+                // the following cmov/return only observes the configured
+                // width).
+                if s != d {
+                    emit_mov_rr(cg, d, s, opw);
+                }
             }
         },
         Value::Imm(x) => emit_mov_imm(cg, d, *x, opw),
@@ -3962,7 +3976,7 @@ pub(crate) fn is_enabled_at(opt_level: u8) -> bool {
     match mode {
         0 => false,
         1 => true,
-        _ => opt_level >= 2,
+        _ => opt_level >= 1,
     }
 }
 
@@ -4230,6 +4244,40 @@ fn prune_unreachable_blocks(mir: &mut MirFunction) {
     }
 }
 
+/// P2: optimizer skipped the AST-roundtrip SSA pipeline for MIR-owned
+/// functions; run the same inner SSA passes directly on the SSA built here,
+/// then lower that single SSA to MIR (one SSA construction per function).
+fn optimize_mir_ssa(
+    ssa: &mut crate::ssa::ir::Function,
+    f: &FuncDecl,
+    cg: &Codegen,
+    sigs: &ProgramSigs,
+) {
+    let t = std::time::Instant::now();
+    let mut ran = false;
+    if cg.opt_level >= 2 && sigs.ssa_pass_funcs.contains(f.name.name.as_str()) {
+        ssa.fenv_access = sigs.fenv_access;
+        crate::ssa::passes::run_mir_ssa_passes(
+            ssa,
+            cg.opt_level,
+            cg.target.strict_aliasing,
+            &sigs.ssa_return_ranges,
+            &sigs.ssa_no_write_calls,
+        );
+        ran = true;
+    }
+    crate::ssa::known_bits::run(ssa);
+    if mir_time_enabled() && ran {
+        eprintln!(
+            "MIRSSA fn={} pass_us={} blocks={} insts={}",
+            f.name.name,
+            t.elapsed().as_micros(),
+            ssa.blocks.len(),
+            ssa.blocks.values().map(|b| b.insts.len()).sum::<usize>()
+        );
+    }
+}
+
 /// Lower a callee `f` to MIR for inlining into a caller.  Unlike the full
 /// `try_emit_function` pipeline this stops after lowering: no isel, no RA, no
 /// frame pass.  The inlined callee MIR is spliced into the caller and then the
@@ -4253,7 +4301,7 @@ pub(crate) fn lower_mir_for_inline(
         Some(&sigs.static_table_labels),
         Some(&sigs.volatile_globals),
     )?;
-    crate::ssa::known_bits::run(&mut ssa);
+    optimize_mir_ssa(&mut ssa, f, cg, sigs);
     let mut mir = lower::lower_function(&cf, &ssa, sigs, cg.target.frame_pointer)?;
     prune_unreachable_blocks(&mut mir);
     Some(mir)
@@ -4275,6 +4323,8 @@ pub(crate) fn prepare_tu(cg: &mut Codegen, prog: &Program) {
         cg.mir_program_sigs = Some(std::sync::Arc::new(lower::ProgramSigs::build_with_static_map(
             prog,
             Some(&cg.static_local_map),
+            cg.opt_level,
+            cg.ssa_pass_funcs.as_deref(),
         )));
     }
 }
@@ -4412,7 +4462,7 @@ pub(crate) fn try_emit_function(
     let Some(mut ssa) = ssa else {
         mir_bail!("ssa");
     };
-    crate::ssa::known_bits::run(&mut ssa);
+    optimize_mir_ssa(&mut ssa, f, cg, &sigs);
     let effective_name = f.name.name.as_str();
     if mir_dump_env("DCC_MIR_SSA_DUMP")
         .as_deref()

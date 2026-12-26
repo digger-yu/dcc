@@ -1135,6 +1135,55 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     } else {
         0
     };
+    // MIR 后端（x86_64、-O1 起默认、普通 C 源）自己拥有寄存器分配，
+    // `try_emit_function` 会先 `strip_auto_homes`。在该路径上跳过 legacy
+    // SSA regalloc 的 plan/deliver，避免为随后被丢弃的家做一次全函数
+    // 干涉/分裂分析；`DCC_SSA_REGALLOC=1` 可恢复旧行为做 A/B，
+    // `DCC_MIR=0` 或 MIR 不适用的目标/语言仍保留 legacy 家。
+    let mir_owns_ra = {
+        let low = file_name.to_ascii_lowercase();
+        let cpp = low.ends_with(".cpp")
+            || low.ends_with(".cc")
+            || low.ends_with(".cxx")
+            || low.ends_with(".c++")
+            || low.ends_with(".hpp");
+        // Keep the legacy home allocator when the user/self-tests ask for
+        // its diagnostics or A/B switches; normal MIR compilations skip
+        // the redundant plan/deliver because try_emit_function strips the
+        // homes again.
+        let diag_env = std::env::vars_os().any(|(k, _)| {
+            let k = k.to_string_lossy();
+            let timing_only = matches!(
+                k.as_ref(),
+                "DCC_MIR_TIME"
+                    | "DCC_MIR_STATS"
+                    | "DCC_MIR_DIAG"
+                    | "DCC_MIR_PASS_TIME"
+                    | "DCC_MIR_SSA_DUMP"
+            );
+            !timing_only
+                && (k == "DCC_EXT_POOL"
+                    || k == "DCC_OPT_SKIP"
+                    || k.starts_with("DCC_MIR")
+                    || k.starts_with("DCC_SSA")
+                    || k.starts_with("DCC_REGALLOC")
+                    || k.starts_with("DCC_HOME")
+                    || k.starts_with("DCC_PARAM_HOME")
+                    || k.starts_with("DCC_PIPE"))
+        });
+        let unified = std::env::var("DCC_UNIFIED_SSA").ok();
+        let base_ok = cfg.opt >= 1
+            && cfg.target.arch == crate::cli::Arch::X86_64
+            && !cfg.m16
+            && !cfg.sanitizers.any()
+            && !cpp
+            && std::env::var("DCC_SSA_REGALLOC").as_deref() != Ok("1");
+        match unified.as_deref() {
+            Some("0") => false,
+            Some("1") => base_ok,
+            _ => base_ok && !diag_env,
+        }
+    };
     crate::opt::optimize_with_full_target(
         &mut module,
         cfg.opt,
@@ -1151,10 +1200,11 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         matches!(
             crate::codegen::shared::homes::home_support(cfg.target.arch),
             crate::codegen::shared::homes::HomeSupport::StackAndRegister
-        ),
+        ) && !mir_owns_ra,
         // 注释式 `#pragma omp simd` 只有 x86_64 的汇编器会当注释吞掉（见
         // `loop_opt::parallelize_block`）。
         cfg.target.arch == crate::cli::Arch::X86_64,
+        mir_owns_ra,
     );
     phase("opt-passes");
     // sanitizer 插桩（AST 层）：必须排在 AST/SSA 优化**之后**。

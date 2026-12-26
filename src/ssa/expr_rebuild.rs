@@ -8,12 +8,12 @@
 //   `int_const_ty`) 在本文件唯一, 不要在 `rebuild.rs` 复制一份。
 
 use crate::ast::TyBox;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::ast::{BinOp, Expr, QualType, Type, UnOp};
 use crate::diagnostics::Span;
 
-use crate::ssa::ir::{Function, InstKind, Operand, SsaVar};
+use crate::ssa::ir::{Function, InstKind, Operand, SsaMap, SsaVar};
 
 /// SSA 变量 → AST `Ident` 的唯一出口。重建的多条路径共用一份构造，避免各自漂移。
 ///
@@ -24,7 +24,7 @@ use crate::ssa::ir::{Function, InstKind, Operand, SsaVar};
 fn ssa_ident_expr(name: &str, v: &SsaVar) -> Expr {
     Expr::Ident {
         name: crate::ast::Ident {
-            name: name.to_string().into(),
+            name: name.into(),
             span: v.span.clone(),
         },
         span: v.span.clone(),
@@ -35,23 +35,23 @@ fn ssa_ident_expr(name: &str, v: &SsaVar) -> Expr {
 /// 解析操作数: 先查 subst 内联映射, 再回退到基础名。
 pub(super) fn resolve_operand(
     o: &Operand,
-    env: &HashMap<String, SsaVar>,
-    subst: &HashMap<String, Option<Expr>>,
+    env: &SsaMap<SsaVar>,
+    subst: &SsaMap<Option<Expr>>,
     func: &Function,
 ) -> Expr {
     match o {
         Operand::Var(v) => {
-            let ssa_name = v.name();
-            if let Some(Some(expr)) = subst.get(&ssa_name) {
+            if let Some(Some(expr)) = subst.get(v) {
                 return expr.clone();
             }
             // 非内联: 用该版本在 AST 里的局部名（同基名的版本被分了
             // 不同的家时，它们不再塌缩成同一个变量）。没分裂时就是基名。
-            if let Some(found) = env.get(&ssa_name) {
-                ssa_ident_expr(&func.local_splits.ast_name(found), v)
+            let name = if let Some(found) = env.get(v) {
+                func.local_splits.ast_name_cow(found)
             } else {
-                ssa_ident_expr(&func.local_splits.ast_name(v), v)
-            }
+                func.local_splits.ast_name_cow(v)
+            };
+            ssa_ident_expr(&name, v)
         },
         _ => operand_to_expr(o, env, func),
     }
@@ -431,14 +431,14 @@ fn unary_result_ty(dest_ty: Option<&Type>, op: &UnOp, inner_ty: &Type) -> Type {
 /// 常量传播或 cast 折叠抹成无类型 `Operand::Int` 后，只有按指令还能找回它们在 AST 里的类型。
 pub(super) fn inst_to_expr_resolved(
     kind: &InstKind,
-    subst: &HashMap<String, Option<Expr>>,
+    subst: &SsaMap<Option<Expr>>,
     inst_span: &Span,
     func: &Function,
     inst_dest: Option<&SsaVar>,
 ) -> Expr {
     let sp = inst_span.clone();
     let dest_ty: Option<&Type> = inst_dest.map(|d| &d.ty);
-    let fake_env: HashMap<String, SsaVar> = HashMap::new();
+    let fake_env: SsaMap<SsaVar> = SsaMap::new();
     match kind {
         InstKind::VaArg { ap, ty } => Expr::VaArg {
             ap: Box::new(resolve_operand(ap, &fake_env, subst, func)),
@@ -456,7 +456,7 @@ pub(super) fn inst_to_expr_resolved(
             // 裸 `Expr::Int` 时改动 `ty`，带类型的 Var / 临时量一律不碰。
             let mut ty_from_inst_slot = false;
             if let Some(d) = inst_dest {
-                if let Some((lt, rt)) = func.bin_operand_ty(&d.name()) {
+                if let Some((lt, rt)) = func.bin_operand_ty_var(d) {
                     restore_int_operand_ty(&mut l_expr, &lt);
                     restore_int_operand_ty(&mut r_expr, &rt);
                     ty_from_inst_slot = true;
@@ -626,7 +626,7 @@ pub(super) fn inst_to_expr_resolved(
             // （判据与记账条件见 [`crate::ssa::ir::Function::call_arg_tys`]）。
             // 只碰裸整常量：带类型的 Var / 嵌套表达式一律不动。
             if let Some(d) = inst_dest {
-                if let Some(tys) = func.call_arg_ty(&d.name()) {
+                if let Some(tys) = func.call_arg_ty_var(d) {
                     for (a, t) in call_args.iter_mut().zip(tys.iter()) {
                         restore_int_operand_ty(a, t);
                     }
@@ -1036,21 +1036,22 @@ pub(super) fn op_count_in_kind(kind: &InstKind, name: &str) -> usize {
 
 pub(super) fn op_count_in_op(o: &Operand, name: &str) -> usize {
     if let Operand::Var(v) = o {
-        if v.name() == name {
+        if v.name_eq(name) {
             return 1;
         }
     }
     0
 }
 
-fn operand_to_expr(o: &Operand, env: &HashMap<String, SsaVar>, func: &Function) -> Expr {
+fn operand_to_expr(o: &Operand, env: &SsaMap<SsaVar>, func: &Function) -> Expr {
     match o {
         Operand::Var(v) => {
-            if let Some(found) = env.get(&v.name()) {
-                ssa_ident_expr(&func.local_splits.ast_name(found), v)
+            let name = if let Some(found) = env.get(v) {
+                func.local_splits.ast_name_cow(found)
             } else {
-                ssa_ident_expr(&func.local_splits.ast_name(v), v)
-            }
+                func.local_splits.ast_name_cow(v)
+            };
+            ssa_ident_expr(&name, v)
         },
         // 🔴 `D963`：代入时带进来的类型原样交回 ⇒ `infer_binop_type` 从操作数类型推出的
         // 常见算术转换才与 C 一致（无符号侧不许被量级猜成带符号）。
@@ -1122,7 +1123,7 @@ fn operand_to_expr(o: &Operand, env: &HashMap<String, SsaVar>, func: &Function) 
 }
 
 /// 将 SSA 指令的 kind 转换为 AST 表达式 (右侧值)。
-fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function) -> Expr {
+fn inst_to_expr(kind: &InstKind, env: &SsaMap<SsaVar>, func: &Function) -> Expr {
     let sp = Span::point("ssa", 0, 0);
     match kind {
         InstKind::VaArg { ap, ty } => Expr::VaArg {

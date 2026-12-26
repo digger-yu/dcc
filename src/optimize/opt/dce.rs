@@ -2206,74 +2206,84 @@ fn fwd_trace_on() -> bool {
 /// 清空表 —— 那条路径刚好绕过了 `x = C`。
 fn propagate_const_stores_forward(module: &mut Module) -> bool {
     let prog = module.source_mut();
-    let mut changed = false;
-    for decl in &mut prog.decls {
-        let Decl::Func(f) = decl else { continue };
-        // 形参名单与类型先取出来（`params` 与 `body` 同时可变借同一个 `f` 会撞 borrowck）
-        let mut params: HashMap<String, crate::ast::Type> = HashMap::new();
-        for p in &f.params {
-            if let Some(n) = &p.name {
-                params.insert(n.name.to_string(), p.ty.clone());
+    let changed = std::sync::atomic::AtomicBool::new(false);
+    crate::optimize::par::par_for_decls(&mut prog.decls, |decl| {
+        if let Decl::Func(f) = decl {
+            if propagate_const_stores_forward_func(f) {
+                changed.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        let Some(body) = &mut f.body else { continue };
-        // 名字轴：收全函数（含嵌套块）里「整型标量 + 只声明一次」的局部。
-        //
-        // 为什么必须下探：内联产生的形参临时量（`bool __inl10338$rv = false;`）就声明在
-        // for/if 的块里，只看函数体顶层会把它们全漏掉 —— `mm/vmstat.o` 的 2 条
-        // `__compiletime_assert_483/485` 就是 `if (__inl10338$rv)` 判不出来：
-        // `vmstat_item_print_in_thp()` 的 `return false;` 桩已经把值写进那个临时量，
-        // 位置轴只沿顶层走则一次也代不回去。
-        //
-        // goto 跳过初始化这一层不靠名字轴防：位置轴每进入一层新表，只在**看到存储的那一刻**
-        // 才把名字放进去（声明带初值也算存储），而 goto 目标标号会当场清表。
-        let mut decl_counts: HashMap<String, usize> = HashMap::new();
-        count_var_decls(&body.items, &mut decl_counts);
-        let mut qual: HashMap<String, crate::ast::Type> = params.clone();
-        collect_forward_candidates(&body.items, &decl_counts, &mut qual);
-        qual.retain(|n, ty| !params.contains_key(n) || is_int_scalar_for_cprop(ty));
-        // 地址逃逸/asm/自增自减这三类全局危害（与写值无关）⇒ 这个函数里整支作废。
-        // `const` 对象的取地址不算危害（写 const 对象是未定义行为），所以这里要把
-        // 哪些名字是 const 声明一并喂给判据。
-        // 哪些候选名是 `const` 声明：①地址逃逸判据（写 const 对象是 UB，取地址不算脏）；
-        // ②位置轴的 `vals` 要把它随常量值一起记下来（见 [`forward_items`] 的写入点）。
-        let mut const_objs: std::collections::HashSet<String> = std::collections::HashSet::new();
-        collect_const_decl_names(&body.items, &mut const_objs);
-        let probe: HashMap<String, (i128, bool)> = qual
-            .keys()
-            .map(|n| (n.clone(), (0, const_objs.contains(n))))
-            .collect();
-        let mut hazard: std::collections::HashSet<String> = std::collections::HashSet::new();
-        collect_cprop_disqualifiers(&body.items, &probe, &mut hazard, true);
-        qual.retain(|n, _| !hazard.contains(n));
-        // 排障用：本 pass 的失败几乎全是「候选名根本没进表」或「某一条存储没被认出」，
-        // 而这两件事从产物上看不出来（现场：`folio_is_zone_device()` 两层内联链的
-        // `__inl0$rv = 0` 折不掉，`mm/swap.o` 留下 `free_zone_device_folio` 引用）。
-        // 只在显式开了开关时才打印，且不参与任何判据。
-        if fwd_trace_on() {
-            let mut ks: Vec<&String> = qual.keys().collect();
-            ks.sort();
-            let mut hz: Vec<&String> = hazard.iter().collect();
-            hz.sort();
-            eprintln!("FWD| fn={} qual={:?} hazard={:?}", f.name.name, ks, hz);
+    });
+    changed.load(std::sync::atomic::Ordering::Relaxed)
+}
+fn propagate_const_stores_forward_func(f: &mut crate::ast::FuncDecl) -> bool {
+    let mut changed = false;
+    // 形参名单与类型先取出来（`params` 与 `body` 同时可变借同一个 `f` 会撞 borrowck）
+    let mut params: HashMap<String, crate::ast::Type> = HashMap::new();
+    for p in &f.params {
+        if let Some(n) = &p.name {
+            params.insert(n.name.to_string(), p.ty.clone());
         }
-        if qual.is_empty() {
-            continue;
-        }
-        // 位置轴：有 goto 指向的标号（含 asm goto 跳出目标），外加**每个标号的进入边数**
-        // （`goto_edges` 不聚重，与 `goto_targets` 出自同一个遍历）。
-        let facts = crate::ast_dispatch::collect(body);
-        let mut edges: HashMap<String, usize> = HashMap::new();
-        for n in &facts.goto_edges {
-            *edges.entry(n.clone()).or_insert(0) += 1;
-        }
-        let axis = FwdAxis {
-            targets: facts.goto_targets.into_iter().collect(),
-            edges,
-            const_objs,
-        };
-        changed |= forward_items(&mut body.items, &qual, &axis);
     }
+    let Some(body) = &mut f.body else {
+        return false;
+    };
+    // 名字轴：收全函数（含嵌套块）里「整型标量 + 只声明一次」的局部。
+    //
+    // 为什么必须下探：内联产生的形参临时量（`bool __inl10338$rv = false;`）就声明在
+    // for/if 的块里，只看函数体顶层会把它们全漏掉 —— `mm/vmstat.o` 的 2 条
+    // `__compiletime_assert_483/485` 就是 `if (__inl10338$rv)` 判不出来：
+    // `vmstat_item_print_in_thp()` 的 `return false;` 桩已经把值写进那个临时量，
+    // 位置轴只沿顶层走则一次也代不回去。
+    //
+    // goto 跳过初始化这一层不靠名字轴防：位置轴每进入一层新表，只在**看到存储的那一刻**
+    // 才把名字放进去（声明带初值也算存储），而 goto 目标标号会当场清表。
+    let mut decl_counts: HashMap<String, usize> = HashMap::new();
+    count_var_decls(&body.items, &mut decl_counts);
+    let mut qual: HashMap<String, crate::ast::Type> = params.clone();
+    collect_forward_candidates(&body.items, &decl_counts, &mut qual);
+    qual.retain(|n, ty| !params.contains_key(n) || is_int_scalar_for_cprop(ty));
+    // 地址逃逸/asm/自增自减这三类全局危害（与写值无关）⇒ 这个函数里整支作废。
+    // `const` 对象的取地址不算危害（写 const 对象是未定义行为），所以这里要把
+    // 哪些名字是 const 声明一并喂给判据。
+    // 哪些候选名是 `const` 声明：①地址逃逸判据（写 const 对象是 UB，取地址不算脏）；
+    // ②位置轴的 `vals` 要把它随常量值一起记下来（见 [`forward_items`] 的写入点）。
+    let mut const_objs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    collect_const_decl_names(&body.items, &mut const_objs);
+    let probe: HashMap<String, (i128, bool)> = qual
+        .keys()
+        .map(|n| (n.clone(), (0, const_objs.contains(n))))
+        .collect();
+    let mut hazard: std::collections::HashSet<String> = std::collections::HashSet::new();
+    collect_cprop_disqualifiers(&body.items, &probe, &mut hazard, true);
+    qual.retain(|n, _| !hazard.contains(n));
+    // 排障用：本 pass 的失败几乎全是「候选名根本没进表」或「某一条存储没被认出」，
+    // 而这两件事从产物上看不出来（现场：`folio_is_zone_device()` 两层内联链的
+    // `__inl0$rv = 0` 折不掉，`mm/swap.o` 留下 `free_zone_device_folio` 引用）。
+    // 只在显式开了开关时才打印，且不参与任何判据。
+    if fwd_trace_on() {
+        let mut ks: Vec<&String> = qual.keys().collect();
+        ks.sort();
+        let mut hz: Vec<&String> = hazard.iter().collect();
+        hz.sort();
+        eprintln!("FWD| fn={} qual={:?} hazard={:?}", f.name.name, ks, hz);
+    }
+    if qual.is_empty() {
+        return false;
+    }
+    // 位置轴：有 goto 指向的标号（含 asm goto 跳出目标），外加**每个标号的进入边数**
+    // （`goto_edges` 不聚重，与 `goto_targets` 出自同一个遍历）。
+    let facts = crate::ast_dispatch::collect(body);
+    let mut edges: HashMap<String, usize> = HashMap::new();
+    for n in &facts.goto_edges {
+        *edges.entry(n.clone()).or_insert(0) += 1;
+    }
+    let axis = FwdAxis {
+        targets: facts.goto_targets.into_iter().collect(),
+        edges,
+        const_objs,
+    };
+    changed |= forward_items(&mut body.items, &qual, &axis);
     changed
 }
 

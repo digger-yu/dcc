@@ -3,7 +3,7 @@ use crate::ast::TyBox;
 use crate::diagnostics::Span;
 
 use crate::ast::{BinOp, Block, BlockItem, Decl, Expr, FuncDecl, QualType, Stmt, Type};
-use std::collections::HashSet;
+use crate::common::fast_hash::{FastMap as HashMap, FastSet as HashSet};
 
 use crate::ssa::cfg::{
     compute_dominators, compute_ipdoms, find_loop_body_multi, is_back_edge, term_succs,
@@ -1608,7 +1608,7 @@ fn shape_probe_report(func: &Function) -> String {
 /// 沿「无语句、无 phi、仍在循环外」的 `Jump` 链折叠桩块（break 的空壳落点）。
 fn probe_fold_stub(target: &str, func: &Function, body: &HashSet<String>) -> String {
     let mut cur = target.to_string();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::default();
     loop {
         if !seen.insert(cur.clone()) {
             return cur;
@@ -2298,13 +2298,12 @@ fn call_arg_ty_records_builtin_argument_width() {
 /// 循环出口归属、MSF 跨块转发……），一个把「a 支配 b」答错的实现完全可以产出
 /// 同样大小的目标文件，错值要等到某个特定的 CFG 才露。集合版是这段历史的真源，
 /// 保留它作为 oracle，比再写一遍「我以为 CHK 是对的」强。
-fn dominators_reference(func: &Function) -> std::collections::HashMap<String, HashSet<String>> {
-    use std::collections::HashMap;
-    let mut doms: HashMap<String, HashSet<String>> = HashMap::new();
+fn dominators_reference(func: &Function) -> HashMap<String, HashSet<String>> {
+    let mut doms: HashMap<String, HashSet<String>> = HashMap::default();
     if !func.blocks.contains_key(&func.entry) {
         return doms;
     }
-    let mut preds: HashMap<String, Vec<String>> = HashMap::new();
+    let mut preds: HashMap<String, Vec<String>> = HashMap::default();
     for name in ordered_block_names(func) {
         let Some(bb) = func.blocks.get(&name) else {
             continue;
@@ -2324,14 +2323,14 @@ fn dominators_reference(func: &Function) -> std::collections::HashMap<String, Ha
         order.push(bb.to_string());
     }
     let mut post = Vec::new();
-    dfs(&func.entry, func, &mut HashSet::new(), &mut post);
+    dfs(&func.entry, func, &mut HashSet::default(), &mut post);
     post.reverse();
     let all: HashSet<String> = func.blocks.keys().cloned().collect();
     for b in func.blocks.keys() {
         doms.insert(b.clone(), all.clone());
     }
     doms.insert(func.entry.clone(), {
-        let mut s = HashSet::new();
+        let mut s = HashSet::default();
         s.insert(func.entry.clone());
         s
     });
@@ -2361,7 +2360,7 @@ fn dominators_reference(func: &Function) -> std::collections::HashMap<String, Ha
     let rpo: HashSet<&str> = post.iter().map(|s| s.as_str()).collect();
     for b in func.blocks.keys() {
         if !rpo.contains(b.as_str()) {
-            let mut s = HashSet::new();
+            let mut s = HashSet::default();
             s.insert(b.clone());
             doms.insert(b.clone(), s);
         }

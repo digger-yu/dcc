@@ -924,16 +924,18 @@ pub(crate) fn walk_stmt_ref<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
 /// 循环/分支条件上的排除值窄化（详见 [`narrow_switch_cases`]）。
 fn narrow_switch_by_excluded_guard(module: &mut Module) -> bool {
     let prog = module.source_mut();
-    let mut changed = false;
-    for decl in &mut prog.decls {
+    let changed = std::sync::atomic::AtomicBool::new(false);
+    crate::optimize::par::par_for_decls(&mut prog.decls, |decl| {
         if let Decl::Func(f) = decl {
-            let Some(body) = &mut f.body else { continue };
+            let Some(body) = &mut f.body else { return };
             let pins = build_pins(body);
             let mut facts: Vec<(String, i128)> = Vec::new();
-            changed |= narrow_items(&mut body.items, &mut facts, &pins);
+            if narrow_items(&mut body.items, &mut facts, &pins) {
+                changed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
-    }
-    changed
+    });
+    changed.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// 把一项认成「`x = <整常量>`」：左边必须是裸名字，右边必须折成一个整常量。

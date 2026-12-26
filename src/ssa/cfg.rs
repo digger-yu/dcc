@@ -7,7 +7,7 @@
 //   结构不变式判据 (dangling_refs / duplicate_ssa_defs)。
 // 不放什么: 合法性判据以外的任何 IR 改写。
 
-use std::collections::{HashMap, HashSet};
+use crate::common::fast_hash::{FastMap as HashMap, FastSet as HashSet, FastStrBuildHasher};
 
 use crate::ssa::ir::{collect_uses_kind, collect_uses_operand, Function, Terminator};
 
@@ -41,7 +41,7 @@ pub(super) fn term_succs(term: &Terminator) -> Vec<&str> {
 /// 已 pub：循环识别同样只能从终结符派生前驱 —— `bb.preds` 是构造期缓存，改过
 /// terminator 即脏，另写一份派生逻辑必然与这里漂移。
 pub(super) fn collect_all_preds(func: &Function) -> HashMap<String, Vec<String>> {
-    let mut preds: HashMap<String, Vec<String>> = HashMap::new();
+    let mut preds: HashMap<String, Vec<String>> = HashMap::default();
     // 遍历序必须确定。直接 `for (name, bb) in &func.blocks` 迭代的是 HashMap,
     // 进程随机哈希种子会让同一个目标块的前驱列表每次给出不同顺序 —— 集合
     // 内容不变, 但这个序会随 `refresh_cfg` 写进 `bb.preds` 缓存, 于是
@@ -98,7 +98,7 @@ impl Dominators {
     pub(crate) fn empty() -> Self {
         Self {
             names: Vec::new(),
-            index: HashMap::new(),
+            index: HashMap::default(),
             idom: Vec::new(),
             tin: Vec::new(),
             tout: Vec::new(),
@@ -197,7 +197,8 @@ pub(super) fn compute_dominators(func: &Function) -> Dominators {
     // 1. 确定序编号（`ordered_block_names`：创建序 + 未登记块按名字排序）。
     let names = ordered_block_names(func);
     let n = names.len();
-    let mut index: HashMap<String, usize> = HashMap::with_capacity(n);
+    let mut index: HashMap<String, usize> =
+        HashMap::with_capacity_and_hasher(n, FastStrBuildHasher);
     for (i, name) in names.iter().enumerate() {
         index.insert(name.clone(), i);
     }
@@ -328,7 +329,7 @@ pub(super) fn compute_dominators(func: &Function) -> Dominators {
 /// GVN 曾因「拒绝第二次改写同一源名但仍记录删除」造出过 `if (_tbin_2)` 这种引用。
 /// 把它做成可调用的谓词, 单测就能把该不变式长期钉住。
 pub(super) fn dangling_refs(func: &Function) -> Vec<String> {
-    let mut defined: HashSet<String> = HashSet::new();
+    let mut defined: HashSet<String> = HashSet::default();
     for p in &func.params {
         defined.insert(p.name());
     }
@@ -384,8 +385,8 @@ pub(super) fn dangling_refs(func: &Function) -> Vec<String> {
 /// 错值。已删的 SSA 层伪 `loop_tiling`（“把纯运算指令复制一份追加”）就是这条
 /// 不变式的真实反例，当时实测 -O3 得 38 而应 32。
 pub(super) fn duplicate_ssa_defs(func: &Function) -> Vec<String> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut dup: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::default();
+    let mut dup: HashSet<String> = HashSet::default();
     for bb in func.blocks.values() {
         for phi in &bb.phis {
             if !seen.insert(phi.dest.name()) {
@@ -461,7 +462,7 @@ pub(crate) fn find_loop_body_multi(
     header: &str,
     latches: &[String],
 ) -> Vec<String> {
-    let mut body: HashSet<String> = HashSet::new();
+    let mut body: HashSet<String> = HashSet::default();
     body.insert(header.to_string());
     // Reverse DFS from every latch, not going through header
     let mut stack: Vec<String> = latches
@@ -493,21 +494,66 @@ pub(crate) fn find_loop_body_multi(
 /// 迭代序由进程随机种子决定。任何“递增编号”或“首个胜出”型逻辑（如 alias set id、
 /// 变量类型/声明序）一旦建立在它之上, 就会泄漏到产物字节里。同时保留
 /// `block_order` 未能覆盖的块, 以免新增块静默丢失。
-pub(super) fn ordered_block_names(func: &Function) -> Vec<String> {
-    let mut emitted: HashSet<String> = HashSet::new();
-    let mut out: Vec<String> = Vec::with_capacity(func.blocks.len());
+pub(super) fn ordered_block_names_ref(func: &Function) -> Vec<&str> {
+    let mut emitted: HashSet<&str> =
+        HashSet::with_capacity_and_hasher(func.blocks.len(), FastStrBuildHasher);
+    let mut out: Vec<&str> = Vec::with_capacity(func.blocks.len());
     for n in &func.block_order {
-        if func.blocks.contains_key(n) && emitted.insert(n.clone()) {
-            out.push(n.clone());
+        if func.blocks.contains_key(n) && emitted.insert(n.as_str()) {
+            out.push(n.as_str());
         }
     }
-    let mut rest: Vec<&String> = func
+    let mut rest: Vec<&str> = func
         .blocks
         .keys()
-        .filter(|k| !emitted.contains(k.as_str()))
+        .map(String::as_str)
+        .filter(|k| !emitted.contains(k))
         .collect();
-    rest.sort();
-    out.extend(rest.into_iter().cloned());
+    rest.sort_unstable();
+    out.extend(rest);
+    out
+}
+
+pub(super) fn ordered_block_names(func: &Function) -> Vec<String> {
+    ordered_block_names_ref(func)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Precompute the set of block names that are targets of a back edge once per
+/// rebuild / CFG analysis.  `is_cycle_entry` used to rescan every block (and
+/// allocate a successor vec per block) for each visited block, giving O(B²).
+pub(crate) fn cycle_headers(func: &Function, doms: &Dominators) -> HashSet<String> {
+    let mut out: HashSet<String> = HashSet::default();
+    for (name, bb) in &func.blocks {
+        let mut check = |to: &str| {
+            if is_back_edge(name, to, doms) {
+                out.insert(to.to_owned());
+            }
+        };
+        match &bb.term {
+            Terminator::Jump(t) => check(t),
+            Terminator::Branch { t, f, .. } => {
+                check(t);
+                check(f);
+            },
+            Terminator::SwitchTable {
+                targets, default, ..
+            } => {
+                for t in targets {
+                    check(t);
+                }
+                check(default);
+            },
+            Terminator::Dispatch { targets, .. } => {
+                for t in targets {
+                    check(t);
+                }
+            },
+            Terminator::Ret { .. } | Terminator::Unreachable => {},
+        }
+    }
     out
 }
 
@@ -541,7 +587,7 @@ pub(super) fn is_cycle_entry(bb_name: &str, func: &Function, doms: &Dominators) 
 
 /// 计算每个块的前驱个数 (含回边; 同一终结符重复的目标只计一次)。
 pub(super) fn predecessor_counts(func: &Function) -> HashMap<String, usize> {
-    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut counts: HashMap<String, usize> = HashMap::default();
     for bb in func.blocks.values() {
         let mut succs: Vec<&str> = Vec::new();
         match &bb.term {
@@ -565,7 +611,7 @@ pub(super) fn predecessor_counts(func: &Function) -> HashMap<String, usize> {
             },
             Terminator::Ret { .. } | Terminator::Unreachable => {},
         }
-        let mut uniq: HashSet<&str> = HashSet::new();
+        let mut uniq: HashSet<&str> = HashSet::default();
         for s in succs {
             if uniq.insert(s) {
                 *counts.entry(s.to_string()).or_insert(0) += 1;
@@ -591,7 +637,7 @@ pub(super) fn compute_ipdoms(func: &Function) -> HashMap<String, String> {
     /// 虚拟出口: 所有 `return` 块的共同后继。
     const EXIT: &str = "\u{1}[postdom-exit]";
     // 1. 正向后继 (`Ret` 额外指向虚拟出口)
-    let mut succs: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut succs: HashMap<&str, Vec<&str>> = HashMap::default();
     for (name, bb) in &func.blocks {
         let mut v: Vec<&str> = term_succs(&bb.term);
         if matches!(bb.term, Terminator::Ret { .. }) {
@@ -600,7 +646,7 @@ pub(super) fn compute_ipdoms(func: &Function) -> HashMap<String, String> {
         succs.insert(name.as_str(), v);
     }
     // 2. 反向边
-    let mut rev: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut rev: HashMap<&str, Vec<&str>> = HashMap::default();
     rev.entry(EXIT).or_default();
     for (from, ss) in &succs {
         for s in ss {
@@ -609,7 +655,7 @@ pub(super) fn compute_ipdoms(func: &Function) -> HashMap<String, String> {
     }
     // 3. 反向 CFG 的逆后序 (RPO) 与编号
     let mut post: Vec<&str> = Vec::new();
-    let mut visited: HashSet<&str> = HashSet::new();
+    let mut visited: HashSet<&str> = HashSet::default();
     visited.insert(EXIT);
     let mut stack: Vec<(&str, usize)> = vec![(EXIT, 0)];
     // `last().copied()`：`(&str, usize)` 是 Copy，先取值再匹配，循环体里
@@ -646,7 +692,7 @@ pub(super) fn compute_ipdoms(func: &Function) -> HashMap<String, String> {
     // 注意两张表用途不同:**遍历序**用反向图的邻接 (`rev`, 即从出口能走到谁),
     // 而求 `n` 的直接后支配者要看的是反向图的**前驱** = 正向 CFG 的**后继**
     // (`succs[n]`) —— 混用 `rev` 会把所有块的 idom 算成空。
-    let mut idom: HashMap<&str, &str> = HashMap::new();
+    let mut idom: HashMap<&str, &str> = HashMap::default();
     idom.insert(EXIT, EXIT);
     let mut changed = true;
     while changed {
@@ -675,7 +721,7 @@ pub(super) fn compute_ipdoms(func: &Function) -> HashMap<String, String> {
         }
     }
     // 5. 去掉虚拟出口与自己, 只留真实块名的后支配关系
-    let mut out: HashMap<String, String> = HashMap::new();
+    let mut out: HashMap<String, String> = HashMap::default();
     for (n, d) in idom {
         if n == EXIT || d == EXIT || n == d {
             continue;

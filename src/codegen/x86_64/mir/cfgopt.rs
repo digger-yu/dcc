@@ -20,7 +20,8 @@
 // dispatch table or carrying a source label alias are pinned, and dataflow
 // rewrites require single definitions so no value is merged across paths.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use crate::common::fast_hash::{FastMap as HashMap, FastSet as HashSet, FastStrBuildHasher};
+use std::collections::{BTreeSet, VecDeque};
 
 use super::ir::*;
 use super::regalloc::{
@@ -32,9 +33,9 @@ use super::regalloc::{
 /// three rounds; the bound only guards against a pathological rewrite cycle.
 const MAX_ROUNDS: usize = 8;
 
-pub(crate) fn optimize(mir: &mut MirFunction) {
-    remove_redundant_narrow_self_moves(mir);
-    cfg_fixpoint(mir);
+pub(crate) fn optimize(mir: &mut MirFunction) -> bool {
+    let mut any_changed = remove_redundant_narrow_self_moves(mir);
+    any_changed |= cfg_fixpoint(mir);
     let (mut live_after, mut defs) = compute_live_and_defs(mir);
     // Phi copies are often routed through an intermediate merge block (and
     // its single-predecessor successor), producing a copy into the merge phi
@@ -46,6 +47,7 @@ pub(crate) fn optimize(mir: &mut MirFunction) {
         if !fold_phi_copy_chains(mir, &live_after) {
             break;
         }
+        any_changed = true;
         let next = compute_live_and_defs(mir);
         live_after = next.0;
         defs = next.1;
@@ -54,14 +56,14 @@ pub(crate) fn optimize(mir: &mut MirFunction) {
         let mut changed = false;
         if fold_two_address(mir, &live_after, &defs) {
             changed = true;
-            cfg_fixpoint(mir);
+            any_changed |= cfg_fixpoint(mir);
             let next = compute_live_and_defs(mir);
             live_after = next.0;
             defs = next.1;
         }
         if copy_propagate(mir, &live_after, &defs) {
             changed = true;
-            cfg_fixpoint(mir);
+            any_changed |= cfg_fixpoint(mir);
             let next = compute_live_and_defs(mir);
             live_after = next.0;
             defs = next.1;
@@ -69,21 +71,24 @@ pub(crate) fn optimize(mir: &mut MirFunction) {
         if !changed {
             break;
         }
+        any_changed = true;
     }
     if remove_redundant_narrow_self_moves(mir) {
-        cfg_fixpoint(mir);
+        any_changed |= cfg_fixpoint(mir);
     }
-    remove_unreachable(mir);
+    any_changed |= remove_unreachable(mir);
+    any_changed
 }
 
 /// Re-run only the structural CFG cleanup.  `isel` calls this after
 /// `cleanup_machine` has folded away the last instructions of an SSA edge
 /// block, so the now-empty block is threaded or merged before RA.
-pub(crate) fn cleanup_cfg(mir: &mut MirFunction) {
-    cfg_fixpoint(mir);
+pub(crate) fn cleanup_cfg(mir: &mut MirFunction) -> bool {
+    cfg_fixpoint(mir)
 }
 
-fn cfg_fixpoint(mir: &mut MirFunction) {
+fn cfg_fixpoint(mir: &mut MirFunction) -> bool {
+    let mut any = false;
     for _ in 0..MAX_ROUNDS {
         let mut changed = false;
         changed |= remove_unreachable(mir);
@@ -94,11 +99,13 @@ fn cfg_fixpoint(mir: &mut MirFunction) {
         if !changed {
             break;
         }
+        any = true;
     }
+    any
 }
 
 fn pinned_blocks(mir: &MirFunction) -> HashSet<u32> {
-    let mut pinned = HashSet::new();
+    let mut pinned = HashSet::default();
     pinned.insert(mir.entry);
     for bb in &mir.blocks {
         if let MirTerm::IndirectJump { targets, .. } = &bb.term {
@@ -113,11 +120,21 @@ fn pinned_blocks(mir: &MirFunction) -> HashSet<u32> {
     pinned
 }
 
-fn def_counts(mir: &MirFunction) -> HashMap<Reg, usize> {
-    let mut defs: HashMap<Reg, usize> = HashMap::new();
+fn def_counts(mir: &MirFunction) -> Vec<u32> {
+    let mut defs = vec![0u32; mir.vregs.len()];
     for bb in &mir.blocks {
         for inst in &bb.insts {
-            visit_inst_uses_defs(&inst.kind, |_| {}, |r| *defs.entry(r).or_insert(0) += 1);
+            visit_inst_uses_defs(
+                &inst.kind,
+                |_| {},
+                |r| {
+                    if let Reg::Virt(v) = r {
+                        if let Some(c) = defs.get_mut(v as usize) {
+                            *c += 1;
+                        }
+                    }
+                },
+            );
         }
     }
     defs
@@ -125,8 +142,12 @@ fn def_counts(mir: &MirFunction) -> HashMap<Reg, usize> {
 
 /// Definition counts treating `Mov d,x; Alu d,y` as one logical definition of
 /// `d` (the two-address op writes the value the move produced in place).
-fn accumulate_logical_defs(insts: &[super::ir::MirInst], defs: &mut HashMap<Reg, usize>) {
-    let mut updated: HashSet<Reg> = HashSet::new();
+fn accumulate_logical_defs(
+    insts: &[super::ir::MirInst],
+    defs: &mut [u32],
+    updated: &mut [u32],
+    gen: u32,
+) {
     for inst in insts {
         let mut first_def = None;
         super::regalloc::visit_inst_defs(&inst.kind, |d| {
@@ -154,11 +175,17 @@ fn accumulate_logical_defs(insts: &[super::ir::MirInst], defs: &mut HashMap<Reg,
             _ => false,
         };
         super::regalloc::visit_inst_defs(&inst.kind, |d| {
-            if two_addr && updated.contains(&d) {
+            let Reg::Virt(v) = d else { return };
+            let Some(slot) = updated.get_mut(v as usize) else {
+                return;
+            };
+            if two_addr && *slot == gen {
                 return;
             }
-            *defs.entry(d).or_insert(0) += 1;
-            updated.insert(d);
+            *slot = gen;
+            if let Some(c) = defs.get_mut(v as usize) {
+                *c += 1;
+            }
         });
     }
 }
@@ -183,7 +210,7 @@ fn reachable(mir: &MirFunction) -> Vec<bool> {
         q.push_back(mir.entry);
     }
     let prefix = format!(".Ll_{}_.", mir.name);
-    let mut addr_labels: HashSet<String> = HashSet::new();
+    let mut addr_labels: HashSet<String> = HashSet::default();
     for bb in &mir.blocks {
         for inst in &bb.insts {
             match &inst.kind {
@@ -279,7 +306,7 @@ fn compact(mir: &mut MirFunction, keep: &[bool]) {
 
 fn const_defs(mir: &MirFunction) -> HashMap<Reg, i64> {
     let defs = def_counts(mir);
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for bb in &mir.blocks {
         for inst in &bb.insts {
             if let MirInstKind::Mov {
@@ -288,7 +315,7 @@ fn const_defs(mir: &MirFunction) -> HashMap<Reg, i64> {
                 width,
             } = &inst.kind
             {
-                if defs.get(&Reg::Virt(*d)).copied() == Some(1) {
+                if defs.get(*d as usize).copied() == Some(1) {
                     let masked = match width {
                         1 => (*v as u64) & 0xff,
                         2 => (*v as u64) & 0xffff,
@@ -425,7 +452,7 @@ fn thread_empty_blocks(mir: &mut MirFunction) -> bool {
         }
         out
     }
-    let mut map: HashMap<u32, u32> = HashMap::new();
+    let mut map: HashMap<u32, u32> = HashMap::default();
     for bb in &mir.blocks {
         let id = bb.id;
         if !is_candidate[id as usize] {
@@ -808,7 +835,7 @@ fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &LiveAfter) -> bool {
     let by_src: HashMap<u32, usize> = cands.iter().enumerate().map(|(i, c)| (c.src, i)).collect();
     let mut final_dst: Vec<Option<u32>> = vec![None; cands.len()];
     for i in 0..cands.len() {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut chain = Vec::new();
         let mut cur = i;
         let mut resolved = None;
@@ -879,7 +906,7 @@ fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &LiveAfter) -> bool {
     // the source is dead, and every source definition must occur where the
     // temporary is dead.  All majority copies then become self-moves.
     let mut merges: Vec<(u32, u32)> = Vec::new();
-    let mut used_regs: HashSet<u32> = HashSet::new();
+    let mut used_regs: HashSet<u32> = HashSet::default();
     for t in 0..nv {
         if def_bad[t] || def_count[t] < 2 {
             continue;
@@ -892,7 +919,7 @@ fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &LiveAfter) -> bool {
         }
         let class_t = mir.vregs[t].class;
         let mut ok = true;
-        let mut src_counts: HashMap<u32, u32> = HashMap::new();
+        let mut src_counts: HashMap<u32, u32> = HashMap::default();
         let mut slot = def_head[t];
         while slot != u32::MAX {
             let (db, di) = def_pos[slot as usize];
@@ -1005,10 +1032,11 @@ fn fold_phi_copy_chains(mir: &mut MirFunction, live_after: &LiveAfter) -> bool {
     true
 }
 
-fn compute_live_and_defs(mir: &MirFunction) -> (LiveAfter, HashMap<Reg, usize>) {
-    let mut defs: HashMap<Reg, usize> = HashMap::with_capacity(mir.vregs.len());
+fn compute_live_and_defs(mir: &MirFunction) -> (LiveAfter, Vec<u32>) {
     let nblocks = mir.blocks.len();
     let nv = mir.vregs.len();
+    let mut defs = vec![0u32; nv];
+    let mut updated = vec![0u32; nv];
     let words = nv.div_ceil(64);
     if words == 0 {
         return (
@@ -1029,7 +1057,7 @@ fn compute_live_and_defs(mir: &MirFunction) -> (LiveAfter, HashMap<Reg, usize>) 
     for (bid, bb) in mir.blocks.iter().enumerate() {
         let mut defined = vec![0u64; words];
         let mut uses_set = vec![0u64; words];
-        accumulate_logical_defs(&bb.insts, &mut defs);
+        accumulate_logical_defs(&bb.insts, &mut defs, &mut updated, bid as u32 + 1);
         for inst in &bb.insts {
             super::regalloc::visit_inst_uses(&inst.kind, |u| {
                 if let Reg::Virt(v) = u {
@@ -1178,7 +1206,7 @@ fn is_commutative(op: AluOp) -> bool {
 /// canonical SSA pattern for a loop-carried update (`y = x ^ y`) and removes
 /// both the copy and the edge-block phi copy that follows it.
 fn def_sites(mir: &MirFunction) -> HashMap<Reg, Vec<(u32, usize)>> {
-    let mut defs: HashMap<Reg, Vec<(u32, usize)>> = HashMap::new();
+    let mut defs: HashMap<Reg, Vec<(u32, usize)>> = HashMap::default();
     for bb in &mir.blocks {
         for (idx, inst) in bb.insts.iter().enumerate() {
             visit_inst_defs(&inst.kind, |r| {
@@ -1206,16 +1234,12 @@ fn is_copy_to(inst: &MirInst, dst: Reg, src: Reg) -> bool {
 /// writes `t` back on the back edge.  It is only applied when every use of
 /// `d` is either in the same block after the ALU or a `Mov t,d` edge copy,
 /// and no reachable block redefines `t` except through those copies.
-fn fold_two_address(
-    mir: &mut MirFunction,
-    live_after: &LiveAfter,
-    defs: &HashMap<Reg, usize>,
-) -> bool {
+fn fold_two_address(mir: &mut MirFunction, live_after: &LiveAfter, defs: &[u32]) -> bool {
     let def_sites = def_sites(mir);
-    let mut reach_cache: HashMap<u32, HashSet<u32>> = HashMap::new();
-    let mut renames: HashMap<Reg, Reg> = HashMap::new();
+    let mut reach_cache: HashMap<u32, HashSet<u32>> = HashMap::default();
+    let mut renames: HashMap<Reg, Reg> = HashMap::default();
     let mut changed = false;
-    let mut consumed: HashSet<Reg> = HashSet::new();
+    let mut consumed: HashSet<Reg> = HashSet::default();
 
     for bid in 0..mir.blocks.len() as u32 {
         let len = mir.blocks[bid as usize].insts.len();
@@ -1232,7 +1256,7 @@ fn fold_two_address(
                 _ => continue,
             };
             let d_reg = Reg::Virt(d);
-            if defs.get(&d_reg).copied() != Some(1)
+            if defs.get(d as usize).copied() != Some(1)
                 || consumed.contains(&d_reg)
                 || consumed.contains(&Reg::Virt(s))
                 || renames.contains_key(&d_reg)
@@ -1280,7 +1304,7 @@ fn fold_two_address(
             // Every reachable definition of `t` must be either before the move
             // in this block or a `Mov t,d` edge copy that disappears with `d`.
             let reach = reach_cache.entry(bid).or_insert_with(|| {
-                let mut seen = HashSet::new();
+                let mut seen = HashSet::default();
                 let mut q = VecDeque::new();
                 q.push_back(bid);
                 seen.insert(bid);
@@ -1411,7 +1435,7 @@ fn inst_def_is_zero_extended(mir: &MirFunction, kind: &MirInstKind, dst: Reg) ->
 }
 
 fn collect_zero_ext_defs(mir: &MirFunction) -> HashMap<Reg, bool> {
-    let mut def_zero: HashMap<Reg, bool> = HashMap::new();
+    let mut def_zero: HashMap<Reg, bool> = HashMap::default();
     for bb in &mir.blocks {
         for inst in &bb.insts {
             visit_inst_defs(&inst.kind, |d| {
@@ -1432,7 +1456,7 @@ fn collect_zero_ext_defs(mir: &MirFunction) -> HashMap<Reg, bool> {
 /// self moves is required, but removing provably redundant ones lets empty
 /// phi-edge blocks merge and avoids an extra jump on hot loop backedges.
 fn remove_redundant_narrow_self_moves(mir: &mut MirFunction) -> bool {
-    let mut cands: HashSet<Reg> = HashSet::new();
+    let mut cands: HashSet<Reg> = HashSet::default();
     for bb in &mir.blocks {
         for inst in &bb.insts {
             if let MirInstKind::Mov {
@@ -1451,11 +1475,11 @@ fn remove_redundant_narrow_self_moves(mir: &mut MirFunction) -> bool {
         return false;
     }
     let def_zero = collect_zero_ext_defs(mir);
-    let mut wide_used: HashSet<Reg> = HashSet::new();
+    let mut wide_used: HashSet<Reg> = HashSet::default();
     for bb in &mir.blocks {
         for inst in &bb.insts {
             let (uses, _) = inst_uses_defs(mir, inst);
-            let mut totals: HashMap<Reg, usize> = HashMap::new();
+            let mut totals: HashMap<Reg, usize> = HashMap::default();
             for u in &uses {
                 if cands.contains(u) {
                     *totals.entry(*u).or_insert(0) += 1;
@@ -1465,7 +1489,7 @@ fn remove_redundant_narrow_self_moves(mir: &mut MirFunction) -> bool {
                 continue;
             }
             let mut clone = inst.kind.clone();
-            let mut mapped: HashMap<Reg, usize> = HashMap::new();
+            let mut mapped: HashMap<Reg, usize> = HashMap::default();
             map_use_regs_in_kind(&mut clone, 4, &mut |r| {
                 if cands.contains(r) {
                     *mapped.entry(*r).or_insert(0) += 1;
@@ -1479,7 +1503,7 @@ fn remove_redundant_narrow_self_moves(mir: &mut MirFunction) -> bool {
         }
         let mut tu = Vec::new();
         term_uses(&bb.term, &mut tu);
-        let mut totals: HashMap<Reg, usize> = HashMap::new();
+        let mut totals: HashMap<Reg, usize> = HashMap::default();
         for u in &tu {
             if cands.contains(u) {
                 *totals.entry(*u).or_insert(0) += 1;
@@ -1487,7 +1511,7 @@ fn remove_redundant_narrow_self_moves(mir: &mut MirFunction) -> bool {
         }
         if !totals.is_empty() {
             let mut clone = bb.term.clone();
-            let mut mapped: HashMap<Reg, usize> = HashMap::new();
+            let mut mapped: HashMap<Reg, usize> = HashMap::default();
             map_use_regs_in_term(&mut clone, 4, &mut |r| {
                 if cands.contains(r) {
                     *mapped.entry(*r).or_insert(0) += 1;
@@ -1524,11 +1548,7 @@ fn remove_redundant_narrow_self_moves(mir: &mut MirFunction) -> bool {
     changed
 }
 
-fn copy_propagate(
-    mir: &mut MirFunction,
-    live_after: &LiveAfter,
-    defs: &HashMap<Reg, usize>,
-) -> bool {
+fn copy_propagate(mir: &mut MirFunction, live_after: &LiveAfter, defs: &[u32]) -> bool {
     struct Cand {
         bid: usize,
         idx: usize,
@@ -1540,8 +1560,8 @@ fn copy_propagate(
     let def_zero = collect_zero_ext_defs(mir);
     let mut cands: Vec<Cand> = Vec::new();
     let mut self_copies: Vec<(usize, usize)> = Vec::new();
-    let mut map: HashMap<Reg, Reg> = HashMap::new();
-    let mut widths: HashMap<Reg, u8> = HashMap::new();
+    let mut map: HashMap<Reg, Reg> = HashMap::default();
+    let mut widths: HashMap<Reg, u8> = HashMap::default();
     for (bid, bb) in mir.blocks.iter().enumerate() {
         for (idx, inst) in bb.insts.iter().enumerate() {
             if inst.call_group.is_some() {
@@ -1565,8 +1585,8 @@ fn copy_propagate(
             if !matches!(*width, 4 | 8) {
                 continue;
             }
-            if defs.get(&Reg::Virt(*d)).copied() != Some(1)
-                || defs.get(&Reg::Virt(*s)).copied() != Some(1)
+            if defs.get(*d as usize).copied() != Some(1)
+                || defs.get(*s as usize).copied() != Some(1)
             {
                 continue;
             }
@@ -1654,12 +1674,12 @@ fn copy_propagate(
     // A 32-bit copy value may only replace uses that read at most 32 bits;
     // any wide use (address, 64-bit arithmetic, return/argument, ...) must
     // keep the explicit zero-extending copy.
-    let mut narrow_bad: HashSet<Reg> = HashSet::new();
+    let mut narrow_bad: HashSet<Reg> = HashSet::default();
     if !narrow_set.is_empty() {
         for bb in &mir.blocks {
             for inst in &bb.insts {
                 let (uses, _) = inst_uses_defs(mir, inst);
-                let mut totals: HashMap<Reg, usize> = HashMap::new();
+                let mut totals: HashMap<Reg, usize> = HashMap::default();
                 for u in &uses {
                     if narrow_set.contains(u) {
                         *totals.entry(*u).or_insert(0) += 1;
@@ -1669,7 +1689,7 @@ fn copy_propagate(
                     continue;
                 }
                 let mut clone = inst.kind.clone();
-                let mut mapped: HashMap<Reg, usize> = HashMap::new();
+                let mut mapped: HashMap<Reg, usize> = HashMap::default();
                 map_use_regs_in_kind(&mut clone, 4, &mut |r| {
                     if narrow_set.contains(r) {
                         *mapped.entry(*r).or_insert(0) += 1;
@@ -1683,7 +1703,7 @@ fn copy_propagate(
             }
             let mut tu = Vec::new();
             term_uses(&bb.term, &mut tu);
-            let mut totals: HashMap<Reg, usize> = HashMap::new();
+            let mut totals: HashMap<Reg, usize> = HashMap::default();
             for u in &tu {
                 if narrow_set.contains(u) {
                     *totals.entry(*u).or_insert(0) += 1;
@@ -1691,7 +1711,7 @@ fn copy_propagate(
             }
             if !totals.is_empty() {
                 let mut clone = bb.term.clone();
-                let mut mapped: HashMap<Reg, usize> = HashMap::new();
+                let mut mapped: HashMap<Reg, usize> = HashMap::default();
                 map_use_regs_in_term(&mut clone, 4, &mut |r| {
                     if narrow_set.contains(r) {
                         *mapped.entry(*r).or_insert(0) += 1;
@@ -1705,8 +1725,8 @@ fn copy_propagate(
             }
         }
     }
-    let mut wide_map: HashMap<Reg, Reg> = HashMap::new();
-    let mut narrow_map: HashMap<Reg, Reg> = HashMap::new();
+    let mut wide_map: HashMap<Reg, Reg> = HashMap::default();
+    let mut narrow_map: HashMap<Reg, Reg> = HashMap::default();
     let mut active: Vec<(usize, usize)> = Vec::new();
     for c in &cands {
         let Some(&s) = map.get(&c.dst) else {

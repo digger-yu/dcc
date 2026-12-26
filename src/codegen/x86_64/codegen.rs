@@ -818,6 +818,7 @@ pub struct Codegen {
     /// TU-wide MIR facts (computed once by `mir::prepare_tu`).
     pub(crate) mir_program_sigs:
         Option<std::sync::Arc<crate::codegen::x86_64::mir::lower::ProgramSigs>>,
+    pub(crate) ssa_pass_funcs: Option<std::sync::Arc<HashSet<String>>>,
     pub(crate) mir_tu_eligible: Option<bool>,
     /// Used by `compile_func_l1` to run only the MIR attempt before deciding
     /// whether the legacy L1 dry/replay path is needed.
@@ -1093,6 +1094,9 @@ pub struct ParallelEmitCtx {
     pub cx_limited_range: bool,
     pub source_name: String,
     pub mir_program_sigs: Option<std::sync::Arc<crate::codegen::x86_64::mir::lower::ProgramSigs>>,
+    /// Unified SSA→MIR handoff from optimizer (`Some(set)` = functions whose
+    /// inner SSA passes run inside MIR; `None` = legacy AST-roundtrip path).
+    pub(crate) ssa_pass_funcs: Option<std::sync::Arc<HashSet<String>>>,
     pub mir_tu_eligible: Option<bool>,
     pub line_map: std::sync::Arc<[LineSpan]>,
     pub globals_raw: std::sync::Arc<HashMap<String, GlobalVar>>,
@@ -1617,6 +1621,7 @@ impl Codegen {
             line_map: std::sync::Arc::from(Vec::<LineSpan>::new()),
             source_name: String::new(),
             mir_program_sigs: None,
+            ssa_pass_funcs: None,
             mir_tu_eligible: None,
             mir_probe_only: false,
             mir_probe_succeeded: false,
@@ -1648,6 +1653,10 @@ impl Codegen {
 
     pub fn compile_module(&mut self, module: &crate::ir::Module) {
         let prog = module.source();
+        self.ssa_pass_funcs = module
+            .ssa_pass_funcs
+            .as_ref()
+            .map(|s| std::sync::Arc::new(s.clone()));
         self.fenv_access = prog.fenv_access;
         self.fp_contract = prog.fp_contract;
         self.cx_limited_range = prog.cx_limited_range;

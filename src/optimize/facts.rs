@@ -447,6 +447,166 @@ pub fn any_func_has_builtin_constant_p(prog: &Program) -> bool {
     })
 }
 
+/// 任一顶层函数体（含嵌套函数）里出现过 `Stmt::Switch`。
+pub fn any_func_has_switch(prog: &Program) -> bool {
+    prog.decls.iter().any(|d| match d {
+        Decl::Func(f) => f.body.as_ref().is_some_and(|b| block_has_shape(b, true)),
+        _ => false,
+    })
+}
+/// 任一顶层函数体里出现过表达式级/语句级内联汇编。
+pub fn any_func_has_inline_asm(prog: &Program) -> bool {
+    prog.decls.iter().any(|d| match d {
+        Decl::Func(f) => f.body.as_ref().is_some_and(|b| block_has_shape(b, false)),
+        _ => false,
+    })
+}
+/// `want_switch == true` 查 `Stmt::Switch`；false 查内联汇编（`AsmExpr`/`AsmGoto`）。
+fn block_has_shape(b: &Block, want_switch: bool) -> bool {
+    b.items.iter().any(|it| match it {
+        BlockItem::Stmt(s) => stmt_has_shape(s, want_switch),
+        BlockItem::Decl(Decl::Var(v)) => v
+            .init
+            .as_ref()
+            .is_some_and(|e| expr_has_shape(e, want_switch)),
+        BlockItem::Decl(Decl::Func(f)) => f
+            .body
+            .as_ref()
+            .is_some_and(|b| block_has_shape(b, want_switch)),
+        _ => false,
+    })
+}
+fn stmt_has_shape(s: &Stmt, want_switch: bool) -> bool {
+    match s {
+        Stmt::Switch {
+            expr,
+            prelude,
+            cases,
+            ..
+        } => {
+            want_switch
+                || expr_has_shape(expr, want_switch)
+                || prelude.iter().any(|it| match it {
+                    BlockItem::Stmt(x) => stmt_has_shape(x, want_switch),
+                    BlockItem::Decl(Decl::Var(v)) => v
+                        .init
+                        .as_ref()
+                        .is_some_and(|e| expr_has_shape(e, want_switch)),
+                    _ => false,
+                })
+                || cases.iter().any(|c| block_has_shape(&c.body, want_switch))
+        },
+        Stmt::Block { b, .. } => block_has_shape(b, want_switch),
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            expr_has_shape(cond, want_switch)
+                || stmt_has_shape(then_, want_switch)
+                || else_
+                    .as_ref()
+                    .is_some_and(|e| stmt_has_shape(e, want_switch))
+        },
+        Stmt::While { cond, body, .. } | Stmt::Do { body, cond, .. } => {
+            expr_has_shape(cond, want_switch) || stmt_has_shape(body, want_switch)
+        },
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            init.as_ref()
+                .is_some_and(|s| stmt_has_shape(s, want_switch))
+                || cond
+                    .as_ref()
+                    .is_some_and(|e| expr_has_shape(e, want_switch))
+                || step
+                    .as_ref()
+                    .is_some_and(|e| expr_has_shape(e, want_switch))
+                || stmt_has_shape(body, want_switch)
+        },
+        Stmt::Label { stmt, .. } => stmt_has_shape(stmt, want_switch),
+        Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => expr_has_shape(e, want_switch),
+        Stmt::GotoIndirect { expr, .. } => expr_has_shape(expr, want_switch),
+        Stmt::Invoke { call, .. } => stmt_has_shape(call, want_switch),
+        Stmt::EhLandingPad {
+            object, selector, ..
+        } => expr_has_shape(object, want_switch) || expr_has_shape(selector, want_switch),
+        Stmt::AsmGoto { .. } => !want_switch,
+        Stmt::Return { val: None, .. }
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. }
+        | Stmt::Goto { .. }
+        | Stmt::Fallthrough { .. } => false,
+    }
+}
+fn expr_has_shape(e: &Expr, want_switch: bool) -> bool {
+    use Expr as E;
+    match e {
+        E::AsmExpr { data, .. } => {
+            if !want_switch {
+                return true;
+            }
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
+            outputs
+                .iter()
+                .chain(inputs.iter())
+                .any(|x| expr_has_shape(x, want_switch))
+        },
+        E::StmtExpr { block, .. } => block_has_shape(block, want_switch),
+        E::Binop { l, r, .. }
+        | E::Assign { l, r, .. }
+        | E::Comma { l, r, .. }
+        | E::Index { arr: l, idx: r, .. } => {
+            expr_has_shape(l, want_switch) || expr_has_shape(r, want_switch)
+        },
+        E::Real { e, .. }
+        | E::Imag { e, .. }
+        | E::Unary { e, .. }
+        | E::Cast { e, .. }
+        | E::SizeofExpr { e, .. }
+        | E::AlignofExpr { e, .. }
+        | E::AddrOf { e, .. }
+        | E::Deref { e, .. }
+        | E::PostInc { e, .. }
+        | E::PostDec { e, .. }
+        | E::PreInc { e, .. }
+        | E::PreDec { e, .. }
+        | E::Member { expr: e, .. }
+        | E::VaArg { ap: e, .. } => expr_has_shape(e, want_switch),
+        E::Cond {
+            cond, then_, else_, ..
+        } => {
+            expr_has_shape(cond, want_switch)
+                || expr_has_shape(then_, want_switch)
+                || expr_has_shape(else_, want_switch)
+        },
+        E::Call { callee, args, .. } => {
+            expr_has_shape(callee, want_switch)
+                || args.iter().any(|x| expr_has_shape(x, want_switch))
+        },
+        E::CompoundLit { inits, .. } | E::InitList { inits, .. } => inits.iter().any(|i| match i {
+            crate::ast::InitItem::Expr(x) => expr_has_shape(x, want_switch),
+            crate::ast::InitItem::Designated { value, .. } => expr_has_shape(value, want_switch),
+        }),
+        E::Offsetof { data, .. } => data.indices.iter().any(|i| expr_has_shape(i, want_switch)),
+        E::Int { .. }
+        | E::Float { .. }
+        | E::ComplexLit { .. }
+        | E::ComplexIntLit { .. }
+        | E::String { .. }
+        | E::Char { .. }
+        | E::Ident { .. }
+        | E::SizeofTy { .. }
+        | E::AlignofTy { .. }
+        | E::LabelAddr { .. }
+        | E::VaArgPack { .. } => false,
+    }
+}
+
 // 只读遍历器（新增判据，但不另立真源：都是「有没有某种语句」的精确判定）
 
 fn collect_nested_decls<'a>(b: &'a Block, out: &mut Vec<&'a FuncDecl>) {
