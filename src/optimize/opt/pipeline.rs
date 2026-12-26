@@ -326,6 +326,70 @@ pub fn optimize_with_full_target(
         dump_after_pass("drop_unused_static_inline_defs", module);
     }
     if level == 0 {
+        // -O0 still skips the full AST optimizer, but on the MIR path run a
+        // deliberately small, linear-time runtime cleanup set: scalar constant
+        // folding, constant-local conditions, constant branches and their
+        // unreachable cleanup.  No inlining/loop passes/dead-store loops, so
+        // O0 compile time stays low and debuggability is preserved.  MIR then
+        // lowers the cleaned AST directly.
+        if mir_owns_ra && !code16 && !skip("ssa") {
+            if !opt_skipped("fold_constants") {
+                crate::facts::run_pass("fold_constants@O0", module, &mut facts, fold_constants);
+            }
+            if !opt_skipped("propagate_const_locals_in_conditions") {
+                crate::facts::run_pass(
+                    "propagate_const_locals_in_conditions@O0",
+                    module,
+                    &mut facts,
+                    propagate_const_locals_in_conditions,
+                );
+            }
+            if !opt_skipped("fold_constant_branches") {
+                crate::facts::run_pass(
+                    "fold_constant_branches@O0",
+                    module,
+                    &mut facts,
+                    fold_constant_branches,
+                );
+            }
+            if !opt_skipped("eliminate_unreachable") {
+                crate::facts::run_pass(
+                    "eliminate_unreachable@O0",
+                    module,
+                    &mut facts,
+                    eliminate_unreachable,
+                );
+            }
+            if !opt_skipped("run_ssa_passes") {
+                let snap = crate::facts::pre_pass("run_ssa_passes", module, &facts);
+                crate::pass_probe::probe("run_ssa_passes", module, |m| {
+                    run_ssa_passes(
+                        m,
+                        0,
+                        strict_aliasing,
+                        debug_info,
+                        pic,
+                        register_homes,
+                        mir_owns_ra,
+                        &mut facts,
+                    )
+                });
+                crate::facts::post_pass("run_ssa_passes", module, &mut facts, snap);
+            }
+            if !pic && !opt_skipped("lower_switch_tables") {
+                crate::facts::run_pass("lower_switch_tables@O0", module, &mut facts, |m| {
+                    let mut changed = false;
+                    for d in &mut m.source_mut().decls {
+                        if let Decl::Func(f) = d {
+                            if crate::ssa::structure::lower_switches_to_jumptable_in_func(f) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    changed
+                });
+            }
+        }
         crate::pass_probe::flush("");
         gate_trace_flush(module);
         return;
@@ -1813,7 +1877,7 @@ fn run_ssa_passes(
     // known_bits；在 MIR 接管且不允许静默回退的普通路径上，这一整遍（含 switch
     // 降级）是重复成本。MIR 拒绝函数时会报 E0323 硬错误，因此跳过不会留下
     // “回退到 legacy 却没做清理”的缺口。保留诊断/回退环境走旧路径做 A/B。
-    if mir_owns_ra && level >= 1 {
+    if mir_owns_ra {
         // x86_64 MIR 路径在 codegen 里直接用同一份 SSA 跑 inner passes / lower，
         // 不再在优化阶段重建 AST 后再让 MIR 重算一遍 SSA（P2 一条函数只构建一次）。
         // 先把「哪些函数原本会被 run_ssa_passes 准入」在**当前 AST**（switch 尚未被
@@ -1821,34 +1885,32 @@ fn run_ssa_passes(
         // 函数（如 SQLite yy_reduce）的形状预算门会失效，把整段 SSA pass 搬进 MIR 后
         // 反而在 dispatch CFG 上跑出病态成本。
         let mut pass_funcs = std::collections::HashSet::new();
-        if level >= 2 {
-            let facts_on = crate::facts::facts_enabled();
-            if facts_on {
-                let _s = crate::pass_probe::span("run_ssa_passes#setup_materialize");
-                facts.materialize_all(module.source());
+        let facts_on = crate::facts::facts_enabled();
+        if facts_on {
+            let _s = crate::pass_probe::span("run_ssa_passes#setup_materialize");
+            facts.materialize_all(module.source());
+        }
+        let prog = module.source();
+        let volatile_globals = if facts_on {
+            facts.volatile_globals.clone()
+        } else {
+            crate::frame_guard::volatile_global_names(prog)
+        };
+        let rt_cone = ssa_rt_cone_for(prog, if facts_on { Some(facts) } else { None });
+        for d in &prog.decls {
+            let Decl::Func(f) = d else { continue };
+            let Some(body) = &f.body else { continue };
+            let unstructured = crate::ssa::structure::has_unstructured_flow(body);
+            if crate::ssa::structure::ssa_admission_reject(f).is_some()
+                || func_has_unsafe_ssa_pattern(f, unstructured)
+                || func_refs_volatile(f, &volatile_globals)
+                || rt_cone.contains(f.name.name.as_str())
+                || unstructured
+                || (!unstructured && crate::ssa::structure::structured_reject(body).is_some())
+            {
+                continue;
             }
-            let prog = module.source();
-            let volatile_globals = if facts_on {
-                facts.volatile_globals.clone()
-            } else {
-                crate::frame_guard::volatile_global_names(prog)
-            };
-            let rt_cone = ssa_rt_cone_for(prog, if facts_on { Some(facts) } else { None });
-            for d in &prog.decls {
-                let Decl::Func(f) = d else { continue };
-                let Some(body) = &f.body else { continue };
-                let unstructured = crate::ssa::structure::has_unstructured_flow(body);
-                if crate::ssa::structure::ssa_admission_reject(f).is_some()
-                    || func_has_unsafe_ssa_pattern(f, unstructured)
-                    || func_refs_volatile(f, &volatile_globals)
-                    || rt_cone.contains(f.name.name.as_str())
-                    || unstructured
-                    || (!unstructured && crate::ssa::structure::structured_reject(body).is_some())
-                {
-                    continue;
-                }
-                pass_funcs.insert(f.name.name.to_string());
-            }
+            pass_funcs.insert(f.name.name.to_string());
         }
         // 与旧 run_ssa_passes 同一顺序：对准入函数先把稠密 switch 降成 if-chain，
         // 再构建 SSA。这样 MIR 侧见到的 SSA 形状与旧路径一致（否则 yy_reduce 的

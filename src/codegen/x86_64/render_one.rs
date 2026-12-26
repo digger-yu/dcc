@@ -883,11 +883,11 @@ impl<'a> Dec<'a> {
                 Some((self.pos - start, format!("{cc} {}", self.jump_target(off + 2, rel, end))))
             },
             0xAE => {
-                let rex = self.parse_rex();
+                let rex = Rex::default();
                 self.decode_group_ae(start, &rex)
             },
             0xB0 | 0xB1 => {
-                let rex = self.parse_rex();
+                let rex = Rex::default();
                 // cmpxchg r/m, reg：reg 字段是源（见 [`two_byte_reg_role`]）。
                 // 0xB0 恒为 8 位形式；0xB1 宽度才随 0x66 / REX.W 走（as+objdump 反读）。
                 let width = if op == 0xB0 {
@@ -909,7 +909,7 @@ impl<'a> Dec<'a> {
             },
             // cmovcc r, r/m (non-REX)：reg 字段是目的
             0x40..=0x4F => {
-                let rex = self.parse_rex();
+                let rex = Rex::default();
                 let cc = CC_NAMES[(op - 0x40) as usize];
                 let (reg_field, rm_field) = self.modrm_gp(&rex, 4)?;
                 let ops = Self::two_byte_att_operands(
@@ -920,7 +920,7 @@ impl<'a> Dec<'a> {
                 Some(self.finish(start, pfx, &format!("cmov{cc} {ops}")))
             },
             0xC1 => {
-                let rex = self.parse_rex();
+                let rex = Rex::default();
                 // xadd r/m, reg：reg 字段是源
                 let (reg_field, rm_field) = self.modrm_gp(&rex, if rex.w { 8 } else { 4 })?;
                 let ops = Self::two_byte_att_operands(
@@ -932,7 +932,7 @@ impl<'a> Dec<'a> {
             },
             // setcc r/m8 (无 REX 版本, dcc emit 0F 9x C0)
             0x90..=0x9F => {
-                let rex = self.parse_rex();
+                let rex = Rex::default();
                 let modrm = self.take()?;
                 if modrm >> 6 != 3 {
                     self.pos = start + 1;
@@ -974,7 +974,7 @@ impl<'a> Dec<'a> {
             },
             0xB6 | 0xB7 | 0xBE | 0xBF => {
                 // movzx/movsx (无 REX): reg 字段是宽目标 (32 位), r/m 是窄源
-                let rex = self.parse_rex();
+                let rex = Rex::default();
                 let (src, dst) =
                     self.modrm_ext(&rex, if op == 0xB6 || op == 0xBE { 1 } else { 2 }, 4)?;
                 let mn = match (op, rex.w) {
@@ -990,7 +990,7 @@ impl<'a> Dec<'a> {
                 Some(self.finish(start, pfx, &format!("{mn} {src}, {dst}")))
             },
             0xAF => {
-                let rex = self.parse_rex();
+                let rex = Rex::default();
                 // imul r, r/m：reg 字段是目的
                 let (reg_field, rm_field) = self.modrm_gp(&rex, if rex.w { 8 } else { 4 })?;
                 let ops = Self::two_byte_att_operands(
@@ -1003,7 +1003,7 @@ impl<'a> Dec<'a> {
             // BSF / BSR（`0F BC` / `0F BD`）：reg 字段是目的（扫描结果写入它），
             // dcc 在 __builtin_ctz/clz 路径上会发。宽度由 REX.W 定。
             0xBC | 0xBD => {
-                let rex = self.parse_rex();
+                let rex = Rex::default();
                 let (reg_field, rm_field) = self.modrm_gp(&rex, if rex.w { 8 } else { 4 })?;
                 let ops = Self::two_byte_att_operands(
                     &reg_field,

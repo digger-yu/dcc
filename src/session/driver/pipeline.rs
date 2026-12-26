@@ -1172,8 +1172,7 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
                     || k.starts_with("DCC_PIPE"))
         });
         let unified = std::env::var("DCC_UNIFIED_SSA").ok();
-        let base_ok = cfg.opt >= 1
-            && cfg.target.arch == crate::cli::Arch::X86_64
+        let base_ok = cfg.target.arch == crate::cli::Arch::X86_64
             && !cfg.m16
             && !cfg.sanitizers.any()
             && !cpp

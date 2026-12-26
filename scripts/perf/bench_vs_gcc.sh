@@ -1,5 +1,6 @@
 #!/bin/bash
-export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
+# Note: do not default DCC_MIR_FALLBACK=1 here (see bench_sqlite.sh): the
+# benchmark must measure the default unified SSA->MIR pipeline.
 # scripts/perf/bench_vs_gcc.sh — gcc 与 dcc 的运行时 / 编译期 / 体积基准
 #
 # 为什么要交错测量而不是连续跑同一份产物:

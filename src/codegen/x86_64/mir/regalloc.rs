@@ -569,11 +569,8 @@ fn collect_uses_defs(kind: &MirInstKind) -> (RegBuf, RegBuf) {
         },
         LabelAddr { dst, .. } => defs.push(*dst),
         InlineAsm(ia) => {
-            for n in 0..16u8 {
-                if n != 4 && n != ia.frame_base {
-                    defs.push(Reg::Phys(PhysReg::gp(n)));
-                }
-                defs.push(Reg::Phys(PhysReg::xmm(n)));
+            for p in inline_asm_clobbers(ia) {
+                defs.push(Reg::Phys(p));
             }
         },
         GsMem {
@@ -954,7 +951,22 @@ pub(crate) fn compute_block_weights(mir: &MirFunction) -> Vec<f64> {
             }
         }
         if (header as usize) < n {
-            weights[header as usize] += loop_bonus;
+            // The loop header and latch execute once per iteration; body
+            // blocks (especially huge switch cases) only execute when their
+            // path is taken.  Give the control blocks extra weight so
+            // loop-carried dispatch state (pc/pOp/counters) is protected
+            // ahead of case-local values during register allocation.
+            static HEADER_FACTOR: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+            let factor = *HEADER_FACTOR.get_or_init(|| {
+                std::env::var("DCC_MIR_RA_LOOP_WEIGHT")
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(8.0)
+            });
+            weights[header as usize] += loop_bonus * factor;
+            if (latch as usize) < n && latch != header {
+                weights[latch as usize] += loop_bonus * (factor * 0.5);
+            }
         }
     }
     weights
@@ -1177,6 +1189,10 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
     // a spill-cost multiplier below: hot values are protected from spilling,
     // cold values are spilled first.
     let mut vreg_hotness: HashMap<Reg, f64> = HashMap::default();
+    // Maximum single-block weight touching a vreg.  Loop headers/latches get
+    // extra weight, so this identifies values touched by loop control blocks
+    // even when their total static use count across huge switch cases is low.
+    let mut vreg_max_weight: HashMap<Reg, f64> = HashMap::default();
     for bid in (0..nblocks).rev() {
         let bb = &mir.blocks[bid];
         let mut live = live_out[bid].clone();
@@ -1188,6 +1204,10 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
             live.insert(u);
             if matches!(u, Reg::Virt(_)) {
                 *vreg_hotness.entry(u).or_insert(0.0) += bw;
+                let e = vreg_max_weight.entry(u).or_insert(0.0);
+                if bw > *e {
+                    *e = bw;
+                }
             }
         });
         for idx in (0..bb.insts.len()).rev() {
@@ -1201,12 +1221,20 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
                 }
                 if matches!(*u, Reg::Virt(_)) {
                     *vreg_hotness.entry(*u).or_insert(0.0) += bw;
+                    let e = vreg_max_weight.entry(*u).or_insert(0.0);
+                    if bw > *e {
+                        *e = bw;
+                    }
                 }
                 *spill_cost.entry(*u).or_insert(0.0) += bw;
             }
             for d in defs {
                 if matches!(*d, Reg::Virt(_)) {
                     *vreg_hotness.entry(*d).or_insert(0.0) += bw;
+                    let e = vreg_max_weight.entry(*d).or_insert(0.0);
+                    if bw > *e {
+                        *e = bw;
+                    }
                 }
                 *spill_cost.entry(*d).or_insert(0.0) += bw;
                 *def_count.entry(*d).or_insert(0) += 1;
@@ -1393,6 +1421,27 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         let rep = graph.resolve(r);
         *rep_cross_cost.entry(rep).or_insert(0.0) += c;
     }
+    let mut rep_max_weight: HashMap<Reg, f64> = HashMap::default();
+    for (&r, &w) in &vreg_max_weight {
+        let rep = graph.resolve(r);
+        let e = rep_max_weight.entry(rep).or_insert(0.0);
+        if w > *e {
+            *e = w;
+        }
+    }
+
+    // Move-related nodes: biased colouring gives them the partner's colour
+    // when it is available and non-interfering, eliminating phi/copy moves
+    // even when conservative coalescing refused to merge high-degree nodes.
+    let mut move_partners: HashMap<Reg, Vec<Reg>> = HashMap::default();
+    for &(a, b) in &graph.moves {
+        let ra = graph.resolve(a);
+        let rb = graph.resolve(b);
+        if ra != rb {
+            move_partners.entry(ra).or_default().push(rb);
+            move_partners.entry(rb).or_default().push(ra);
+        }
+    }
 
     // 5. Chaitin-Briggs simplify with optimistic coloring.
     let mut remaining: BTreeSet<Reg> = reps.clone();
@@ -1547,8 +1596,89 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
             colors.insert(r, p);
         }
     }
+    // Reserve the scarce callee-saved registers for the values that benefit
+    // most from never needing spill/reload or per-call save/restore traffic.
+    // Without this, a short-lived helper value crossing one call can grab a
+    // callee-saved colour first, forcing loop-carried state (e.g. the Vdbe
+    // dispatch pointer/pc in sqlite3VdbeExec) into frame spill slots.
+    static PRECOLOR_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *PRECOLOR_ON.get_or_init(|| std::env::var("DCC_MIR_RA_PRECOLOR").as_deref() != Ok("0")) {
+        let callee_saved_order: [u8; 6] = [3, 5, 12, 13, 14, 15];
+        let mut candidates: Vec<(f64, Reg)> = reps
+            .iter()
+            .copied()
+            .filter(|r| {
+                matches!(r, Reg::Virt(_))
+                    && !colors.contains_key(r)
+                    && reg_class(mir, *r) == RegClass::Gp
+                    && rep_cross_cost.get(r).copied().unwrap_or(0.0) > 0.0
+            })
+            .map(|r| {
+                let spill = rep_cost.get(&r).copied().unwrap_or(1.0);
+                let cross = rep_cross_cost.get(&r).copied().unwrap_or(0.0);
+                static HDR: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+                let hdr = *HDR.get_or_init(|| {
+                    std::env::var("DCC_MIR_RA_PRECOLOR_HDR")
+                        .ok()
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .unwrap_or(4.0)
+                });
+                let maxw = rep_max_weight.get(&r).copied().unwrap_or(0.0);
+                // Benefit of having a callee-saved colour = cost of the best
+                // alternative (spill/reload vs save/restore around calls),
+                // plus a bonus for loop-header/latch-carried values whose
+                // static use count across switch cases under-represents their
+                // dynamic dispatch frequency.
+                (spill.min(cross) + maxw * hdr, r)
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        if std::env::var_os("DCC_MIR_RA_PRECOLOR_STATS").is_some() {
+            for (benefit, r) in candidates.iter().take(24) {
+                eprintln!(
+                    "PRECOLOR fn={} r={:?} benefit={:.1} spill={:.1} cross={:.1} hot={:.1}",
+                    mir.name,
+                    r,
+                    benefit,
+                    rep_cost.get(r).copied().unwrap_or(0.0),
+                    rep_cross_cost.get(r).copied().unwrap_or(0.0),
+                    rep_hotness.get(r).copied().unwrap_or(0.0)
+                );
+            }
+        }
+        for (benefit, r) in candidates {
+            if benefit <= 0.0 {
+                continue;
+            }
+            let mut forbidden: HashSet<u8> = HashSet::default();
+            if let Some(ns) = graph.adj.get(&r) {
+                for n in ns {
+                    let nrep = graph.resolve(*n);
+                    if let Some(p) = colors.get(&nrep) {
+                        if p.class == RegClass::Gp {
+                            forbidden.insert(p.num);
+                        }
+                    } else if let Reg::Phys(p) = *n {
+                        if p.class == RegClass::Gp {
+                            forbidden.insert(p.num);
+                        }
+                    }
+                }
+            }
+            for &c in &callee_saved_order {
+                if gp_pool.contains(&c) && !forbidden.contains(&c) {
+                    colors.insert(r, PhysReg::gp(c));
+                    break;
+                }
+            }
+        }
+    }
     let mut spilled: Vec<Reg> = Vec::new();
     while let Some(r) = stack.pop() {
+        if colors.contains_key(&graph.resolve(r)) && matches!(r, Reg::Virt(_)) {
+            // Already assigned by the callee-saved priority pass.
+            continue;
+        }
         let class = reg_class(mir, r);
         let pool = if class == RegClass::Xmm { &xmm_pool } else { &gp_pool };
         let mut forbidden: HashSet<u8> = HashSet::default();
@@ -1568,6 +1698,30 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         // color deterministically.
         let caller_saved_order: [u8; 9] = [0, 1, 2, 6, 7, 8, 9, 10, 11];
         let callee_saved_order: [u8; 6] = [3, 5, 12, 13, 14, 15];
+        static HINTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let hints_on =
+            *HINTS.get_or_init(|| std::env::var("DCC_MIR_MOVE_HINT").as_deref() != Ok("0"));
+        let move_hint = |r: Reg, require_callee: bool| -> Option<PhysReg> {
+            if !hints_on {
+                return None;
+            }
+            let partners = move_partners.get(&r)?;
+            for &p in partners {
+                let prep = graph.resolve(p);
+                if let Some(c) = colors.get(&prep) {
+                    if c.class == class
+                        && pool.contains(&c.num)
+                        && !forbidden.contains(&c.num)
+                        && (!require_callee
+                            || c.class == RegClass::Xmm
+                            || is_callee_saved_gp(c.num))
+                    {
+                        return Some(*c);
+                    }
+                }
+            }
+            None
+        };
         let mut chosen: Option<u8> = None;
         if class == RegClass::Gp {
             if cross_call_reps.contains(&r) {
@@ -1577,6 +1731,13 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
                         break;
                     }
                 }
+                if chosen.is_none() {
+                    if let Some(h) = move_hint(r, true) {
+                        chosen = Some(h.num);
+                    }
+                }
+            } else if let Some(h) = move_hint(r, false) {
+                chosen = Some(h.num);
             }
             if chosen.is_none()
                 && cross_call_reps.contains(&r)
@@ -1612,9 +1773,29 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
                 }
             }
         } else {
-            if let Some(h) = ret_hint.get(&r) {
-                if pool.contains(&h.num) && !forbidden.contains(&h.num) {
-                    chosen = Some(h.num);
+            // Every XMM register is caller-saved by the SysV ABI.  Keeping a
+            // long-lived value (especially a rematerialisable float constant)
+            // in XMM across call windows forces save/restore traffic around
+            // every call.  When that window cost exceeds the spill/remat
+            // cost, spill the value instead; rematerialisable constants then
+            // become Remat locations and are recreated locally at each use.
+            static XMM_SPILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *XMM_SPILL.get_or_init(|| std::env::var("DCC_MIR_XMM_SPILL").as_deref() != Ok("0"))
+                && cross_call_reps.contains(&r)
+                && rep_cross_cost.get(&r).copied().unwrap_or(0.0)
+                    > rep_cost.get(&r).copied().unwrap_or(1.0)
+            {
+                spilled.push(r);
+                continue;
+            }
+            if let Some(h) = move_hint(r, false) {
+                chosen = Some(h.num);
+            }
+            if chosen.is_none() {
+                if let Some(h) = ret_hint.get(&r) {
+                    if pool.contains(&h.num) && !forbidden.contains(&h.num) {
+                        chosen = Some(h.num);
+                    }
                 }
             }
             if chosen.is_none() {

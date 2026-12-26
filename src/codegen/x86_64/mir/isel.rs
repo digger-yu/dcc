@@ -40,7 +40,1178 @@ fn mir_pass_time_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("DCC_MIR_PASS_TIME").is_some())
 }
 
-pub(crate) fn select(mir: &mut MirFunction, _frame_pointer: bool) {
+/// Promote non-escaping scalar stack locals (SROA / mem2reg at MIR level).
+///
+/// Address-taken local scalars are represented as `FrameAddr` + `Load`/`Store`
+/// even when the address never leaves the function.  Keeping such a local in
+/// memory costs an address computation plus load/store traffic in every hot
+/// loop iteration.  When every use of a slot's address is a direct constant
+/// `Load`/`Store` at one offset/width/class, and the slot is definitely stored
+/// before every load, replace the accesses with a single virtual register.
+#[derive(Clone)]
+struct LocalAcc {
+    offset: i64,
+    width: u8,
+    signed: bool,
+    reads: bool,
+    writes: bool,
+    class: Option<RegClass>,
+    ty: Option<Type>,
+}
+
+fn local_location_must_defined(
+    mir: &MirFunction,
+    addr_of: &HashMap<Reg, (u32, i64)>,
+    slot: u32,
+    offset: i64,
+    width: u8,
+    escape_groups: &HashSet<u32>,
+) -> Option<HashMap<u32, bool>> {
+    let n = mir.blocks.len();
+    if n == 0 {
+        return None;
+    }
+    let access = |kind: &MirInstKind| -> Option<(u32, i64, u8, bool, bool)> {
+        match kind {
+            MirInstKind::Load {
+                base,
+                index: None,
+                disp,
+                width,
+                volatile: false,
+                ..
+            } => addr_of
+                .get(base)
+                .map(|&(s, bo)| (s, bo.wrapping_add(*disp), *width, true, false)),
+            MirInstKind::AluMem {
+                mem:
+                    MemOperand {
+                        base,
+                        index: None,
+                        disp,
+                        width,
+                        ..
+                    },
+                ..
+            }
+            | MirInstKind::CmpSetMem {
+                mem:
+                    MemOperand {
+                        base,
+                        index: None,
+                        disp,
+                        width,
+                        ..
+                    },
+                ..
+            }
+            | MirInstKind::CmovMem {
+                mem:
+                    MemOperand {
+                        base,
+                        index: None,
+                        disp,
+                        width,
+                        ..
+                    },
+                ..
+            } => addr_of
+                .get(base)
+                .map(|&(s, bo)| (s, bo.wrapping_add(*disp), *width, true, false)),
+            MirInstKind::Store {
+                base,
+                index: None,
+                disp,
+                width,
+                volatile: false,
+                ..
+            } => addr_of
+                .get(base)
+                .map(|&(s, bo)| (s, bo.wrapping_add(*disp), *width, false, true)),
+            MirInstKind::MemAlu {
+                mem:
+                    MemOperand {
+                        base,
+                        index: None,
+                        disp,
+                        width,
+                        ..
+                    },
+                ..
+            } => addr_of
+                .get(base)
+                .map(|&(s, bo)| (s, bo.wrapping_add(*disp), *width, true, true)),
+            _ => None,
+        }
+    };
+    let mut in_def = vec![true; n];
+    if (mir.entry as usize) < n {
+        in_def[mir.entry as usize] = false;
+    }
+    loop {
+        let mut changed = false;
+        for bid in 0..n {
+            let mut d = in_def[bid];
+            for inst in &mir.blocks[bid].insts {
+                if inst.call_group.is_some_and(|g| escape_groups.contains(&g)) {
+                    d = true;
+                    continue;
+                }
+                if let Some((s, o, w, _, writes)) = access(&inst.kind) {
+                    if s == slot && o == offset && w == width && writes {
+                        d = true;
+                    }
+                }
+            }
+            for s in mir.succs(bid as u32) {
+                let si = s as usize;
+                if si < n {
+                    let nd = in_def[si] && d;
+                    if nd != in_def[si] {
+                        in_def[si] = nd;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut store_before: HashMap<u32, bool> = HashMap::default();
+    for bid in 0..n {
+        let mut d = in_def[bid];
+        for inst in &mir.blocks[bid].insts {
+            if let Some(g) = inst.call_group {
+                if escape_groups.contains(&g) {
+                    store_before.insert(g, d);
+                    d = true;
+                    continue;
+                }
+            }
+            if let Some((s, o, w, reads, writes)) = access(&inst.kind) {
+                if s == slot && o == offset && w == width {
+                    if reads && !d {
+                        return None;
+                    }
+                    if writes {
+                        d = true;
+                    }
+                }
+            }
+        }
+    }
+    Some(store_before)
+}
+
+fn promote_stack_locals(mir: &mut MirFunction, preserve_debug: bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DCC_MIR_SROA").as_deref() != Ok("0"))
+        || mir.stack_slots.is_empty()
+    {
+        return false;
+    }
+    let mut debug_slots: HashSet<u32> = HashSet::default();
+    if preserve_debug {
+        for &(_, _, slot) in &mir.debug_slots {
+            debug_slots.insert(slot);
+        }
+    }
+    let mut def_count: HashMap<Reg, usize> = HashMap::default();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            let (_, defs) = super::regalloc::inst_uses_defs_raw(inst);
+            for r in defs {
+                *def_count.entry(r).or_insert(0) += 1;
+            }
+        }
+    }
+    // Abstract address map: vreg -> (slot, byte offset).
+    let mut addr_of: HashMap<Reg, (u32, i64)> = HashMap::default();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            if let MirInstKind::FrameAddr {
+                dst: Reg::Virt(_),
+                slot,
+                addend,
+            } = &inst.kind
+            {
+                let dst = match &inst.kind {
+                    MirInstKind::FrameAddr { dst, .. } => *dst,
+                    _ => unreachable!(),
+                };
+                let slot_ok = mir
+                    .stack_slots
+                    .get(*slot as usize)
+                    .is_some_and(|s| s.kind == StackObjectKind::Local)
+                    && !debug_slots.contains(slot);
+                if slot_ok && def_count.get(&dst).copied() == Some(1) {
+                    addr_of.insert(dst, (*slot, *addend));
+                }
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for bb in &mir.blocks {
+            for inst in &bb.insts {
+                match &inst.kind {
+                    MirInstKind::Mov {
+                        dst: Reg::Virt(d),
+                        src: Value::Reg(Reg::Virt(s)),
+                        width: 8,
+                    } if def_count.get(&Reg::Virt(*d)).copied() == Some(1)
+                        && !addr_of.contains_key(&Reg::Virt(*d)) =>
+                    {
+                        if let Some(&loc) = addr_of.get(&Reg::Virt(*s)) {
+                            addr_of.insert(Reg::Virt(*d), loc);
+                            changed = true;
+                        }
+                    },
+                    MirInstKind::Lea {
+                        dst: Reg::Virt(d),
+                        base: Reg::Virt(b),
+                        index: None,
+                        disp,
+                        width: 8,
+                    } if def_count.get(&Reg::Virt(*d)).copied() == Some(1)
+                        && !addr_of.contains_key(&Reg::Virt(*d)) =>
+                    {
+                        if let Some(&(slot, off)) = addr_of.get(&Reg::Virt(*b)) {
+                            addr_of.insert(Reg::Virt(*d), (slot, off.wrapping_add(*disp)));
+                            changed = true;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut bad: HashSet<u32> = HashSet::default();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            if let MirInstKind::FrameAddr { dst, slot, .. } = &inst.kind {
+                if !addr_of.contains_key(dst) && bad.insert(*slot) {
+                    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *TRACE.get_or_init(|| std::env::var_os("DCC_MIR_SROA_TRACE").is_some()) {
+                        eprintln!(
+                            "SROA-BAD fn={} bb={} slot={} kind=unmapped FrameAddr",
+                            mir.name, bb.name, slot
+                        );
+                    }
+                }
+            } else {
+                match &inst.kind {
+                    MirInstKind::InlineAsm(ia) => {
+                        for op in ia.outputs.iter().chain(ia.inputs.iter()) {
+                            bad.insert(op.slot);
+                            if let Some(s) = op.init_slot {
+                                bad.insert(s);
+                            }
+                            if let Some(s) = op.init_addr_slot {
+                                bad.insert(s);
+                            }
+                        }
+                    },
+                    MirInstKind::AtomicRmw {
+                        addr_slot,
+                        rhs_slot,
+                        ..
+                    } => {
+                        bad.insert(*addr_slot);
+                        bad.insert(*rhs_slot);
+                    },
+                    MirInstKind::AtomicCas {
+                        addr_slot,
+                        expected_slot,
+                        desired_slot,
+                        ..
+                    } => {
+                        bad.insert(*addr_slot);
+                        bad.insert(*expected_slot);
+                        bad.insert(*desired_slot);
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    let mut accesses: HashMap<u32, Vec<LocalAcc>> = HashMap::default();
+    // Call groups to which a slot's address escapes (e.g. `&local` passed as
+    // a call argument).  Such a slot can still be promoted for its direct
+    // load/store accesses: we synchronise the value to memory only around the
+    // escaping call, instead of keeping the scalar in memory on every path.
+    let mut escape_groups: HashMap<u32, HashSet<u32>> = HashMap::default();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            let mut handled = false;
+            match &inst.kind {
+                MirInstKind::FrameAddr { dst, .. } if addr_of.contains_key(dst) => {
+                    handled = true;
+                },
+                MirInstKind::Mov {
+                    dst: Reg::Virt(d),
+                    src: Value::Reg(Reg::Virt(s)),
+                    width: 8,
+                } if addr_of.contains_key(&Reg::Virt(*d))
+                    && addr_of.get(&Reg::Virt(*s)) == addr_of.get(&Reg::Virt(*d)) =>
+                {
+                    handled = true;
+                },
+                MirInstKind::Lea {
+                    dst: Reg::Virt(d),
+                    base: Reg::Virt(b),
+                    index: None,
+                    disp,
+                    width: 8,
+                } if addr_of.contains_key(&Reg::Virt(*d))
+                    && addr_of
+                        .get(&Reg::Virt(*b))
+                        .map(|&(slot, off)| (slot, off.wrapping_add(*disp)))
+                        == addr_of.get(&Reg::Virt(*d)).copied() =>
+                {
+                    handled = true;
+                },
+                MirInstKind::Load {
+                    dst,
+                    base,
+                    index: None,
+                    disp,
+                    width,
+                    signed,
+                    volatile: false,
+                } if addr_of.contains_key(base) => {
+                    let &(slot, off) = addr_of.get(base).unwrap();
+                    let ty = match dst {
+                        Reg::Virt(v) => mir.vregs.get(*v as usize).and_then(|i| i.ty.clone()),
+                        _ => None,
+                    };
+                    accesses.entry(slot).or_default().push(LocalAcc {
+                        offset: off.wrapping_add(*disp),
+                        width: *width,
+                        signed: *signed,
+                        reads: true,
+                        writes: false,
+                        class: Some(mir.vreg_class(*dst)),
+                        ty,
+                    });
+                    handled = true;
+                },
+                MirInstKind::Store {
+                    base,
+                    index: None,
+                    disp,
+                    src,
+                    width,
+                    volatile: false,
+                } if addr_of.contains_key(base) => {
+                    let escapes = matches!(src, Value::Reg(r) if addr_of.contains_key(r));
+                    if !escapes {
+                        let &(slot, off) = addr_of.get(base).unwrap();
+                        let class = match src {
+                            Value::Reg(r) => Some(mir.vreg_class(*r)),
+                            Value::Imm(_) => None,
+                        };
+                        accesses.entry(slot).or_default().push(LocalAcc {
+                            offset: off.wrapping_add(*disp),
+                            width: *width,
+                            signed: false,
+                            reads: false,
+                            writes: true,
+                            class,
+                            ty: None,
+                        });
+                        handled = true;
+                    }
+                },
+                MirInstKind::AluMem {
+                    op: _,
+                    dst,
+                    mem:
+                        MemOperand {
+                            base,
+                            index: None,
+                            disp,
+                            width,
+                            ..
+                        },
+                } if addr_of.contains_key(base)
+                    && !addr_of.contains_key(dst)
+                    && mir.vreg_class(*dst) == RegClass::Gp =>
+                {
+                    let &(slot, off) = addr_of.get(base).unwrap();
+                    accesses.entry(slot).or_default().push(LocalAcc {
+                        offset: off.wrapping_add(*disp),
+                        width: *width,
+                        signed: false,
+                        reads: true,
+                        writes: false,
+                        class: Some(RegClass::Gp),
+                        ty: None,
+                    });
+                    handled = true;
+                },
+                MirInstKind::CmpSetMem {
+                    lhs,
+                    mem:
+                        MemOperand {
+                            base,
+                            index: None,
+                            disp,
+                            width,
+                            ..
+                        },
+                    width: cw,
+                    ..
+                } if addr_of.contains_key(base)
+                    && !matches!(lhs, Value::Reg(r) if addr_of.contains_key(r))
+                    && *cw == *width =>
+                {
+                    let &(slot, off) = addr_of.get(base).unwrap();
+                    accesses.entry(slot).or_default().push(LocalAcc {
+                        offset: off.wrapping_add(*disp),
+                        width: *width,
+                        signed: false,
+                        reads: true,
+                        writes: false,
+                        class: Some(RegClass::Gp),
+                        ty: None,
+                    });
+                    handled = true;
+                },
+                MirInstKind::MemAlu {
+                    mem:
+                        MemOperand {
+                            base,
+                            index: None,
+                            disp,
+                            width,
+                            ..
+                        },
+                    src,
+                    ..
+                } if addr_of.contains_key(base)
+                    && !matches!(src, Value::Reg(r) if addr_of.contains_key(r)) =>
+                {
+                    let &(slot, off) = addr_of.get(base).unwrap();
+                    let class = match src {
+                        Value::Reg(r) => Some(mir.vreg_class(*r)),
+                        Value::Imm(_) => None,
+                    };
+                    accesses.entry(slot).or_default().push(LocalAcc {
+                        offset: off.wrapping_add(*disp),
+                        width: *width,
+                        signed: false,
+                        reads: true,
+                        writes: true,
+                        class,
+                        ty: None,
+                    });
+                    handled = true;
+                },
+                MirInstKind::CmovMem {
+                    dst,
+                    cond,
+                    mem:
+                        MemOperand {
+                            base,
+                            index: None,
+                            disp,
+                            width: mw,
+                            ..
+                        },
+                    else_,
+                    width,
+                    ..
+                } if addr_of.contains_key(base)
+                    && *mw == *width
+                    && !matches!(cond, Value::Reg(r) if addr_of.contains_key(r))
+                    && !matches!(else_, Value::Reg(r) if addr_of.contains_key(r))
+                    && !addr_of.contains_key(dst)
+                    && mir.vreg_class(*dst) == RegClass::Gp =>
+                {
+                    let &(slot, off) = addr_of.get(base).unwrap();
+                    accesses.entry(slot).or_default().push(LocalAcc {
+                        offset: off.wrapping_add(*disp),
+                        width: *width,
+                        signed: false,
+                        reads: true,
+                        writes: false,
+                        class: Some(RegClass::Gp),
+                        ty: None,
+                    });
+                    handled = true;
+                },
+                _ => {},
+            }
+            if !handled {
+                let (uses, defs) = super::regalloc::inst_uses_defs_raw(inst);
+                let mut use_slots: Vec<u32> = Vec::new();
+                for r in uses.iter() {
+                    if let Some(&(slot, _)) = addr_of.get(r) {
+                        if !use_slots.contains(&slot) {
+                            use_slots.push(slot);
+                        }
+                    }
+                }
+                let mut def_has_mapped = false;
+                for r in defs.iter() {
+                    if addr_of.contains_key(r) {
+                        def_has_mapped = true;
+                    }
+                }
+                let escape_ok =
+                    inst.call_group.is_some() && !def_has_mapped && !use_slots.is_empty();
+                if escape_ok {
+                    let g = inst.call_group.unwrap();
+                    for slot in use_slots {
+                        escape_groups.entry(slot).or_default().insert(g);
+                    }
+                } else {
+                    for r in uses.iter().chain(defs.iter()) {
+                        if let Some(&(slot, _)) = addr_of.get(r) {
+                            let fresh = bad.insert(slot);
+                            if fresh {
+                                static TRACE: std::sync::OnceLock<bool> =
+                                    std::sync::OnceLock::new();
+                                if *TRACE.get_or_init(|| {
+                                    std::env::var_os("DCC_MIR_SROA_TRACE").is_some()
+                                }) {
+                                    eprintln!(
+                                        "SROA-BAD fn={} bb={} slot={} kind={:?}",
+                                        mir.name, bb.name, slot, inst.kind
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut term_uses = Vec::new();
+        super::regalloc::term_uses(&bb.term, &mut term_uses);
+        for r in term_uses {
+            if let Some(&(slot, _)) = addr_of.get(&r) {
+                bad.insert(slot);
+            }
+        }
+    }
+
+    struct GroupSpan {
+        bid: usize,
+        start: usize,
+        end: usize,
+        valid: bool,
+    }
+    let mut group_spans: HashMap<u32, GroupSpan> = HashMap::default();
+    for (bid, bb) in mir.blocks.iter().enumerate() {
+        for (idx, inst) in bb.insts.iter().enumerate() {
+            let Some(g) = inst.call_group else { continue };
+            match group_spans.get_mut(&g) {
+                Some(span) => {
+                    if span.bid != bid || idx != span.end + 1 {
+                        span.valid = false;
+                    } else {
+                        span.end = idx;
+                    }
+                },
+                None => {
+                    group_spans.insert(
+                        g,
+                        GroupSpan {
+                            bid,
+                            start: idx,
+                            end: idx,
+                            valid: true,
+                        },
+                    );
+                },
+            }
+        }
+    }
+    // Validate escape groups: contiguous span in one block, and no direct
+    // access to the same slot inside the call setup (which would need to see
+    // the synchronised memory value mid-group).
+    for (&slot, groups) in &escape_groups {
+        let mut ok = true;
+        for &g in groups {
+            let Some(span) = group_spans.get(&g) else {
+                ok = false;
+                break;
+            };
+            if !span.valid {
+                ok = false;
+                break;
+            }
+            for inst in &mir.blocks[span.bid].insts[span.start..=span.end] {
+                let touches = match &inst.kind {
+                    MirInstKind::Load {
+                        base,
+                        index: None,
+                        volatile: false,
+                        ..
+                    }
+                    | MirInstKind::Store {
+                        base,
+                        index: None,
+                        volatile: false,
+                        ..
+                    } => addr_of.get(base).is_some_and(|&(s, _)| s == slot),
+                    MirInstKind::AluMem {
+                        mem:
+                            MemOperand {
+                                base, index: None, ..
+                            },
+                        ..
+                    }
+                    | MirInstKind::CmpSetMem {
+                        mem:
+                            MemOperand {
+                                base, index: None, ..
+                            },
+                        ..
+                    }
+                    | MirInstKind::CmovMem {
+                        mem:
+                            MemOperand {
+                                base, index: None, ..
+                            },
+                        ..
+                    }
+                    | MirInstKind::MemAlu {
+                        mem:
+                            MemOperand {
+                                base, index: None, ..
+                            },
+                        ..
+                    } => addr_of.get(base).is_some_and(|&(s, _)| s == slot),
+                    _ => false,
+                };
+                if touches {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if !ok {
+            bad.insert(slot);
+        }
+    }
+    let mut escape_plans: HashMap<u32, Vec<(usize, usize, usize, u32, bool)>> = HashMap::default();
+    let mut promotions: HashMap<(u32, i64), (Reg, RegClass, u8)> = HashMap::default();
+    let mut promoted_slots: HashSet<u32> = HashSet::default();
+    for (&slot, accs) in &accesses {
+        if bad.contains(&slot) || accs.is_empty() {
+            continue;
+        }
+        let groups = escape_groups.get(&slot).cloned().unwrap_or_default();
+        if !groups.is_empty() {
+            // Escaping slots are kept to a single scalar location; synchronise
+            // it to/from memory around the call groups where its address escapes.
+            let first = &accs[0];
+            if !matches!(first.width, 1 | 2 | 4 | 8)
+                || accs
+                    .iter()
+                    .any(|a| a.offset != first.offset || a.width != first.width)
+            {
+                continue;
+            }
+            let mut class: Option<RegClass> = None;
+            let mut ty: Option<Type> = None;
+            let mut has_load = false;
+            let mut has_store = false;
+            let mut ok = true;
+            for a in accs {
+                if let Some(c) = a.class {
+                    match class {
+                        None => class = Some(c),
+                        Some(prev) if prev != c => {
+                            ok = false;
+                            break;
+                        },
+                        _ => {},
+                    }
+                }
+                if a.reads {
+                    has_load = true;
+                    if ty.is_none() {
+                        ty = a.ty.clone();
+                    }
+                }
+                if a.writes {
+                    has_store = true;
+                }
+            }
+            if !ok || !has_load || !has_store {
+                continue;
+            }
+            let Some(class) = class else { continue };
+            if class == RegClass::Xmm
+                && (!matches!(first.width, 4 | 8)
+                    || accs.iter().any(|a| a.writes && a.class.is_none()))
+            {
+                continue;
+            }
+            let Some(store_before) = local_location_must_defined(
+                mir,
+                &addr_of,
+                slot,
+                first.offset,
+                first.width,
+                &groups,
+            ) else {
+                continue;
+            };
+            let mut plans = Vec::new();
+            let mut plans_ok = true;
+            for &g in &groups {
+                let Some(span) = group_spans.get(&g) else {
+                    plans_ok = false;
+                    break;
+                };
+                if !span.valid {
+                    plans_ok = false;
+                    break;
+                }
+                plans.push((
+                    span.bid,
+                    span.start,
+                    span.end,
+                    g,
+                    store_before.get(&g).copied().unwrap_or(false),
+                ));
+            }
+            if !plans_ok {
+                continue;
+            }
+            plans.sort_unstable();
+            if !plans.is_empty() {
+                escape_plans.insert(slot, plans);
+            }
+            let reg = mir.new_vreg(class, first.width, ty);
+            promotions.insert((slot, first.offset), (reg, class, first.width));
+            promoted_slots.insert(slot);
+            continue;
+        }
+        // Non-escaping slot: promote each non-overlapping constant field
+        // location independently (SROA).  This covers local structs/arrays
+        // whose fields are initialized and read without their address escaping.
+        let mut by_offset: HashMap<i64, Vec<&LocalAcc>> = HashMap::default();
+        for a in accs {
+            by_offset.entry(a.offset).or_default().push(a);
+        }
+        let mut offsets: Vec<i64> = by_offset.keys().copied().collect();
+        offsets.sort_unstable();
+        let mut ok = true;
+        let mut ranges: Vec<(i64, i64)> = Vec::new();
+        for &off in &offsets {
+            let list = &by_offset[&off];
+            let w = list[0].width;
+            if !matches!(w, 1 | 2 | 4 | 8) || list.iter().any(|a| a.width != w) {
+                ok = false;
+                break;
+            }
+            if off < 0 || off.checked_add(w as i64).is_none() {
+                ok = false;
+                break;
+            }
+            let lo = off;
+            let hi = off + w as i64;
+            if let Some(&(plo, phi)) = ranges.last() {
+                if plo < hi && lo < phi {
+                    ok = false;
+                    break;
+                }
+            }
+            ranges.push((lo, hi));
+        }
+        if !ok {
+            continue;
+        }
+        let mut slot_promos = Vec::new();
+        for &off in &offsets {
+            let list = &by_offset[&off];
+            let first = list[0];
+            let mut class: Option<RegClass> = None;
+            let mut ty: Option<Type> = None;
+            let mut has_read = false;
+            for a in list {
+                if let Some(c) = a.class {
+                    match class {
+                        None => class = Some(c),
+                        Some(prev) if prev != c => {
+                            ok = false;
+                            break;
+                        },
+                        _ => {},
+                    }
+                }
+                if a.reads {
+                    has_read = true;
+                    if ty.is_none() {
+                        ty = a.ty.clone();
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+            let class = class.unwrap_or(RegClass::Gp);
+            if class == RegClass::Xmm
+                && (!matches!(first.width, 4 | 8)
+                    || list.iter().any(|a| a.writes && a.class.is_none()))
+            {
+                ok = false;
+                break;
+            }
+            if has_read
+                && local_location_must_defined(
+                    mir,
+                    &addr_of,
+                    slot,
+                    off,
+                    first.width,
+                    &HashSet::default(),
+                )
+                .is_none()
+            {
+                ok = false;
+                break;
+            }
+            slot_promos.push((off, class, first.width, ty));
+        }
+        if !ok {
+            continue;
+        }
+        for (off, class, width, ty) in slot_promos {
+            let reg = mir.new_vreg(class, width, ty);
+            promotions.insert((slot, off), (reg, class, width));
+        }
+        promoted_slots.insert(slot);
+    }
+    {
+        static STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *STATS.get_or_init(|| std::env::var_os("DCC_MIR_SROA_STATS").is_some()) {
+            for (&slot, accs) in &accesses {
+                if promoted_slots.contains(&slot) {
+                    continue;
+                }
+                let first = &accs[0];
+                let offs: HashSet<(i64, u8)> = accs.iter().map(|a| (a.offset, a.width)).collect();
+                let name = mir
+                    .stack_slots
+                    .get(slot as usize)
+                    .and_then(|s| s.name.as_deref())
+                    .unwrap_or("?");
+                eprintln!(
+                    "SROA-REJECT fn={} slot={} name={} size={} bad={} n={} shapes={:?} reads={} writes={}",
+                    mir.name,
+                    slot,
+                    name,
+                    mir.stack_slots.get(slot as usize).map(|s| s.size).unwrap_or(-1),
+                    bad.contains(&slot),
+                    accs.len(),
+                    offs,
+                    first.reads,
+                    first.writes
+                );
+            }
+        }
+    }
+    if promotions.is_empty() {
+        return false;
+    }
+    // Synchronise promoted values around address-escaping call groups.
+    let mut before_inserts: HashMap<(usize, usize), Vec<MirInst>> = HashMap::default();
+    let mut after_inserts: HashMap<(usize, usize), Vec<MirInst>> = HashMap::default();
+    for (&slot, plans) in &escape_plans {
+        let acc = &accesses[&slot][0];
+        let Some(&(val, _, _)) = promotions.get(&(slot, acc.offset)) else {
+            continue;
+        };
+        for &(bid, start, _end, _g, store_before) in plans {
+            if !store_before {
+                continue;
+            }
+            let span = mir.blocks[bid].insts[start].span.clone();
+            let addr = mir.new_vreg(RegClass::Gp, 8, None);
+            let fa = MirInst::new(
+                MirInstKind::FrameAddr {
+                    dst: addr,
+                    slot,
+                    addend: acc.offset,
+                },
+                span.clone(),
+            );
+            let st = MirInst::new(
+                MirInstKind::Store {
+                    base: addr,
+                    index: None,
+                    disp: 0,
+                    src: Value::Reg(val),
+                    width: acc.width,
+                    volatile: false,
+                },
+                span,
+            );
+            before_inserts
+                .entry((bid, start))
+                .or_default()
+                .extend([fa, st]);
+        }
+    }
+    for (&slot, plans) in &escape_plans {
+        let acc = &accesses[&slot][0];
+        let Some(&(val, _, _)) = promotions.get(&(slot, acc.offset)) else {
+            continue;
+        };
+        for &(bid, _start, end, _g, store_before) in plans {
+            let _ = store_before;
+            let span = mir.blocks[bid].insts[end].span.clone();
+            let addr = mir.new_vreg(RegClass::Gp, 8, None);
+            let fa = MirInst::new(
+                MirInstKind::FrameAddr {
+                    dst: addr,
+                    slot,
+                    addend: acc.offset,
+                },
+                span.clone(),
+            );
+            let ld = MirInst::new(
+                MirInstKind::Load {
+                    dst: val,
+                    base: addr,
+                    index: None,
+                    disp: 0,
+                    width: acc.width,
+                    signed: false,
+                    volatile: false,
+                },
+                span,
+            );
+            after_inserts
+                .entry((bid, end))
+                .or_default()
+                .extend([fa, ld]);
+        }
+    }
+    let mut changed = false;
+    for bb in &mut mir.blocks {
+        for inst in &mut bb.insts {
+            let replacement = match &inst.kind {
+                MirInstKind::Load {
+                    dst,
+                    base,
+                    index: None,
+                    disp,
+                    width,
+                    signed,
+                    volatile: false,
+                } if addr_of.get(base).is_some_and(|&(slot, off)| {
+                    promotions.contains_key(&(slot, off.wrapping_add(*disp)))
+                }) =>
+                {
+                    let &(slot, off) = addr_of.get(base).unwrap();
+                    let &(prom, class, _) =
+                        promotions.get(&(slot, off.wrapping_add(*disp))).unwrap();
+                    let dst = *dst;
+                    let width = *width;
+                    let signed = *signed;
+                    Some(if class == RegClass::Xmm || width == 8 {
+                        MirInstKind::Mov {
+                            dst,
+                            src: Value::Reg(prom),
+                            width,
+                        }
+                    } else if class == RegClass::Gp {
+                        let to_width = if signed && width == 4 { 8 } else { 4 };
+                        MirInstKind::Convert {
+                            dst,
+                            src: Value::Reg(prom),
+                            from: CvtType {
+                                width,
+                                signed,
+                                is_float: false,
+                            },
+                            to: CvtType {
+                                width: to_width,
+                                signed,
+                                is_float: false,
+                            },
+                        }
+                    } else {
+                        MirInstKind::Mov {
+                            dst,
+                            src: Value::Reg(prom),
+                            width,
+                        }
+                    })
+                },
+                MirInstKind::Store {
+                    base,
+                    index: None,
+                    disp,
+                    src,
+                    width,
+                    volatile: false,
+                } if addr_of.get(base).is_some_and(|&(slot, off)| {
+                    promotions.contains_key(&(slot, off.wrapping_add(*disp)))
+                }) =>
+                {
+                    let &(slot, off) = addr_of.get(base).unwrap();
+                    let &(prom, _, _) = promotions.get(&(slot, off.wrapping_add(*disp))).unwrap();
+                    Some(MirInstKind::Mov {
+                        dst: prom,
+                        src: src.clone(),
+                        width: *width,
+                    })
+                },
+                MirInstKind::AluMem {
+                    op,
+                    dst,
+                    mem:
+                        MemOperand {
+                            base,
+                            index: None,
+                            disp,
+                            width,
+                            ..
+                        },
+                } if addr_of.get(base).is_some_and(|&(slot, off)| {
+                    promotions.contains_key(&(slot, off.wrapping_add(*disp)))
+                }) =>
+                {
+                    let &(slot, off) = addr_of.get(base).unwrap();
+                    let &(prom, _, _) = promotions.get(&(slot, off.wrapping_add(*disp))).unwrap();
+                    Some(MirInstKind::Alu {
+                        op: *op,
+                        dst: *dst,
+                        src: Value::Reg(prom),
+                        width: *width,
+                    })
+                },
+                MirInstKind::CmpSetMem {
+                    dst,
+                    lhs,
+                    mem:
+                        MemOperand {
+                            base,
+                            index: None,
+                            disp,
+                            width: mw,
+                            ..
+                        },
+                    width,
+                    signed,
+                    cc,
+                } if *mw == *width
+                    && addr_of.get(base).is_some_and(|&(slot, off)| {
+                        promotions.contains_key(&(slot, off.wrapping_add(*disp)))
+                    }) =>
+                {
+                    let &(slot, off) = addr_of.get(base).unwrap();
+                    let &(prom, _, _) = promotions.get(&(slot, off.wrapping_add(*disp))).unwrap();
+                    Some(MirInstKind::CmpSet {
+                        dst: *dst,
+                        lhs: lhs.clone(),
+                        rhs: Value::Reg(prom),
+                        width: *width,
+                        signed: *signed,
+                        is_float: false,
+                        cc: *cc,
+                    })
+                },
+                MirInstKind::MemAlu {
+                    op,
+                    mem:
+                        MemOperand {
+                            base,
+                            index: None,
+                            disp,
+                            width,
+                            ..
+                        },
+                    src,
+                } if addr_of.get(base).is_some_and(|&(slot, off)| {
+                    promotions.contains_key(&(slot, off.wrapping_add(*disp)))
+                }) =>
+                {
+                    let &(slot, off) = addr_of.get(base).unwrap();
+                    let &(prom, _, _) = promotions.get(&(slot, off.wrapping_add(*disp))).unwrap();
+                    Some(MirInstKind::Alu {
+                        op: *op,
+                        dst: prom,
+                        src: src.clone(),
+                        width: *width,
+                    })
+                },
+                MirInstKind::CmovMem {
+                    dst,
+                    cond,
+                    mem:
+                        MemOperand {
+                            base,
+                            index: None,
+                            disp,
+                            width: mw,
+                            ..
+                        },
+                    else_,
+                    width,
+                    cond_width,
+                } if mw == width
+                    && addr_of.get(base).is_some_and(|&(slot, off)| {
+                        promotions.contains_key(&(slot, off.wrapping_add(*disp)))
+                    }) =>
+                {
+                    let &(slot, off) = addr_of.get(base).unwrap();
+                    let &(prom, _, _) = promotions.get(&(slot, off.wrapping_add(*disp))).unwrap();
+                    Some(MirInstKind::Cmov {
+                        dst: *dst,
+                        cond: cond.clone(),
+                        cond_width: *cond_width,
+                        then_: Value::Reg(prom),
+                        else_: else_.clone(),
+                        width: *width,
+                    })
+                },
+                _ => None,
+            };
+            if let Some(kind) = replacement {
+                inst.kind = kind;
+                inst.remat = None;
+                inst.branch_only = false;
+                changed = true;
+            }
+        }
+    }
+    if !before_inserts.is_empty() || !after_inserts.is_empty() {
+        for (bid, bb) in mir.blocks.iter_mut().enumerate() {
+            let old = std::mem::take(&mut bb.insts);
+            let mut out = Vec::with_capacity(old.len() + 4);
+            for (idx, inst) in old.into_iter().enumerate() {
+                if let Some(pre) = before_inserts.remove(&(bid, idx)) {
+                    out.extend(pre);
+                }
+                out.push(inst);
+                if let Some(post) = after_inserts.remove(&(bid, idx)) {
+                    out.extend(post);
+                }
+            }
+            bb.insts = out;
+        }
+        changed = true;
+    }
+    changed
+}
+
+pub(crate) fn select(mir: &mut MirFunction, _frame_pointer: bool, preserve_debug: bool) {
     let timing = mir_pass_time_enabled();
     let fn_name = mir.name.clone();
     macro_rules! timed_pass {
@@ -61,6 +1232,7 @@ pub(crate) fn select(mir: &mut MirFunction, _frame_pointer: bool) {
     timed_pass!("lower_selects", lower_selects(mir));
     timed_pass!("lower_calls", lower_calls(mir));
     timed_pass!("select_instructions", select_instructions(mir));
+    timed_pass!("promote_locals", promote_stack_locals(mir, preserve_debug));
     timed_pass!("cleanup_pre_gvn", cleanup_machine(mir));
     let gvn_changed = timed_pass!("gvn", gvn::optimize(mir));
     let licm_changed = timed_pass!("licm", licm::optimize(mir));
@@ -76,10 +1248,12 @@ pub(crate) fn select(mir: &mut MirFunction, _frame_pointer: bool) {
     timed_pass!("fuse_mem_rmw", fuse_mem_rmw(mir));
     timed_pass!("fuse_address_ops", fuse_address_ops(mir));
     timed_pass!("fuse_lea_chains", fuse_lea_chains(mir));
+    timed_pass!("fuse_memory_lookahead", fuse_memory_ops_lookahead(mir));
     timed_pass!("if_convert_returns", if_convert_returns(mir));
     timed_pass!("mark_nonnegative_loop_iv", mark_nonnegative_loop_iv(mir));
     timed_pass!("narrow_sext_loads", narrow_sign_extend_loads(mir));
     timed_pass!("strip_converts", strip_redundant_converts_pre_ra(mir));
+    timed_pass!("simplify_compare_truth", simplify_compare_truth(mir));
     timed_pass!("mark_branch_cmps", mark_branch_only_cmps(mir));
     timed_pass!("finalize_flags", finalize_operand_flags(mir));
 }
@@ -935,7 +2109,6 @@ fn fuse_memory_ops(mir: &mut MirFunction) {
             if i + 1 < bb.insts.len()
                 && bb.insts[i].call_group.is_none()
                 && bb.insts[i + 1].call_group.is_none()
-                && !bb.insts[i + 1].branch_only
             {
                 // Load + two-address LEA add:
                 //   tmp = [mem]; dst = tmp + acc  ->  dst = acc; dst += [mem]
@@ -1075,7 +2248,6 @@ fn fuse_memory_ops(mir: &mut MirFunction) {
                             && defs.get(tmp).copied().unwrap_or(0) == 1
                             && bb.insts[i].call_group.is_none()
                             && bb.insts[i + 1].call_group.is_none()
-                            && !bb.insts[i + 1].branch_only
                             && gp_regs.contains(base)
                             && index.is_none_or(|(r, _)| gp_regs.contains(&r));
                         let imm_fits = |v: &Value| -> bool {
@@ -1197,6 +2369,217 @@ fn fuse_memory_ops(mir: &mut MirFunction) {
         }
         bb.insts = out;
     }
+}
+
+/// Fold a single-use `Load` into its consumer even when a few pure
+/// instructions (copies, address arithmetic, other loads) sit between them.
+/// The adjacent-only matcher in `fuse_memory_ops` misses the common shape
+/// produced by SSA phi copies and argument setup.
+fn fuse_memory_ops_lookahead(mir: &mut MirFunction) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DCC_MIR_MEM_LOOK").as_deref() != Ok("0")) {
+        return false;
+    }
+    let (uses, defs) = reg_use_def_counts(mir);
+    let mut changed = false;
+    for bb in &mut mir.blocks {
+        let len = bb.insts.len();
+        let mut remove: HashSet<usize> = HashSet::default();
+        for i in 0..len {
+            if remove.contains(&i) {
+                continue;
+            }
+            if bb.insts[i].call_group.is_some() {
+                continue;
+            }
+            let (tmp, mem) = match &bb.insts[i].kind {
+                MirInstKind::Load {
+                    dst,
+                    base,
+                    index,
+                    disp,
+                    width,
+                    signed,
+                    volatile: false,
+                } if matches!(dst, Reg::Virt(_))
+                    && uses.get(dst).copied() == Some(1)
+                    && defs.get(dst).copied() == Some(1) =>
+                {
+                    (*dst, MemOperand::new(*base, *index, *disp, *width, *signed))
+                },
+                _ => continue,
+            };
+            let mut j = i + 1;
+            while j < len {
+                if remove.contains(&j) || matches!(bb.insts[j].kind, MirInstKind::Nop) {
+                    j += 1;
+                    continue;
+                }
+                if bb.insts[j].call_group.is_some()
+                    || matches!(
+                        bb.insts[j].kind,
+                        MirInstKind::Call { .. }
+                            | MirInstKind::CallRaw { .. }
+                            | MirInstKind::InlineAsm(_)
+                            | MirInstKind::Fence
+                            | MirInstKind::Store { .. }
+                            | MirInstKind::MemAlu { .. }
+                            | MirInstKind::StoreOutgoing { .. }
+                            | MirInstKind::AtomicRmw { .. }
+                            | MirInstKind::AtomicCas { .. }
+                            | MirInstKind::X87Bin { .. }
+                            | MirInstKind::X87Un { .. }
+                            | MirInstKind::X87Cmp { .. }
+                            | MirInstKind::X87Cvt { .. }
+                            | MirInstKind::X87StoreSt0 { .. }
+                            | MirInstKind::GsMem { .. }
+                            | MirInstKind::Trap { .. }
+                    )
+                    || matches!(bb.insts[j].kind, MirInstKind::Load { volatile: true, .. })
+                {
+                    break;
+                }
+                let (u, d) = super::regalloc::inst_uses_defs_raw(&bb.insts[j]);
+                if d.as_slice().contains(&mem.base)
+                    || mem.index.is_some_and(|(r, _)| d.as_slice().contains(&r))
+                    || d.as_slice().contains(&tmp)
+                {
+                    break;
+                }
+                let tmp_uses = u.iter().filter(|&&r| r == tmp).count();
+                if tmp_uses == 0 {
+                    j += 1;
+                    continue;
+                }
+                if tmp_uses == 1 {
+                    let folded = match (&bb.insts[j].kind, mem.width) {
+                        (
+                            MirInstKind::Alu {
+                                op,
+                                dst,
+                                src: Value::Reg(s),
+                                width,
+                            },
+                            lw,
+                        ) if *s == tmp && *dst != tmp && *width == lw && matches!(lw, 4 | 8) => {
+                            Some(MirInstKind::AluMem {
+                                op: *op,
+                                dst: *dst,
+                                mem,
+                            })
+                        },
+                        (
+                            MirInstKind::CmpSet {
+                                dst,
+                                lhs,
+                                rhs,
+                                width,
+                                signed,
+                                is_float: false,
+                                cc,
+                            },
+                            lw,
+                        ) if *width == lw && matches!(lw, 1 | 2 | 4 | 8) => {
+                            let imm_fits = |v: &Value| match v {
+                                Value::Imm(x) => {
+                                    *width < 8 || (*x >= i32::MIN as i64 && *x <= i32::MAX as i64)
+                                },
+                                _ => false,
+                            };
+                            if matches!(lhs, Value::Reg(r) if *r == tmp) {
+                                if matches!(rhs, Value::Reg(_)) {
+                                    swap_cc(*cc).map(|sc| MirInstKind::CmpSetMem {
+                                        dst: *dst,
+                                        lhs: rhs.clone(),
+                                        mem,
+                                        width: *width,
+                                        signed: *signed,
+                                        cc: sc,
+                                    })
+                                } else if imm_fits(rhs) {
+                                    Some(MirInstKind::CmpSetMem {
+                                        dst: *dst,
+                                        lhs: rhs.clone(),
+                                        mem,
+                                        width: *width,
+                                        signed: *signed,
+                                        cc: *cc,
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else if matches!(rhs, Value::Reg(r) if *r == tmp) {
+                                if matches!(lhs, Value::Reg(_)) {
+                                    Some(MirInstKind::CmpSetMem {
+                                        dst: *dst,
+                                        lhs: lhs.clone(),
+                                        mem,
+                                        width: *width,
+                                        signed: *signed,
+                                        cc: *cc,
+                                    })
+                                } else if imm_fits(lhs) {
+                                    swap_cc(*cc).map(|sc| MirInstKind::CmpSetMem {
+                                        dst: *dst,
+                                        lhs: lhs.clone(),
+                                        mem,
+                                        width: *width,
+                                        signed: *signed,
+                                        cc: sc,
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        },
+                        (
+                            MirInstKind::Cmov {
+                                dst,
+                                cond,
+                                cond_width,
+                                then_,
+                                else_,
+                                width,
+                            },
+                            lw,
+                        ) if *then_ == Value::Reg(tmp)
+                            && *width == lw
+                            && matches!(lw, 4 | 8)
+                            && *dst != tmp =>
+                        {
+                            Some(MirInstKind::CmovMem {
+                                dst: *dst,
+                                cond: cond.clone(),
+                                cond_width: *cond_width,
+                                mem,
+                                else_: else_.clone(),
+                                width: *width,
+                            })
+                        },
+                        _ => None,
+                    };
+                    if let Some(kind) = folded {
+                        bb.insts[j].kind = kind;
+                        bb.insts[j].remat = None;
+                        bb.insts[j].branch_only = false;
+                        remove.insert(i);
+                        changed = true;
+                    }
+                }
+                break;
+            }
+        }
+        if !remove.is_empty() {
+            for i in remove {
+                bb.insts[i].kind = MirInstKind::Nop;
+                bb.insts[i].remat = None;
+            }
+            bb.insts.retain(|i| !matches!(i.kind, MirInstKind::Nop));
+        }
+    }
+    changed
 }
 
 fn invert_cc(cc: Cc) -> Cc {
@@ -2577,6 +3960,166 @@ fn strip_redundant_converts_pre_ra(mir: &mut MirFunction) {
     }
 }
 
+/// Collapse `CmpSet r = a < b; CmpSet d = r != 0` (and `r == 0`) into a
+/// single comparison producing `d` (with the condition inverted for `== 0`).
+/// `condition_reg` naively tests every boolean condition with a second
+/// CmpSet; when the condition came from a comparison this emitted two
+/// setcc+movzx pairs per branch.  Only collapse when the intermediate result
+/// has exactly one definition and one use in the whole function.
+fn simplify_compare_truth(mir: &mut MirFunction) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("DCC_MIR_CMP_TRUTH").as_deref() == Ok("0")) {
+        return false;
+    }
+    let mut use_count: HashMap<Reg, usize> = HashMap::default();
+    let mut def_count: HashMap<Reg, usize> = HashMap::default();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            super::regalloc::visit_inst_uses_defs(
+                &inst.kind,
+                |u| *use_count.entry(u).or_insert(0) += 1,
+                |d| *def_count.entry(d).or_insert(0) += 1,
+            );
+        }
+        super::regalloc::visit_term_uses(&bb.term, |u| {
+            *use_count.entry(u).or_insert(0) += 1;
+        });
+    }
+    let mut changed = false;
+    for bb in &mut mir.blocks {
+        let inst_defs: Vec<Vec<Reg>> = bb
+            .insts
+            .iter()
+            .map(|i| {
+                let (_, d) = super::regalloc::inst_uses_defs_raw(i);
+                d.iter().copied().collect()
+            })
+            .collect();
+        let mut cmp_defs: HashMap<Reg, (usize, MirInstKind)> = HashMap::default();
+        let mut remove: Vec<usize> = Vec::new();
+        for (idx, inst) in bb.insts.iter_mut().enumerate() {
+            let mut transformed: Option<(MirInstKind, usize)> = None;
+            if let MirInstKind::CmpSet {
+                dst,
+                lhs: Value::Reg(src),
+                rhs: Value::Imm(0),
+                width: _,
+                signed: _,
+                is_float: false,
+                cc,
+            } = &inst.kind
+            {
+                if def_count.get(src).copied() == Some(1)
+                    && use_count.get(src).copied() == Some(1)
+                    && matches!(cc, Cc::Ne | Cc::E)
+                {
+                    if let Some((def_idx, first)) = cmp_defs.get(src).cloned() {
+                        if def_idx < idx {
+                            if let MirInstKind::CmpSet {
+                                lhs: flhs,
+                                rhs: frhs,
+                                width: fwidth,
+                                signed: fsigned,
+                                is_float: false,
+                                cc: fcc,
+                                ..
+                            } = first
+                            {
+                                let clobbered = inst_defs[def_idx + 1..idx].iter().any(|defs| {
+                                    matches!(&flhs, Value::Reg(r) if defs.contains(r))
+                                        || matches!(&frhs, Value::Reg(r) if defs.contains(r))
+                                });
+                                if !clobbered {
+                                    let new_cc = if *cc == Cc::Ne { fcc } else { invert_cc(fcc) };
+                                    transformed = Some((
+                                        MirInstKind::CmpSet {
+                                            dst: *dst,
+                                            lhs: flhs,
+                                            rhs: frhs,
+                                            width: fwidth,
+                                            signed: fsigned,
+                                            is_float: false,
+                                            cc: new_cc,
+                                        },
+                                        def_idx,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((kind, def_idx)) = transformed {
+                let dst = match &kind {
+                    MirInstKind::CmpSet { dst, .. } => *dst,
+                    _ => continue,
+                };
+                inst.kind = kind.clone();
+                inst.remat = None;
+                cmp_defs.insert(dst, (idx, kind));
+                remove.push(def_idx);
+                changed = true;
+                continue;
+            }
+            if let MirInstKind::CmpSet {
+                dst,
+                is_float: false,
+                ..
+            } = &inst.kind
+            {
+                cmp_defs.insert(*dst, (idx, inst.kind.clone()));
+            }
+        }
+        if !remove.is_empty() {
+            remove.sort_unstable();
+            remove.dedup();
+            for idx in remove {
+                if let Some(old) = bb.insts.get_mut(idx) {
+                    old.kind = MirInstKind::Nop;
+                    old.remat = None;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Whether moving a compare across this instruction preserves semantics.
+/// Non-memory compares can cross any instruction that does not call, trap,
+/// fence, or write memory; memory compares additionally cannot cross memory
+/// reads (they might alias or reorder volatile accesses).
+fn cmp_sink_safe(kind: &MirInstKind, mem_cmp: bool) -> bool {
+    match kind {
+        MirInstKind::Mov { .. }
+        | MirInstKind::AddrOf { .. }
+        | MirInstKind::StringAddr { .. }
+        | MirInstKind::FrameAddr { .. }
+        | MirInstKind::Lea { .. }
+        | MirInstKind::FloatConst { .. }
+        | MirInstKind::Alu { .. }
+        | MirInstKind::Unary { .. }
+        | MirInstKind::Imul { .. }
+        | MirInstKind::Shift { .. }
+        | MirInstKind::SetRdxSign { .. }
+        | MirInstKind::FloatAlu { .. }
+        | MirInstKind::FloatNeg { .. }
+        | MirInstKind::Bswap { .. }
+        | MirInstKind::BitScan { .. }
+        | MirInstKind::OverflowOp { .. }
+        | MirInstKind::FloatAbs { .. }
+        | MirInstKind::FloatRound { .. }
+        | MirInstKind::Convert { .. }
+        | MirInstKind::Cmov { .. }
+        | MirInstKind::CmovCmp { .. }
+        | MirInstKind::LabelAddr { .. }
+        | MirInstKind::Nop => true,
+        MirInstKind::AluMem { .. } | MirInstKind::CmovMem { .. } => !mem_cmp,
+        MirInstKind::CmpSet { .. } => true,
+        MirInstKind::CmpSetMem { .. } => false,
+        _ => false,
+    }
+}
+
 fn mark_branch_only_cmps(mir: &mut MirFunction) {
     // Count uses of every virtual register across instructions and
     // terminators (defs excluded).
@@ -2606,21 +4149,52 @@ fn mark_branch_only_cmps(mir: &mut MirFunction) {
             MirTerm::Branch { cond, .. } => *cond,
             _ => continue,
         };
-        let Some(last) = bb.insts.last_mut() else {
+        if bb.insts.is_empty() {
             continue;
-        };
-        let is_cmp_branch = match &last.kind {
+        }
+        // Find the reaching definition of `cond` in this block.  A compare
+        // does not have to be the literal last instruction: phi/cleanup moves
+        // are routinely inserted between the compare and the branch.  Sink
+        // the compare to the branch when all intervening instructions are
+        // pure and do not overwrite its operands, so the emitter can still
+        // fold it into `cmp; jcc` without materialising a 0/1 boolean.
+        let def_idx = (0..bb.insts.len()).rev().find(|&i| {
+            let (_, d) = super::regalloc::inst_uses_defs_raw(&bb.insts[i]);
+            d.as_slice().contains(&cond)
+        });
+        let Some(idx) = def_idx else { continue };
+        let is_cmp = match &bb.insts[idx].kind {
             MirInstKind::CmpSet {
                 dst,
                 is_float: false,
                 ..
             }
-            | MirInstKind::CmpSetMem { dst, .. } => {
-                *dst == cond && uses.get(&cond).copied().unwrap_or(0) == 1
-            },
+            | MirInstKind::CmpSetMem { dst, .. } => *dst == cond,
             _ => false,
         };
-        if is_cmp_branch {
+        if !is_cmp || uses.get(&cond).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        let mem_cmp = matches!(bb.insts[idx].kind, MirInstKind::CmpSetMem { .. });
+        let mut cmp_uses: Vec<Reg> = Vec::new();
+        super::regalloc::visit_inst_uses_defs(&bb.insts[idx].kind, |r| cmp_uses.push(r), |_| {});
+        let can_sink = (idx + 1..bb.insts.len()).all(|j| {
+            let (_, defs) = super::regalloc::inst_uses_defs_raw(&bb.insts[j]);
+            let clobbers_operand = cmp_uses.iter().any(|r| defs.as_slice().contains(r));
+            !clobbers_operand && cmp_sink_safe(&bb.insts[j].kind, mem_cmp)
+        });
+        if !can_sink {
+            continue;
+        }
+        if idx + 1 != bb.insts.len() {
+            static SINK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*SINK.get_or_init(|| std::env::var("DCC_MIR_SINK_CMP").as_deref() != Ok("0")) {
+                continue;
+            }
+            let inst = bb.insts.remove(idx);
+            bb.insts.push(inst);
+        }
+        if let Some(last) = bb.insts.last_mut() {
             last.branch_only = true;
         }
     }

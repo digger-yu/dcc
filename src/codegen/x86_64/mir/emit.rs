@@ -1358,7 +1358,7 @@ fn emit_float_alu(cg: &mut Codegen, op: FloatAluOp, dst: Reg, src: Reg, width: u
     emit(cg, &out);
 }
 
-fn emit_bswap(cg: &mut Codegen, dst: Reg, width: u8) {
+fn emit_bswap(cg: &mut Codegen, dst: Reg, width: u8, upper_zero: bool) {
     let Some(d) = gp_of(dst) else {
         return;
     };
@@ -1372,12 +1372,14 @@ fn emit_bswap(cg: &mut Codegen, dst: Reg, width: u8) {
             out.push(0xC1);
             out.push(0xC0 | (d & 7));
             out.push(0x08);
-            if d >= 8 {
-                out.push(0x45);
+            if !upper_zero {
+                if d >= 8 {
+                    out.push(0x45);
+                }
+                out.push(0x0F);
+                out.push(0xB7);
+                out.push(0xC0 | ((d & 7) << 3) | (d & 7));
             }
-            out.push(0x0F);
-            out.push(0xB7);
-            out.push(0xC0 | ((d & 7) << 3) | (d & 7));
         },
         4 => {
             if d >= 8 {
@@ -3347,7 +3349,7 @@ fn emit_inst(
             width,
         } => emit_float_alu(cg, *op, *dst, *src, *width),
         FloatNeg { dst, width } => emit_float_neg(cg, *dst, *width),
-        Bswap { dst, width } => emit_bswap(cg, *dst, *width),
+        Bswap { dst, width } => emit_bswap(cg, *dst, *width, inst.flags.narrow_upper_zero),
         Fence => emit_fence(cg),
         Prefetch {
             base,
@@ -3976,7 +3978,11 @@ pub(crate) fn is_enabled_at(opt_level: u8) -> bool {
     match mode {
         0 => false,
         1 => true,
-        _ => opt_level >= 1,
+        _ => {
+            // -O0 uses MIR by default for runtime quality, except when the
+            // caller opted into legacy-compatible fallback/diagnostic mode.
+            opt_level >= 1 || std::env::var_os("DCC_MIR_FALLBACK").is_none()
+        },
     }
 }
 
@@ -4255,11 +4261,16 @@ fn optimize_mir_ssa(
 ) {
     let t = std::time::Instant::now();
     let mut ran = false;
-    if cg.opt_level >= 2 && sigs.ssa_pass_funcs.contains(f.name.name.as_str()) {
+    if sigs.ssa_pass_funcs.contains(f.name.name.as_str()) {
         ssa.fenv_access = sigs.fenv_access;
+        // O1 gets the full per-function SSA pipeline in MIR as well; the old
+        // contract only ran die/dbe, which left O1 1.3-1.4x slower than gcc.
+        // O0 keeps only the linear-time cleanup subset inside
+        // run_mir_ssa_passes so compile time and debuggability stay O0-like.
+        let pass_level = cg.opt_level;
         crate::ssa::passes::run_mir_ssa_passes(
             ssa,
-            cg.opt_level,
+            pass_level,
             cg.target.strict_aliasing,
             &sigs.ssa_return_ranges,
             &sigs.ssa_no_write_calls,
@@ -4476,6 +4487,10 @@ pub(crate) fn try_emit_function(
     else {
         mir_bail!("lower");
     };
+    mir.no_write_calls = sigs.ssa_no_write_calls.clone();
+    if !mir.diagnostics.is_empty() {
+        cg.diagnostics.append(&mut mir.diagnostics);
+    }
     if mir_check(&mir, effective_name, "lower").is_err() {
         mir_bail!("verify-lower");
     }
@@ -4499,7 +4514,7 @@ pub(crate) fn try_emit_function(
         mir_rss_check!("inline");
     }
     let t = std::time::Instant::now();
-    isel::select(&mut mir, cg.target.frame_pointer);
+    isel::select(&mut mir, cg.target.frame_pointer, cg.debug_level > 0);
     if mir_check(&mir, effective_name, "isel").is_err() {
         mir_bail!("verify-isel");
     }

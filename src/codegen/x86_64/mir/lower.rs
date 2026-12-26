@@ -14810,6 +14810,71 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+        // Fail closed on two outputs bound to the same destination storage,
+        // matching the legacy x86_64 asm planner's E0321 gate.  MIR lowering
+        // otherwise silently lets the second output win.
+        fn asm_target_key(e: &Expr) -> Option<String> {
+            match e {
+                Expr::Ident { name, .. } => Some(name.name.to_string()),
+                Expr::Member { expr, field, .. } => {
+                    Some(format!("{}.{}", asm_target_key(expr)?, field.name))
+                },
+                Expr::Index { arr, idx, .. } => {
+                    if let Expr::Int { v, .. } = idx.as_ref() {
+                        Some(format!("{}[{}]", asm_target_key(arr)?, v))
+                    } else {
+                        None
+                    }
+                },
+                Expr::Deref { e, .. } => Some(format!("*{}", asm_target_key(e)?)),
+                Expr::Cast { e, .. } => asm_target_key(e),
+                _ => None,
+            }
+        }
+        let mut seen_outputs: Vec<(usize, String, String)> = Vec::new();
+        for (i, out) in ast_outputs.iter().enumerate() {
+            let raw = output_constraints
+                .get(i)
+                .map(String::as_str)
+                .unwrap_or("=r");
+            if crate::codegen::x86_64::Codegen::parse_asm_constraint_flags(raw)
+                .3
+                .is_some()
+            {
+                continue;
+            }
+            let Some(key) = asm_target_key(out) else {
+                continue;
+            };
+            let text = format!("{}", crate::const_eval::ExprDebug(out));
+            if let Some((j, _, prev_text)) =
+                seen_outputs.iter().find(|(_, k, _)| *k == key).cloned()
+            {
+                use crate::diagnostics::{Diagnostic, Severity, Span};
+                self.mir.diagnostics.push(Diagnostic {
+                    sev: Severity::Error,
+                    code: "E0321",
+                    msg: format!(
+                        "inline asm output operands {} and {} are both bound to storage '{}' \
+                         (operands: {} and {}) — two outputs must not share one destination; \
+                         use a matching constraint if they are meant to be the same operand \
+                         (in function {})",
+                        j, i, key, prev_text, text, self.ssa.name
+                    ),
+                    span: {
+                        let file = span.file().to_string();
+                        Span::point(&file, span.line.max(1), 1)
+                    },
+                    hint: Some(
+                        "两个输出要写同一个操作数请用匹配约束（如 \"=r\"(x) 与 \"1\"），要写不同的对象请换变量；若你确信这段 asm 是合法的，那就是 dcc 把操作数绑错了 —— 请附上本条报错与最小复现件"
+                            .to_string(),
+                    ),
+                    source_line: None,
+                });
+            } else {
+                seen_outputs.push((i, key, text));
+            }
+        }
         enum Post {
             VarSlot {
                 var: SsaVar,
@@ -17658,7 +17723,7 @@ pub struct ProgramSigs {
     /// SSA inner-pass context (built once when optimizer hands SSA to MIR).
     pub(crate) ssa_return_ranges:
         crate::common::fast_hash::FastMap<String, crate::ssa::passes::SsaReturnRange>,
-    pub(crate) ssa_no_write_calls: crate::common::fast_hash::FastSet<String>,
+    pub(crate) ssa_no_write_calls: std::sync::Arc<crate::common::fast_hash::FastSet<String>>,
     /// Functions admitted to the unified SSA pass pipeline in MIR.
     pub(crate) ssa_pass_funcs: crate::common::fast_hash::FastSet<String>,
     pub(crate) fenv_access: bool,
@@ -17672,7 +17737,7 @@ impl ProgramSigs {
     pub(crate) fn build_with_static_map(
         prog: &Program,
         actual_static_map: Option<&crate::static_locals::StaticLocalMap>,
-        opt_level: u8,
+        _opt_level: u8,
         unified_pass_funcs: Option<&HashSet<String>>,
     ) -> Self {
         let mut names = HashSet::new();
@@ -17765,17 +17830,26 @@ impl ProgramSigs {
             }
         }
         let (ssa_return_ranges, ssa_no_write_calls, ssa_pass_funcs) = match unified_pass_funcs {
-            Some(pass_funcs) if opt_level >= 2 && !pass_funcs.is_empty() => {
+            Some(pass_funcs) if !pass_funcs.is_empty() => {
                 let return_ranges = crate::ssa::passes::direct_return_ranges(prog);
-                let no_write_calls = if crate::facts::any_func_has_loop(prog) {
-                    crate::ipa::no_write_functions(prog).into_iter().collect()
-                } else {
-                    Default::default()
-                };
+                let no_write_calls: std::sync::Arc<crate::common::fast_hash::FastSet<String>> =
+                    if crate::facts::any_func_has_loop(prog) {
+                        std::sync::Arc::new(
+                            crate::ipa::no_write_functions(prog)
+                                .into_iter()
+                                .collect::<crate::common::fast_hash::FastSet<String>>(),
+                        )
+                    } else {
+                        std::sync::Arc::new(Default::default())
+                    };
                 let pass_set = pass_funcs.iter().cloned().collect();
                 (return_ranges, no_write_calls, pass_set)
             },
-            Some(_) | None => (Default::default(), Default::default(), Default::default()),
+            Some(_) | None => (
+                Default::default(),
+                std::sync::Arc::new(crate::common::fast_hash::FastSet::default()),
+                Default::default(),
+            ),
         };
         let mut struct_defs: HashMap<String, (Vec<crate::ast::Field>, bool)> = HashMap::new();
         fn scan_decls(

@@ -90,26 +90,32 @@ fn run_with_opts_inner(
     mir_mode: bool,
 ) {
     if level < 2 {
-        // -O1 只跑 SSA 往返（建 → 重建 → regalloc），完整 pass 管线仍留在 -O2。
-        // 但 builder 用 `x + 0` 表达拷贝、且 post-inc 会产出用完即弃的快照
-        // （`_tpost_N = i + 0` 一条链里算两次）。这类死临时值在 -O2 被 DIE 顺手
-        // 清掉，在 -O1 却一直活到重建：它们让真正的临时值使用计数 >1 而无法
-        // 内联，最终落成栈槽往返 + `add $0x0`。这里只开这一条无副作用的本地
-        // 清理，不引入 GVN/SCCP 等全量 pass。
-        // 恒等式化简（P20）**不在 -O1 接线**：实测 `fs_open`/`mm_memory` 的 -O1
-        // 产物与不接线逐字节相同（命中 6 个函数，但省掉的都是 codegen 本来就会
-        // 折的 `x + 0`），而 -O1 的契约是「只付 SSA 往返的固定成本」。真要让 -O1
-        // 受益，得先有产物级读数，别凭形状加 pass。
-        if level == 1 && !ssa_dbg_off("die") {
-            crate::pass_probe::probe_fn("ssa.die@O1", || {
-                dead_inst_elim(func);
-                // 顺带剔除不可达块：builder 为多出口循环留下的空 `.dead` 桩
-                // （`for.end.dead: Unreachable`）没有前驱，留在 IR 里只会
-                // 让重建、regalloc 与帧规划都把它算进去。
-                dead_bb_elim(func);
-            });
+        // -O1 on the legacy path only runs the cheap SSA round-trip cleanup.
+        // In MIR mode, -O1 runs the full per-function pipeline minus the two
+        // passes that are sensitive to shapes only produced by O2 AST cleanup
+        // (VRP and jump threading; see their gates below).  -O0 MIR gets only
+        // local, linear-time cleanup.
+        if level == 0 {
+            if mir_mode {
+                if !ssa_dbg_off("simp") {
+                    simplify_identities(func);
+                }
+                if !ssa_dbg_off("die") {
+                    dead_inst_elim(func);
+                    dead_bb_elim(func);
+                }
+            }
+            return;
         }
-        return;
+        if !mir_mode {
+            if !ssa_dbg_off("die") {
+                crate::pass_probe::probe_fn("ssa.die@O1", || {
+                    dead_inst_elim(func);
+                    dead_bb_elim(func);
+                });
+            }
+            return;
+        }
     }
     // 本函数的 SSA 迭代记账（`DCC_PASS_COUNT=1` 才累计）。
     let metrics = crate::pass_metrics::function_enter(func.blocks.len());
@@ -123,7 +129,12 @@ fn run_with_opts_inner(
     // `emitted_reads_match` 判定闭掉（接受/拒因可开 `DCC_PIPE_DUMP` 窗口看，
     // 产物级判据见 scripts/checks/pipe_structure.sh）。
     // 二分定位仍可用：`DCC_SSA_OFF=pipe` 关掉本 pass。
-    if !ssa_dbg_off("pipe") {
+    // Software pipelining was validated against the legacy AST-roundtrip SSA
+    // shapes; the unified MIR-built SSA can carry different loop latches and
+    // currently miscompiles three pipe fixtures, so keep it on the legacy path
+    // until its legality checks cover the unified form.  (No perf regression
+    // measured on SQLite/Turing; the pass leaves those loops unchanged.)
+    if !mir_mode && !ssa_dbg_off("pipe") {
         crate::pass_probe::probe_fn("ssa.pipe", || run_pipelining(func));
     }
     // 第一轮: 不依赖 GVN/SCCP 的 pass
@@ -204,7 +215,7 @@ fn run_with_opts_inner(
         // 一类"区间可证但非常量"的条件缺的那一环)。VRP 在此把区间事实沿边传播,
         // 只把可证恒定的 Branch cond 写成 Operand::Int; 死块/死调用由随后的
         // P19 穿线 + P18/P20 die/dbe 收尾。只改条件操作数, 不改 CFG, 形状与 SCCP 同构。
-        if round == 0 && !ssa_dbg_off("vrp") {
+        if round == 0 && level >= 2 && !ssa_dbg_off("vrp") {
             changed |= crate::pass_probe::probe_fn("ssa.vrp", || {
                 value_range_propagation_with_ranges(func, return_ranges)
             });
@@ -247,7 +258,7 @@ fn run_with_opts_inner(
         //   * `tests/fixtures/opt/float_truth_condition.c` → 编译产物死循环（超时）
         // 根因（`jump_threading` 在空跳板/多前驱汇合点上修补 phi 的假设）单独立项；
         // 在那之前它只跑一次，与旧管线逐位一致。其余 pass 都是幂等的（重复跑只收敛）。
-        if round == 0 && !ssa_dbg_off("jt") {
+        if round == 0 && level >= 2 && !ssa_dbg_off("jt") {
             changed |= crate::pass_probe::probe_fn("ssa.jt", || jump_threading(func));
         }
         // P23 跨块 DSE: P18 在分支处截断，这里在穿线之后补删「两个臂都写、之后
@@ -796,27 +807,169 @@ fn const_pow2(o: &Operand) -> Option<u32> {
 /// 识别 for 循环里的 `i * C` 与 `i + K` 模式, 把乘法换成对 i 的步长调整。
 /// 真正的归纳变量检测: 找到循环回边中定义的变量 (induction var),
 /// 然后将 `iv * C` 转换为 strength-reduction 友好的形式。
+fn ivop_temp(
+    used: &mut HashSet<String>,
+    uid: &mut u32,
+    ty: &Type,
+    span: &crate::diagnostics::Span,
+) -> SsaVar {
+    let base = loop {
+        let n = format!("_tiv{}", *uid);
+        *uid += 1;
+        if used.insert(n.clone()) {
+            break n;
+        }
+    };
+    SsaVar {
+        base,
+        version: 0,
+        ty: ty.clone(),
+        span: span.clone(),
+    }
+}
+
 pub fn ivop(func: &mut Function) -> bool {
+    fn int_bits(ty: &Type) -> Option<u32> {
+        match ty {
+            Type::Bool | Type::Char | Type::SChar | Type::UChar | Type::Char8 => Some(8),
+            Type::Char16 | Type::Short | Type::UShort => Some(16),
+            Type::Char32 | Type::Int | Type::UInt => Some(32),
+            Type::Long | Type::ULong | Type::LongLong | Type::ULongLong => Some(64),
+            _ => None,
+        }
+    }
     let ivs = find_induction_vars(func);
     if ivs.is_empty() {
         return false;
     }
-    let mut changed = false;
-    for b in func.blocks.values_mut() {
-        for inst in &mut b.insts {
-            if let InstKind::Bin {
-                op: BinOp::Mul,
-                l: Operand::Var(v),
-                r: _,
-            } = &mut inst.kind
-            {
-                if ivs.contains(&v.name()) {
-                    // 标记: 将 Mul(iv, C) 转为 Add 链的候选
-                    // 实际变换由后续 strength_reduction 完成
-                    changed = true;
-                }
+    let mut used_bases: HashSet<String> = HashSet::default();
+    for (name, b) in &func.blocks {
+        used_bases.insert(name.clone());
+        for phi in &b.phis {
+            used_bases.insert(phi.dest.base.clone());
+        }
+        for inst in &b.insts {
+            if let Some(d) = &inst.dest {
+                used_bases.insert(d.base.clone());
             }
         }
+    }
+    let mut temp_uid: u32 = 0;
+    let mut changed = false;
+    for b in func.blocks.values_mut() {
+        if b.insts.is_empty() {
+            continue;
+        }
+        let old = std::mem::take(&mut b.insts);
+        let mut out: Vec<Inst> = Vec::with_capacity(old.len());
+        for inst in old {
+            let (l, r) = match &inst.kind {
+                InstKind::Bin {
+                    op: BinOp::Mul,
+                    l,
+                    r,
+                } => (l, r),
+                _ => {
+                    out.push(inst);
+                    continue;
+                },
+            };
+            let (var, c) =
+                match (l, r) {
+                    (Operand::Var(v), Operand::Int(c))
+                    | (Operand::Var(v), Operand::IntTy(c, _)) => (v.clone(), *c),
+                    (Operand::Int(c), Operand::Var(v))
+                    | (Operand::IntTy(c, _), Operand::Var(v)) => (v.clone(), *c),
+                    _ => {
+                        out.push(inst);
+                        continue;
+                    },
+                };
+            if c <= 0 || !ivs.contains(&var.name()) {
+                out.push(inst);
+                continue;
+            }
+            let Some(dst) = inst.dest.clone() else {
+                out.push(inst);
+                continue;
+            };
+            let ty = dst.ty.clone();
+            let Some(bits) = int_bits(&ty) else {
+                out.push(inst);
+                continue;
+            };
+            let cu = c as u128;
+            let max = (1u128 << bits) - 1;
+            if cu > max || cu == 1 {
+                out.push(inst);
+                continue;
+            }
+            let span = inst.span.clone();
+            let x = Operand::Var(var);
+            let mk = |op: BinOp, d: &SsaVar, l: Operand, r: Operand, sp: &Span| Inst {
+                dest: Some(d.clone()),
+                kind: InstKind::Bin { op, l, r },
+                span: sp.clone(),
+            };
+            let mut repl: Vec<Inst> = Vec::new();
+            if cu.is_power_of_two() {
+                let sh = cu.trailing_zeros();
+                if sh < bits {
+                    repl.push(mk(BinOp::Shl, &dst, x, Operand::Int(sh as i128), &span));
+                }
+            } else if cu.count_ones() == 2 {
+                let bsh = cu.trailing_zeros();
+                let ash = (0..bits)
+                    .rev()
+                    .find(|&i| cu & (1u128 << i) != 0)
+                    .unwrap_or(0);
+                if ash < bits {
+                    let lo = if bsh == 0 {
+                        x.clone()
+                    } else {
+                        let lo = ivop_temp(&mut used_bases, &mut temp_uid, &ty, &span);
+                        repl.push(mk(BinOp::Shl, &lo, x.clone(), Operand::Int(bsh as i128), &span));
+                        Operand::Var(lo)
+                    };
+                    let hi = ivop_temp(&mut used_bases, &mut temp_uid, &ty, &span);
+                    repl.push(mk(BinOp::Shl, &hi, x, Operand::Int(ash as i128), &span));
+                    repl.push(mk(BinOp::Add, &dst, Operand::Var(hi), lo, &span));
+                }
+            } else if let Some(next) = cu.checked_next_power_of_two() {
+                if next <= max {
+                    let diff = next - cu;
+                    if diff.is_power_of_two() {
+                        let ash = next.trailing_zeros();
+                        let bsh = diff.trailing_zeros();
+                        if ash < bits {
+                            let lo = if bsh == 0 {
+                                x.clone()
+                            } else {
+                                let lo = ivop_temp(&mut used_bases, &mut temp_uid, &ty, &span);
+                                repl.push(mk(
+                                    BinOp::Shl,
+                                    &lo,
+                                    x.clone(),
+                                    Operand::Int(bsh as i128),
+                                    &span,
+                                ));
+                                Operand::Var(lo)
+                            };
+                            let hi = ivop_temp(&mut used_bases, &mut temp_uid, &ty, &span);
+                            repl.push(mk(BinOp::Shl, &hi, x, Operand::Int(ash as i128), &span));
+                            repl.push(mk(BinOp::Sub, &dst, Operand::Var(hi), lo, &span));
+                        }
+                    }
+                }
+            }
+            if repl.is_empty() {
+                out.push(inst);
+            } else {
+                changed = true;
+                out.extend(repl);
+            }
+        }
+        b.insts = out;
     }
     changed
 }
@@ -1688,13 +1841,25 @@ fn slice_is_movable(insts: &[Inst], picked: &HashSet<usize>) -> bool {
     fn use_base(u: &str) -> &str {
         u.split('.').next().unwrap_or(u)
     }
+    let base_uses = |kind: &InstKind| -> Vec<String> {
+        let mut v: Vec<String> = operand_uses(kind)
+            .into_iter()
+            .map(|u| use_base(&u).to_string())
+            .collect();
+        // `AddrOf { base }` references a named object without an SSA value
+        // operand; moving an assignment past it changes what address is taken.
+        if let InstKind::AddrOf { base } = kind {
+            v.push(base.clone());
+        }
+        v
+    };
     for &i in picked {
-        let i_uses = operand_uses(&insts[i].kind);
+        let i_uses = base_uses(&insts[i].kind);
         for j in 0..i {
             if picked.contains(&j) {
                 continue;
             }
-            let j_uses = operand_uses(&insts[j].kind);
+            let j_uses = base_uses(&insts[j].kind);
             if let (Some(bi), Some(bj)) = (base_of(i), base_of(j)) {
                 // 1. 两者写同一个基名 ⇒ 上提会颠倒对同一变量的两次赋值。
                 if bi == bj {
@@ -7609,6 +7774,39 @@ enum FutureAccess {
 ///   * 只删「本函数拥有的局部对象」: 文件作用域对象可被其他 TU / 被调者读取,
 ///     本层看不到那些访问。被取址并**以非直接寻址方式消费**的名字 (递送给出参、
 ///     存入内存、返回、参与指针算术、进 asm) 也算逃逸, 写不可删。
+fn used_base_names(func: &Function) -> HashSet<String> {
+    let mut out: HashSet<String> = HashSet::default();
+    let mut add = |name: &str| {
+        out.insert(name.split('.').next().unwrap_or(name).to_string());
+    };
+    for b in func.blocks.values() {
+        for inst in &b.insts {
+            for u in operand_uses(&inst.kind) {
+                add(&u);
+            }
+        }
+        for phi in &b.phis {
+            for (v, _) in &phi.incoming {
+                add(&v.name());
+            }
+        }
+        match &b.term {
+            Terminator::Ret { val: Some(v) } | Terminator::Branch { cond: v, .. } => {
+                for u in operand_uses_op(v) {
+                    add(&u);
+                }
+            },
+            Terminator::SwitchTable { idx, .. } | Terminator::Dispatch { target: idx, .. } => {
+                for u in operand_uses_op(idx) {
+                    add(&u);
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
 pub fn dead_store_elim(func: &mut Function) -> bool {
     // 每轮只删一条: 删除同时改变下标与「单入链」形态, 逐条重算最可靠 (死写量级很小)。
     let mut changed_any = false;
@@ -7617,7 +7815,10 @@ pub fn dead_store_elim(func: &mut Function) -> bool {
         let escapes = escaping_bases(func);
         let locals = local_object_names(func);
         let preds = crate::ssa::analysis::preds(func);
-        let Some((bb_name, idx)) = find_dead_store(func, &defs, &escapes, &locals, &preds) else {
+        let used_bases = used_base_names(func);
+        let Some((bb_name, idx)) =
+            find_dead_store(func, &defs, &escapes, &locals, &preds, &used_bases)
+        else {
             break;
         };
         if let Some(bb) = func.blocks.get_mut(&bb_name) {
@@ -7697,6 +7898,7 @@ pub fn cross_block_dead_store_elim(func: &mut Function) -> bool {
         let defs = collect_defs(func);
         let escapes = escaping_bases(func);
         let locals = local_object_names(func);
+        let used_bases = used_base_names(func);
         let order = crate::ssa::rpo(func);
         // 跟 DCE 同一个 use 集合：只在「读出的值无人使用」时才把这次读从
         // may-read 里排除；读指令本身不动，避免引入新的陷阱/副作用问题。
@@ -7755,7 +7957,11 @@ pub fn cross_block_dead_store_elim(func: &mut Function) -> bool {
                 let StoreLoc::Named(name) = loc else {
                     continue;
                 };
-                if volatile || !locals.contains(&name) || escapes.contains(&name) {
+                if volatile
+                    || !locals.contains(&name)
+                    || escapes.contains(&name)
+                    || used_bases.contains(&name)
+                {
                     continue;
                 }
                 if store_effect(func, &defs, &escapes, &unused_loads, &name, &bb_name, idx + 1)
@@ -7852,12 +8058,13 @@ fn local_object_names(func: &Function) -> HashSet<String> {
 fn store_of(k: &InstKind, defs: &HashMap<String, InstKind>) -> Option<(StoreLoc, bool)> {
     match k {
         InstKind::Store { e, is_volatile, .. } => Some((access_loc(e, defs), *is_volatile)),
-        InstKind::IndexStore {
-            arr, is_volatile, ..
-        } => Some((access_loc(arr, defs), *is_volatile)),
-        InstKind::MemberStore {
-            obj, is_volatile, ..
-        } => Some((access_loc(obj, defs), *is_volatile)),
+        // An index/member store updates only a sub-object; it must not be
+        // treated as a full overwrite of the named aggregate (doing so would
+        // kill an earlier store to a different field/element).  Keep these
+        // opaque for dead-store elimination.
+        InstKind::IndexStore { is_volatile, .. } | InstKind::MemberStore { is_volatile, .. } => {
+            Some((StoreLoc::Opaque, *is_volatile))
+        },
         _ => None,
     }
 }
@@ -7901,6 +8108,7 @@ fn find_dead_store(
     escapes: &HashSet<String>,
     locals: &HashSet<String>,
     preds: &HashMap<String, Vec<String>>,
+    used_bases: &HashSet<String>,
 ) -> Option<(String, usize)> {
     for bb_name in ordered_block_names(func) {
         let Some(bb) = func.blocks.get(&bb_name) else {
@@ -7913,7 +8121,11 @@ fn find_dead_store(
             let StoreLoc::Named(name) = loc else {
                 continue;
             };
-            if volatile || !locals.contains(&name) || escapes.contains(&name) {
+            if volatile
+                || !locals.contains(&name)
+                || escapes.contains(&name)
+                || used_bases.contains(&name)
+            {
                 continue;
             }
             let mut future: Vec<FutureAccess> = Vec::new();
@@ -12617,9 +12829,11 @@ void cast_ge_reachable(unsigned int s)
         // 51：普通汇合点 phi 的**多区间**折叠新增 3 处同读（`vrp_multi_truth` 的
         // 条件常量、`vrp_multi_cmp` 的比较常量、`vrp_multi_constraint` 的约束常量）。
         // 三处都只读、不生产 `IntTy`，仍走 `int_operand_val` 同一座读者。
+        // 53：`ivop` 的 `Mul(iv, C)` 两形同读（左/右操作数各一枚模式）也是只读，
+        // 常量实参分解不生产新的 `IntTy`。
         assert_eq!(
             code_only.matches("Operand::IntTy(").count(),
-            51,
+            53,
             "带类型那形的出现次数变了 ⇒ 逐枚点名重核（不留没量到的读者）"
         );
         // 分裂拼接：这一枚针自己就带着被寻的那串字面，写成一句会自我命中（🟢 `D966` 那轮的课）

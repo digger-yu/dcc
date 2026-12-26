@@ -3772,15 +3772,41 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
         // spliced into `if`/operators expose statement-expression corner cases
         // outside the proven inline paths.  Statement/tail-return direct calls
         // are safe and cover the common aggressive case.
+        let body_loop_free = body.is_some_and(|b| !crate::ssa::structure::body_has_loop(b));
         let aggressive_o3 = req.level >= 3
             && !giant_amalgamation_tu()
             && req.position == InlinePos::Stmt
             && !f.is_static
-            && body.is_some_and(|b| req.funcs.body_cost(&f.name.name, b) <= 120)
+            && body_loop_free
+            && body.is_some_and(|b| req.funcs.body_cost(&f.name.name, b) <= 60)
             && crate::ipa::aggressive_inline_body_ok(f);
+        // -O2 small leaf helper: allow a single-call-site non-static function
+        // only when it is small and loop-free, so inlining cannot create the
+        // huge live ranges / register spills seen when loop bodies are spliced
+        // into large callers (e.g. turing-machine O3).
+        // -O2 small loop helper: a tiny single-purpose walker (e.g. the
+        // turing-machine search_card) benefits from inlining at its hot call
+        // site.  Keep loop-free non-static bodies out of this exception: they
+        // are already handled by AST passes, and inlining them early can lose
+        // attribute/constant-propagation order (attr-nonnull/static-zero).
+        static SMALL_LOOP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let allow_small_loop = *SMALL_LOOP
+            .get_or_init(|| std::env::var("DCC_INLINE_SMALL_LOOP").as_deref() != Ok("0"));
+        let small_o2 = req.level >= 2
+            && !giant_amalgamation_tu()
+            && req.position == InlinePos::Stmt
+            && !f.is_static
+            && req.call_sites <= 4
+            && allow_small_loop
+            && body.is_some_and(|b| {
+                crate::ssa::structure::body_has_loop(b)
+                    && req.funcs.body_cost(&f.name.name, b) <= 30
+                    && crate::ipa::aggressive_inline_body_ok(f)
+            });
         let linkable = f.is_static
             || is_inline_only_def(f)
             || aggressive_o3
+            || small_o2
             || (req.call_sites == 1
                 && has_const_arg
                 && body.is_some_and(|b| body_has_undefined_direct_call(b, req.funcs)));

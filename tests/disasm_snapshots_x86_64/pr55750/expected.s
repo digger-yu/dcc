@@ -20,8 +20,7 @@ sar $0x19,%eax
 ret
 <nop padding>
 main:
-push %r13
-mov %rsp,%r13
+sub $0x8,%rsp
 lea 0x0(%rip),%rdx
 mov (%rdx),%ecx
 and $0xfffffffe,%ecx
@@ -84,7 +83,7 @@ test %eax,%eax
 je <main>
 call <main>
 mov $0x0,%eax
-pop %r13
+add $0x8,%rsp
 ret
 mov (%rdx),%eax
 shr $0x1,%eax

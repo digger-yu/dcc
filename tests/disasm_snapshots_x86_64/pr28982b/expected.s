@@ -1,16 +1,13 @@
 bar:
-push %r13
-mov %rsp,%r13
-sub $0x40000,%rsp
-lea -0x40000(%r13),%rdi
-lea 0x10(%r13),%rsi
+sub $0x40008,%rsp
+lea (%rsp),%rdi
+lea 0x40010(%rsp),%rsi
 mov $0x40000,%rdx
 call <bar>
-mov -0x40000(%r13),%ecx
+mov (%rsp),%ecx
 lea 0x0(%rip),%rax
 add %ecx,(%rax)
-add $0x40000,%rsp
-pop %r13
+add $0x40008,%rsp
 ret
 <nop padding>
 foo:
@@ -716,8 +713,7 @@ cmp $0x50,%ecx
 jge <main>
 mov %ecx,%ecx
 jmp <main>
-push %r13
-mov %rsp,%r13
+sub $0x8,%rsp
 mov $0x4,%rdi
 call <main>
 mov $0x0,%edx
@@ -752,8 +748,8 @@ jge <main>
 mov %edx,%edx
 jmp <main>
 mov $0x0,%eax
-pop %r13
+add $0x8,%rsp
 ret
 mov $0x1,%eax
-pop %r13
+add $0x8,%rsp
 ret

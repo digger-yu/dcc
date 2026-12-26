@@ -131,6 +131,9 @@ pub struct OperandFlags {
     pub dead: bool,
     /// Fixed-register / flags semantics are implicit in the encoding.
     pub implicit: bool,
+    /// For a width-2 `Bswap`: the emitter may omit the trailing `movzwl`
+    /// because the destination's upper bits are already known zero.
+    pub narrow_upper_zero: bool,
 }
 
 /// Memory operand shared by loads, stores and fused memory-form ALU/compare
@@ -970,6 +973,11 @@ pub struct MirFunction {
     /// User-visible locals/params for DWARF location emission.
     pub debug_slots: Vec<(String, Type, u32)>,
     pub debug_vars: Vec<(String, Type)>,
+    /// Direct callees proven not to write memory in this TU (shared across all
+    /// functions in the TU).  Read-only calls preserve load-CSE/alias facts.
+    pub no_write_calls: std::sync::Arc<crate::common::fast_hash::FastSet<String>>,
+    /// Diagnostics produced while lowering (moved into Codegen after lowering).
+    pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
     /// Populated by the frame pass (callee-saved set, stack objects, call mask facts).
     pub frame_info: Option<FrameInfo>,
 }
@@ -991,6 +999,8 @@ impl MirFunction {
             stack_slots: Vec::new(),
             debug_slots: Vec::new(),
             debug_vars: Vec::new(),
+            no_write_calls: std::sync::Arc::new(Default::default()),
+            diagnostics: Vec::new(),
             frame_info: None,
         }
     }
@@ -1101,13 +1111,14 @@ impl PhysReg {
 pub(crate) fn rsp_frame_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        // `%rsp`-relative frames free `%r13` for allocation but force a SIB
-        // byte on every frame access.  SQLite -O2 measured +20 KB text /
-        // +4.4k instructions for that trade, so keep it opt-in until an
-        // encoding/cost-model fix makes it worthwhile.
-        matches!(
+        // `%rsp`-relative frames free `%r13` for allocation at the cost of a
+        // SIB byte on frame accesses.  Runtime A/B on SQLite -O2: 5.815s ->
+        // 5.620s (-3.4%) for +16 KB text, because the extra callee-saved
+        // register removes hot spill/reload traffic.  Default on; opt out
+        // with DCC_MIR_RSP_FRAME=0 for legacy %r13 frames/A-B.
+        !matches!(
             std::env::var("DCC_MIR_RSP_FRAME").as_deref(),
-            Ok("1") | Ok("on") | Ok("true") | Ok("yes")
+            Ok("0") | Ok("off") | Ok("false") | Ok("no")
         )
     })
 }
@@ -1174,6 +1185,111 @@ pub fn is_caller_saved_phys(p: PhysReg) -> bool {
         RegClass::Xmm => true,
         RegClass::Gp => !is_callee_saved_gp(p.num) && p.num != 4,
     }
+}
+
+fn asm_fixed_gp_constraint(raw: &str) -> Option<u8> {
+    if raw.contains('{') || raw.contains('[') {
+        return None;
+    }
+    let core = raw.trim_start_matches(['=', '+', '&', '%']);
+    if core.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let letters: Vec<char> = core.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    if letters.iter().any(|c| matches!(c, 'r' | 'R' | 'g')) {
+        return None;
+    }
+    if letters.contains(&'a') {
+        Some(0)
+    } else if letters.contains(&'b') {
+        Some(3)
+    } else if letters.contains(&'c') {
+        Some(1)
+    } else if letters.contains(&'d') {
+        Some(2)
+    } else if letters.contains(&'S') {
+        Some(6)
+    } else if letters.contains(&'D') {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+/// Physical registers an inline asm instruction may clobber.
+///
+/// The emitter picks registers only from the declared operand constraints and
+/// clobber list; modelling an unconditional "all registers" clobber made every
+/// loop-carried value interfere with the entire register file whenever a
+/// function contained any inline asm.
+pub(crate) fn inline_asm_clobbers(ia: &MirInlineAsm) -> Vec<PhysReg> {
+    static FALLBACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FALLBACK.get_or_init(|| std::env::var("DCC_MIR_ASM_CLOBBER").as_deref() == Ok("0")) {
+        let mut all = Vec::new();
+        for n in 0..16u8 {
+            if n != 4 && n != ia.frame_base {
+                all.push(PhysReg::gp(n));
+            }
+            all.push(PhysReg::xmm(n));
+        }
+        return all;
+    }
+    let (clob_gp, clob_xmm, _) =
+        crate::codegen::x86_64::Codegen::parse_clobber_registers(&ia.clobbers);
+    let mut out: Vec<PhysReg> = Vec::new();
+    for g in clob_gp {
+        out.push(PhysReg::gp(g));
+    }
+    for x in clob_xmm {
+        out.push(PhysReg::xmm(x));
+    }
+    let mut all_gp = false;
+    let mut all_xmm = false;
+    let mut add_gp = |r: u8| {
+        let p = PhysReg::gp(r);
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    for op in ia.outputs.iter().chain(ia.inputs.iter()) {
+        match op.kind {
+            InlineAsmKind::Gp => {
+                let raw = op.constraint.trim();
+                let core = raw.trim_start_matches(['=', '+', '&', '%']);
+                if core.starts_with('[') {
+                    all_gp = true;
+                } else if core.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                    // Matching constraint reuses the matched output register;
+                    // that output already contributes its fix/clobber below.
+                } else if let Some(r) = asm_fixed_gp_constraint(raw) {
+                    if r != 4 && r != ia.frame_base {
+                        add_gp(r);
+                    }
+                } else {
+                    all_gp = true;
+                }
+            },
+            InlineAsmKind::Xmm => all_xmm = true,
+            InlineAsmKind::Mem if op.mem_addr.is_none() => all_gp = true,
+            _ => {},
+        }
+    }
+    if all_gp {
+        for n in 0..16u8 {
+            if n != 4 && n != ia.frame_base {
+                add_gp(n);
+            }
+        }
+    }
+    if all_xmm {
+        for n in 0..16u8 {
+            let p = PhysReg::xmm(n);
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
 }
 
 pub fn call_clobber_phys() -> Vec<PhysReg> {
@@ -1407,6 +1523,7 @@ impl MirInstKind {
             killed: false,
             dead: false,
             implicit,
+            narrow_upper_zero: false,
         }
     }
 }
@@ -1968,11 +2085,8 @@ pub(crate) fn visit_def_regs(kind: &MirInstKind, f: &mut dyn FnMut(Reg)) {
         },
         LabelAddr { dst, .. } => f(*dst),
         InlineAsm(ia) => {
-            for n in 0..16u8 {
-                if n != 4 && n != ia.frame_base {
-                    f(Reg::Phys(PhysReg::gp(n)));
-                }
-                f(Reg::Phys(PhysReg::xmm(n)));
+            for p in inline_asm_clobbers(ia) {
+                f(Reg::Phys(p));
             }
         },
         GsMem { dst, .. } => {

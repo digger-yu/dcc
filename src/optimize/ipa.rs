@@ -1954,9 +1954,13 @@ pub fn specialize(module: &mut Module, level: u8) -> bool {
 /// interact badly with statement-expression splicing or external symbol
 /// preservation (weak symbols, switches/labels/gotos, asm/VLA, observable
 /// writes, static locals).
-pub(crate) fn aggressive_inline_body_ok(f: &FuncDecl) -> bool {
+/// Metadata/body-hazard checks for cloning a function body into a caller.
+/// Unlike `aggressive_inline_body_ok`, this does not require the body to be
+/// side-effect-free: a single-call-site small helper with local stores and
+/// memory reads is still safe to splice at its caller.
+pub(crate) fn inline_clone_body_ok(f: &FuncDecl) -> bool {
     let Some(body) = &f.body else { return false };
-    if f.is_weak
+    !(f.is_weak
         || f.visibility.is_some()
         || f.is_noinline
         || f.is_variadic
@@ -1972,10 +1976,14 @@ pub(crate) fn aggressive_inline_body_ok(f: &FuncDecl) -> bool {
         || f.asm_label.is_some()
         || f.returns_twice
         || f.is_noreturn
-        || body_has_clone_hazard(body)
-    {
+        || body_has_clone_hazard(body))
+}
+
+pub(crate) fn aggressive_inline_body_ok(f: &FuncDecl) -> bool {
+    if !inline_clone_body_ok(f) {
         return false;
     }
+    let Some(body) = &f.body else { return false };
     let empty = HashSet::new();
     let scan = scan_function(f, body, &empty, &empty);
     scan.local_no_write && !scan.unknown_call

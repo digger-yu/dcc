@@ -1,5 +1,7 @@
 #!/bin/bash
-export DCC_MIR_FALLBACK="${DCC_MIR_FALLBACK:-1}"
+# Note: do not default DCC_MIR_FALLBACK=1 here.  That variable selects the
+# legacy-compatible diagnostic path, which would make the runtime benchmark
+# measure the old AST pipeline instead of the unified SSA->MIR path.
 # scripts/upstream/bench_sqlite.sh — SQLite amalgamation 的 gcc vs dcc 基准（编译期 + 运行时）
 #
 # 这是 SQLite 侧**唯一**的基准脚本，两份报告共用它的输出：

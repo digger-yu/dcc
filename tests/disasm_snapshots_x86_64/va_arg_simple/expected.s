@@ -1,9 +1,7 @@
 va_sum_int:
-push %r13
-mov %rsp,%r13
-sub $0xd0,%rsp
-mov %rbx,-0x8(%r13)
-lea -0xd0(%r13),%rax
+sub $0xd8,%rsp
+mov %rbx,0xc8(%rsp)
+lea (%rsp),%rax
 mov %rdi,(%rax)
 mov %rsi,0x8(%rax)
 mov %rdx,0x10(%rax)
@@ -19,10 +17,10 @@ movdqu %xmm5,0x80(%rax)
 movdqu %xmm6,0x90(%rax)
 movdqu %xmm7,0xa0(%rax)
 mov %rdi,%r9
-lea -0x20(%r13),%r8
+lea 0xb0(%rsp),%r8
 movl $0x8,(%r8)
 movl $0x30,0x4(%r8)
-lea 0x10(%r13),%rcx
+lea 0xe0(%rsp),%rcx
 mov %rcx,0x8(%r8)
 mov %rax,0x10(%r8)
 mov $0x0,%eax
@@ -57,16 +55,13 @@ jge <va_sum_int>
 jmp <va_sum_int>
 mov $0x0,%edx
 mov %rdx,%rax
-mov -0x8(%r13),%rbx
-add $0xd0,%rsp
-pop %r13
+mov 0xc8(%rsp),%rbx
+add $0xd8,%rsp
 ret
 <nop padding>
 va_sum_dbl:
-push %r13
-mov %rsp,%r13
-sub $0xd0,%rsp
-lea -0xc8(%r13),%rax
+sub $0xd8,%rsp
+lea 0x8(%rsp),%rax
 mov %rdi,(%rax)
 mov %rsi,0x8(%rax)
 mov %rdx,0x10(%rax)
@@ -82,10 +77,10 @@ movdqu %xmm5,0x80(%rax)
 movdqu %xmm6,0x90(%rax)
 movdqu %xmm7,0xa0(%rax)
 mov %rdi,%r8
-lea -0x18(%r13),%rdi
+lea 0xb8(%rsp),%rdi
 movl $0x8,(%rdi)
 movl $0x30,0x4(%rdi)
-lea 0x10(%r13),%rcx
+lea 0xe0(%rsp),%rcx
 mov %rcx,0x8(%rdi)
 mov %rax,0x10(%rdi)
 movsd 0x0(%rip),%xmm0
@@ -123,8 +118,7 @@ cmp %r8d,%ecx
 jge <va_sum_dbl>
 jmp <va_sum_dbl>
 movsd %xmm1,%xmm0
-add $0xd0,%rsp
-pop %r13
+add $0xd8,%rsp
 ret
 movsd %xmm0,%xmm1
 jmp <va_sum_dbl>

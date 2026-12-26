@@ -52,6 +52,7 @@
 | [`docs/design/perf-next-steps-plan.md`](design/perf-next-steps-plan.md) | 下一步性能优化方案 |
 | [`docs/design/phase5-codegen-quality-plan.md`](design/phase5-codegen-quality-plan.md) | Phase 5 代码生成质量优化方案 |
 | [`docs/design/riscv-backend-completion-plan.md`](design/riscv-backend-completion-plan.md) | RISC-V 后端补齐方案 |
+| [`docs/design/runtime-perf-ssa-ast-mir-plan.md`](design/runtime-perf-ssa-ast-mir-plan.md) | SSA→AST→MIR 运行时性能路线图 |
 | [`docs/design/x86-16-backend-plan.md`](design/x86-16-backend-plan.md) | x86-16（`-m16`）后端方案 |
 | [`docs/design/aarch64_encoding_defects.md`](design/aarch64_encoding_defects.md) | AArch64 内联汇编编码缺陷登记 |
 

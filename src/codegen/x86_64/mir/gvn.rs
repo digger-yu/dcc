@@ -971,6 +971,17 @@ struct Optimizer {
     dom: DomTree,
     preds: Vec<Vec<u32>>,
     holders: HashMap<Vid, Vec<(Reg, u64)>>,
+    /// Definition block of each held virtual register, used to stop cheap
+    /// rematerialisable values (addresses/constants) from leaking across
+    /// multi-way control flow and inflating live ranges into frame spills.
+    holder_block: HashMap<Reg, u32>,
+    /// Virtual registers whose definition is cheap to recompute (LEA /
+    /// immediate materialisation / integer extension).
+    cheap_remat: HashSet<Reg>,
+    /// Number of outgoing CFG edges per block.
+    block_succs: Vec<usize>,
+    /// TU-wide direct callees proven not to write memory.
+    no_write_calls: std::sync::Arc<crate::common::fast_hash::FastSet<String>>,
     renames: HashMap<Reg, Reg>,
     term_folds: Vec<(u32, u32)>,
     mem_gen: u64,
@@ -1686,15 +1697,25 @@ impl Optimizer {
                 ..
             } | MirInstKind::SpillLoad { .. }
         );
-        let mem_write = matches!(
-            kind,
-            MirInstKind::Store { .. }
-                | MirInstKind::StoreOutgoing { .. }
-                | MirInstKind::SpillStore { .. }
-                | MirInstKind::Call { .. }
-                | MirInstKind::CallRaw { .. }
-                | MirInstKind::Fence
-        ) || (fe.side_effect && !read_only);
+        let read_only_call = match kind {
+            MirInstKind::Call {
+                direct: Some(n), ..
+            }
+            | MirInstKind::CallRaw {
+                direct: Some(n), ..
+            } => self.no_write_calls.contains(n),
+            _ => false,
+        };
+        let mem_write =
+            matches!(
+                kind,
+                MirInstKind::Store { .. }
+                    | MirInstKind::StoreOutgoing { .. }
+                    | MirInstKind::SpillStore { .. }
+                    | MirInstKind::Fence
+            ) || (matches!(kind, MirInstKind::Call { .. } | MirInstKind::CallRaw { .. })
+                && !read_only_call)
+                || (fe.side_effect && !read_only);
         if mem_write {
             self.mem_gen = self.mem_gen.wrapping_add(1);
         }
@@ -2442,14 +2463,28 @@ impl Optimizer {
         true
     }
 
-    fn find_holder(&self, state: &Facts, vid: Vid, exclude: Reg) -> Option<Reg> {
+    fn find_holder(&self, state: &Facts, vid: Vid, exclude: Reg, cur_block: u32) -> Option<Reg> {
         let list = self.holders.get(&vid)?;
         list.iter().copied().find_map(|(h, epoch)| {
-            (epoch == state.call_epoch
-                && h != exclude
-                && self.is_immutable_vreg(h)
-                && state.regs.get(&h).copied() == Some(vid))
-            .then_some(h)
+            if epoch != state.call_epoch
+                || h == exclude
+                || !self.is_immutable_vreg(h)
+                || state.regs.get(&h).copied() != Some(vid)
+            {
+                return None;
+            }
+            // A cheap rematerialisable value (LEA address / immediate) is
+            // only reused across blocks when its def block falls straight
+            // through into this one.  Propagating it out of a multi-way
+            // dispatch block keeps it live across every case and forces RA
+            // to spill it to the frame; recomputing the single LEA is cheaper.
+            if self.cheap_remat.contains(&h) {
+                let hb = self.holder_block.get(&h).copied().unwrap_or(cur_block);
+                if hb != cur_block && self.block_succs.get(hb as usize).copied().unwrap_or(0) > 1 {
+                    return None;
+                }
+            }
+            Some(h)
         })
     }
 
@@ -2460,6 +2495,7 @@ impl Optimizer {
         if state.regs.get(&dst).copied() != Some(vid) {
             return;
         }
+        self.holder_block.insert(dst, self.cur_block);
         let list = self.holders.entry(vid).or_default();
         if !list.iter().any(|(h, _)| *h == dst) {
             list.push((dst, state.call_epoch));
@@ -2545,6 +2581,26 @@ pub(crate) fn optimize(mir: &mut MirFunction) -> bool {
     }
     let vreg_class: Vec<RegClass> = mir.vregs.iter().map(|v| v.class).collect();
     let vreg_width: Vec<u8> = mir.vregs.iter().map(|v| v.width).collect();
+    let mut cheap_remat: HashSet<Reg> = HashSet::default();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            if let MirInstKind::Lea { dst, .. } = &inst.kind {
+                if matches!(dst, Reg::Virt(_)) && def_counts.get(dst).copied() == Some(1) {
+                    cheap_remat.insert(*dst);
+                }
+            } else if let MirInstKind::Mov {
+                dst,
+                src: Value::Imm(_),
+                ..
+            } = &inst.kind
+            {
+                if matches!(dst, Reg::Virt(_)) && def_counts.get(dst).copied() == Some(1) {
+                    cheap_remat.insert(*dst);
+                }
+            }
+        }
+    }
+    let block_succs: Vec<usize> = succs.iter().map(|s| s.len()).collect();
     let mut opt = Optimizer {
         vn: ValueTable::new(),
         vreg_class,
@@ -2555,6 +2611,10 @@ pub(crate) fn optimize(mir: &mut MirFunction) -> bool {
         dom,
         preds,
         holders: HashMap::default(),
+        holder_block: HashMap::default(),
+        cheap_remat,
+        block_succs,
+        no_write_calls: mir.no_write_calls.clone(),
         renames: HashMap::default(),
         term_folds: Vec::new(),
         mem_gen: 0,
@@ -2632,7 +2692,7 @@ pub(crate) fn optimize(mir: &mut MirFunction) -> bool {
                     let single_eligible =
                         !is_pair_start && opt.is_immutable_vreg(dst) && opt.uses_ok(dst, bid, idx);
                     if pair_eligible || single_eligible {
-                        if let Some(prev) = opt.find_holder(&state, vid, dst) {
+                        if let Some(prev) = opt.find_holder(&state, vid, dst, bid) {
                             if pair_eligible {
                                 bb.insts[idx - 1].kind = MirInstKind::Nop;
                                 bb.insts[idx - 1].remat = None;
@@ -2954,9 +3014,24 @@ fn mem_insert_store_facts(
     }
 }
 
-fn mem_step(vmeta: &[(RegClass, u8)], kind: &MirInstKind, state: &mut MemState) {
+fn mem_step(
+    vmeta: &[(RegClass, u8)],
+    kind: &MirInstKind,
+    state: &mut MemState,
+    no_write_calls: &crate::common::fast_hash::FastSet<String>,
+) {
     use MirInstKind::*;
     match kind {
+        Call {
+            direct: Some(name), ..
+        }
+        | CallRaw {
+            direct: Some(name), ..
+        } if no_write_calls.contains(name) => {
+            // A proven read-only call cannot invalidate memory facts; only
+            // kill facts that reference registers the call may define/clobber.
+            visit_inst_uses_defs(kind, |_| {}, |d| mem_kill_reg(state, d));
+        },
         Load {
             dst,
             base,
@@ -3055,7 +3130,7 @@ fn forward_memory_ops(mir: &mut MirFunction) -> bool {
             };
             let mut out = entry;
             for inst in &mir.blocks[bid].insts {
-                mem_step(&vmeta, &inst.kind, &mut out);
+                mem_step(&vmeta, &inst.kind, &mut out, &mir.no_write_calls);
             }
             for succ in mir.succs(bid as u32) {
                 let si = succ as usize;
@@ -3130,7 +3205,7 @@ fn forward_memory_ops(mir: &mut MirFunction) -> bool {
                     }
                 }
             }
-            mem_step(&vmeta, &orig, &mut state);
+            mem_step(&vmeta, &orig, &mut state, &mir.no_write_calls);
         }
     }
     changed
@@ -3187,6 +3262,31 @@ fn cross_dom_numbering(mir: &mut MirFunction) -> bool {
         succs[i] = out;
     }
     let dom = compute_dom_tree(mir, &succs, &preds);
+    // Natural-loop membership: cheap address formation / constants must not be
+    // hoisted into a loop body's nearest common dominator.  Extending an
+    // address's live range across a large loop forces RA to spill it to the
+    // frame; recomputing the single LEA per use is cheaper.  This is the
+    // root cause behind the sqlite3VdbeExec dispatch-loop regression.
+    let mut in_loop = vec![false; n];
+    for u in 0..n {
+        for &v in &succs[u] {
+            let vi = v as usize;
+            if vi < n && dom.dominates(v, u as u32) {
+                in_loop[vi] = true;
+                let mut work: Vec<u32> = vec![u as u32];
+                while let Some(x) = work.pop() {
+                    let xi = x as usize;
+                    if xi >= n || x == v || in_loop[xi] {
+                        continue;
+                    }
+                    in_loop[xi] = true;
+                    for &p in &preds[xi] {
+                        work.push(p);
+                    }
+                }
+            }
+        }
+    }
 
     #[derive(Clone, Copy)]
     enum DefLoc {
@@ -3383,6 +3483,22 @@ fn cross_dom_numbering(mir: &mut MirFunction) -> bool {
             // Same block or dominated duplicate: handled by the main GVN.
             continue;
         }
+        // Address formation and materialised constants are rematerialisable:
+        // hoisting them into a loop-body dominator inflates live ranges and
+        // causes frame spills (see sqlite3VdbeExec dispatch loop).  Keep them
+        // local to their original blocks when the common dominator is in a
+        // natural loop.
+        let cheap_remat = matches!(
+            &key,
+            CrossKey::Lea { .. }
+                | CrossKey::Mov {
+                    src: Value::Imm(_),
+                    ..
+                }
+        );
+        if cheap_remat && in_loop.get(ncd as usize).copied().unwrap_or(false) {
+            continue;
+        }
         let operands_ok = match &key {
             CrossKey::Mov { src, .. } => match src {
                 Value::Imm(_) => true,
@@ -3440,6 +3556,37 @@ fn cross_dom_numbering(mir: &mut MirFunction) -> bool {
                 .collect(),
         });
     }
+    if plans.is_empty() {
+        return false;
+    }
+    // Limit address/constant hoists at any one dominator.  A handful are
+    // profitable, but hoisting a whole family of field addresses out of
+    // sibling branches creates long live ranges that RA spills in every
+    // successor.  Drop the cheap-remat plans when a dominator would receive
+    // more than two of them; the individual block still computes its LEA.
+    let mut cheap_per_ncd: HashMap<u32, usize> = HashMap::default();
+    for p in &plans {
+        if matches!(
+            &p.kind,
+            MirInstKind::Lea { .. }
+                | MirInstKind::Mov {
+                    src: Value::Imm(_),
+                    ..
+                }
+        ) {
+            *cheap_per_ncd.entry(p.ncd).or_insert(0) += 1;
+        }
+    }
+    plans.retain(|p| {
+        !matches!(
+            &p.kind,
+            MirInstKind::Lea { .. }
+                | MirInstKind::Mov {
+                    src: Value::Imm(_),
+                    ..
+                }
+        ) || cheap_per_ncd.get(&p.ncd).copied().unwrap_or(0) <= 2
+    });
     if plans.is_empty() {
         return false;
     }
