@@ -671,3 +671,47 @@ Callgrind（SQLite O2，`speedtest1 --testset main --memdb :memory:`）：dcc �
   保持通过；与 gcc 的剩余差距集中在 VdbeExec 巨大 switch 的寄存器压力/内存寻址
   密度、对象级别名与大规模 PGO/向量化收益，后续应按 §6.4 的动态探针继续压测并以
   壁钟/代码尺寸双门禁收敛。
+
+## 8. 第三轮深挖：VdbeExec 寄存器压力、寻址密度与 RA 收口（2026-12-26）
+
+围绕 `sqlite3VdbeExec` 巨大 switch 的寄存器压力/寻址密度，本轮的落点与实测：
+
+- **MIR LICM 压力门**：不再把 `Mov Imm`、`FloatConst`、`Convert` 提升到循环
+  预头/switch 公共支配块。此前 VdbeExec 把几十个常量与 encoding 扩展提到分派
+  循环外，RA 只能把它们放入栈槽；现在只在 case 内局部重算，VdbeExec 的
+  RA 统计从 vregs=7314/spilled=120/spill_slots=28 降到约 spilled=80/
+  spill_slots=21，`.text` 收缩约 2 KB。
+- **跨块 GVN 地址/常量提升门扩展**：`dominates_loop` 覆盖“不在自然循环内但
+  支配循环块”的预头/入口块；`Convert` 与 Lea/常量一样按廉价可重物质化处理；
+  保留跨块 hoist 指令的 remat 元数据，避免 spill 后退化成帧槽读写。
+- **RA 热点权重与合并**：`compute_block_weights` 用自然循环体规模缩放 header
+  权重，使外层分派循环控制值（`nVmStep`、`pc/pOp`、`db`）压过巨大 switch 中
+  单个 case 的静态使用次数；`nVmStep` 从每 opcode `lea+store+reload` 收敛为
+  常驻 `%rbp` 的 `lea 1(%rbp),%rbp`。RA 虚拟寄存器移动合并引入大批量 CFG
+  的保守度松弛（默认 slack=64，可 `DCC_MIR_RA_COALESCE_EXTRA` 调），仅合并非
+  干扰节点；VdbeExec coalesced 115→约 860，消除 OP_Column 循环携带偏移等
+  热回边 `mov`（主循环每迭代约少 2–3 条拷贝/掩码相关指令）。
+- **寻址与拷贝收口**：
+  - `narrow_u32_and_masks` 在立即数折叠后再跑一次，并覆盖全部 `0<=mask<=u32::MAX`
+    的 64 位 AND，消除先物化 `movabs 0xffffffff` 再转 width4 的死指令；
+  - `fold_narrow_mask_copies` 合并 `Mov64; And32 0xffffffff; Mov32` 为单条 32 位
+    拷贝（VdbeExec OP_Column/序列化路径）；
+  - `fold_mov_lea_pairs` 在 `fuse_lea_chains` 后合并 `Mov d,s; Lea d,[d..]`
+    （BtreeIndexMoveto 二分查找热循环少一条 `mov`，并覆盖全后端常量乘法寻址）；
+  - post-RA `rewrite_spills` 删除同一 spill slot 的虚拟拷贝；`SpillStore` 可
+    作为后续无符号 reload 的转发源；`remove_redundant_width4_self_moves` 改为
+    逐程序点 CFG 零扩展 must-analysis，大幅删除热回边 `mov %esi,%esi` 类自拷贝；
+  - `strip_redundant_converts_pre_ra` 的冗余转换替换保留目标宽度，避免宽
+    虚拟寄存器拷贝阻断 RA coalescing。
+
+验证与基准：
+- `make opt-eq`：0 OPT-DIFF / 0 COMPILE-FAIL（compile-only=99、source-reject=6）。
+- 更新并人工 review 6 个 disasm 快照（`cmpsf-1`、`direct_cond_branch`、`loop-8`、
+  `pr28982a`、`pr28982b`、`va_arg_simple`），净指令行数下降。
+- Callgrind（SQLite speedtest1 `main` 测试集）：总 Ir 20.999G → 20.138G（−4.1%）；
+  `sqlite3VdbeExec` 6.045G → 5.755G（−4.8%）、`sqlite3BtreeIndexMoveto`
+  1.252G → 1.210G、`balance_nonroot` 0.687G → 0.641G。
+- 绑核交替 A/B（`taskset -c 2`）：主测试集 wall 中位数 1.927s → 约 1.86s
+  （−3.1%）；`main,cte,orm,fp` 全量约 5.51s → 5.47s（宿主噪声约 ±1%）；
+  Verification Hash 与 gcc 一致。
+- 全门禁（`make test`、`make rex-hygiene`、`make bootstrap`、clippy）：通过。

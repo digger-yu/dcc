@@ -3354,6 +3354,28 @@ fn cross_dom_numbering(mir: &mut MirFunction) -> bool {
             }
         }
     }
+    // A block that is not itself in a natural loop can still be a loop
+    // preheader/entry dominator (the common dominator of many switch cases in
+    // a VM dispatch loop that contains an inner/outer back edge).  Hoisting
+    // cheap constants/addresses there makes them live across the whole loop
+    // and forces RA to spill them into prologue frame slots.  Treat all
+    // dominators of loop blocks like loop bodies for cheap remat hoists.
+    let mut dominates_loop = vec![false; n];
+    for v in 0..n {
+        if !in_loop[v] {
+            continue;
+        }
+        let mut x = v as u32;
+        for _ in 0..n {
+            if !dominates_loop[x as usize] {
+                dominates_loop[x as usize] = true;
+            }
+            match dom.idom.get(x as usize).copied().flatten() {
+                Some(p) if p != x => x = p,
+                _ => break,
+            }
+        }
+    }
 
     #[derive(Clone, Copy)]
     enum DefLoc {
@@ -3562,8 +3584,12 @@ fn cross_dom_numbering(mir: &mut MirFunction) -> bool {
                     src: Value::Imm(_),
                     ..
                 }
+                | CrossKey::Convert { .. }
         );
-        if cheap_remat && in_loop.get(ncd as usize).copied().unwrap_or(false) {
+        if cheap_remat
+            && (in_loop.get(ncd as usize).copied().unwrap_or(false)
+                || dominates_loop.get(ncd as usize).copied().unwrap_or(false))
+        {
             continue;
         }
         let operands_ok = match &key {
@@ -3640,6 +3666,7 @@ fn cross_dom_numbering(mir: &mut MirFunction) -> bool {
                     src: Value::Imm(_),
                     ..
                 }
+                | MirInstKind::Convert { .. }
         ) {
             *cheap_per_ncd.entry(p.ncd).or_insert(0) += 1;
         }
@@ -3652,6 +3679,7 @@ fn cross_dom_numbering(mir: &mut MirFunction) -> bool {
                     src: Value::Imm(_),
                     ..
                 }
+                | MirInstKind::Convert { .. }
         ) || cheap_per_ncd.get(&p.ncd).copied().unwrap_or(0) <= 2
     });
     if plans.is_empty() {
@@ -3702,7 +3730,9 @@ fn cross_dom_numbering(mir: &mut MirFunction) -> bool {
         }
         let mut new_inst = plan.template;
         new_inst.kind = plan.kind;
-        new_inst.remat = None;
+        // Keep rematerialization metadata for cheap constants moved out of
+        // sibling branches; if RA still spills the merged value it can be
+        // recreated at uses instead of occupying a frame slot.
         mir.blocks[plan.ncd as usize].insts.push(new_inst);
         changed = true;
     }

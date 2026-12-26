@@ -824,6 +824,32 @@ fn rewrite_spills(
                 continue;
             }
 
+            // A move between two spilled virtual registers assigned the same
+            // spill slot is a no-op.  Emitting it produces a hot
+            // `mov slot,%tmp; mov %tmp,slot` pair (common on switch/loop phi
+            // copies); drop it before spill rewriting.
+            if let MirInstKind::Mov {
+                dst: Reg::Virt(dv),
+                src: Value::Reg(Reg::Virt(sv)),
+                width: mw,
+            } = &orig.kind
+            {
+                let dv_meta = &mir.vregs[*dv as usize];
+                let sv_meta = &mir.vregs[*sv as usize];
+                if dv_meta.class == sv_meta.class
+                    && dv_meta.width == sv_meta.width
+                    && *mw == dv_meta.width
+                {
+                    if let (Some(AllocLoc::Spill(ds)), Some(AllocLoc::Spill(ss))) =
+                        (alloc.locs.get(*dv as usize), alloc.locs.get(*sv as usize))
+                    {
+                        if ds == ss {
+                            emit_window_restores(&mut new_insts, group_end, &orig.span);
+                            continue;
+                        }
+                    }
+                }
+            }
             // A plain move into a physical destination can materialise a
             // spilled/rematerialised source directly into that destination
             // instead of loading into a scratch register and moving again.
@@ -1961,25 +1987,6 @@ fn remove_redundant_width4_self_moves(mir: &mut MirFunction) -> bool {
     if cands.is_empty() {
         return false;
     }
-    let mut def_zero: HashMap<PhysReg, bool> = HashMap::default();
-    for bb in &mir.blocks {
-        for inst in &bb.insts {
-            let (_u, defs) = super::regalloc::inst_uses_defs_raw(inst);
-            for d in defs.as_slice() {
-                if let Reg::Phys(p) = *d {
-                    if cands.contains(&p) {
-                        let ok = phys_def_zeroes_upper32(&inst.kind, p);
-                        def_zero.entry(p).and_modify(|v| *v &= ok).or_insert(ok);
-                    }
-                }
-            }
-        }
-    }
-    // A candidate register that was never explicitly defined (for example
-    // only touched by an implicit ABI use) is not provably zero-extended.
-    for p in &cands {
-        def_zero.entry(*p).or_insert(false);
-    }
     let mut wide_used: HashSet<PhysReg> = HashSet::default();
     for bb in &mir.blocks {
         for inst in &bb.insts {
@@ -2037,26 +2044,134 @@ fn remove_redundant_width4_self_moves(mir: &mut MirFunction) -> bool {
             }
         }
     }
-    let removable: HashSet<PhysReg> = cands
-        .into_iter()
-        .filter(|p| !wide_used.contains(p) || def_zero.get(p).copied().unwrap_or(false))
+    let removable_all: HashSet<PhysReg> = cands
+        .iter()
+        .copied()
+        .filter(|p| !wide_used.contains(p))
         .collect();
+    // For registers with wide uses, a width4 self-move is only needed when
+    // the upper 32 bits may be dirty at that program point.  Track the must-
+    // zero-extension state over the machine CFG instead of requiring every
+    // definition in the whole function (including unrelated call clobbers)
+    // to be zero-extending; otherwise one caller-saved clobber keeps every
+    // `movl r,r` on hot loop backedges alive.
+    let point_cands: HashSet<PhysReg> = cands
+        .iter()
+        .copied()
+        .filter(|p| wide_used.contains(p))
+        .collect();
+    if point_cands.is_empty() {
+        let mut changed = false;
+        for bb in &mut mir.blocks {
+            for inst in &mut bb.insts {
+                if let MirInstKind::Mov {
+                    dst: Reg::Phys(d),
+                    src: Value::Reg(Reg::Phys(s)),
+                    width: 4,
+                } = &inst.kind
+                {
+                    if d == s && removable_all.contains(d) {
+                        inst.kind = MirInstKind::Nop;
+                        changed = true;
+                    }
+                }
+            }
+            bb.insts.retain(|i| !matches!(i.kind, MirInstKind::Nop));
+        }
+        return changed;
+    }
+    let mut cand_mask: u32 = 0;
+    for p in &point_cands {
+        cand_mask |= 1u32 << p.num;
+    }
+    let n = mir.blocks.len();
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for b in 0..n {
+        for s in mir.succs(b as u32) {
+            if (s as usize) < n {
+                preds[s as usize].push(b as u32);
+            }
+        }
+    }
+    let entry = mir.entry as usize;
+    let mut in_masks: Vec<u32> = vec![cand_mask; n];
+    let mut out_masks: Vec<u32> = vec![cand_mask; n];
+    if entry < n {
+        in_masks[entry] = 0;
+    }
+    let transfer = |cur: &mut u32, inst: &MirInst| {
+        let (_u, defs) = super::regalloc::inst_uses_defs_raw(inst);
+        for d in defs.as_slice() {
+            if let Reg::Phys(p) = *d {
+                if p.class == RegClass::Gp && (cand_mask & (1u32 << p.num)) != 0 {
+                    if phys_def_zeroes_upper32(&inst.kind, p) {
+                        *cur |= 1u32 << p.num;
+                    } else {
+                        *cur &= !(1u32 << p.num);
+                    }
+                }
+            }
+        }
+    };
+    loop {
+        let mut changed = false;
+        for bid in 0..n {
+            let new_in = if bid == entry || preds[bid].is_empty() {
+                0
+            } else {
+                let mut m = cand_mask;
+                for &p in &preds[bid] {
+                    if let Some(&out) = out_masks.get(p as usize) {
+                        m &= out;
+                    }
+                }
+                m
+            };
+            if new_in != in_masks[bid] {
+                in_masks[bid] = new_in;
+                changed = true;
+            }
+            let mut cur = new_in;
+            for inst in &mir.blocks[bid].insts {
+                transfer(&mut cur, inst);
+            }
+            if cur != out_masks[bid] {
+                out_masks[bid] = cur;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     let mut changed = false;
-    for bb in &mut mir.blocks {
-        for inst in &mut bb.insts {
+    for bid in 0..n {
+        let mut cur = in_masks[bid];
+        for inst in &mut mir.blocks[bid].insts {
+            let mut remove = false;
             if let MirInstKind::Mov {
                 dst: Reg::Phys(d),
                 src: Value::Reg(Reg::Phys(s)),
                 width: 4,
             } = &inst.kind
             {
-                if d == s && removable.contains(d) {
-                    inst.kind = MirInstKind::Nop;
-                    changed = true;
+                if d == s
+                    && (removable_all.contains(d)
+                        || ((cand_mask & (1u32 << d.num)) != 0 && (cur & (1u32 << d.num)) != 0))
+                {
+                    remove = true;
                 }
             }
+            if remove {
+                inst.kind = MirInstKind::Nop;
+                changed = true;
+            } else {
+                transfer(&mut cur, inst);
+            }
         }
-        bb.insts.retain(|i| !matches!(i.kind, MirInstKind::Nop));
+        mir.blocks[bid]
+            .insts
+            .retain(|i| !matches!(i.kind, MirInstKind::Nop));
     }
     changed
 }
@@ -3256,8 +3371,19 @@ fn forward_redundant_spill_loads(mir: &mut MirFunction) {
                 st.retain(|_, (r, _, _)| *r != *d);
                 st.insert(*slot, (*d, *width, *signed));
             },
-            MirInstKind::SpillStore { slot, .. } => {
+            MirInstKind::SpillStore { slot, src, width } => {
                 st.remove(slot);
+                // A store from a physical GP register makes that register a
+                // valid forwarding source for later unsigned reloads of the
+                // same width (store-then-reload of a spilled definition is
+                // common around phi/call edges).
+                if matches!(*width, 4 | 8) {
+                    if let Value::Reg(Reg::Phys(r)) = src {
+                        if r.class == RegClass::Gp {
+                            st.insert(*slot, (*r, *width, false));
+                        }
+                    }
+                }
             },
             _ => {
                 let defs = defs_regs(kind);
@@ -3335,7 +3461,7 @@ fn forward_redundant_spill_loads(mir: &mut MirFunction) {
                         inst.kind = MirInstKind::Mov {
                             dst: Reg::Phys(*d),
                             src: Value::Reg(Reg::Phys(h)),
-                            width: 8,
+                            width: if *width >= 4 { *width } else { 8 },
                         };
                         inst.remat = None;
                         continue;

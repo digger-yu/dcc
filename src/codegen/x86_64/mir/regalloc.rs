@@ -820,6 +820,16 @@ impl Graph {
                     ok
                 } else {
                     // Briggs: combined significant-degree neighbors < K.
+                    // Allow a tunable slack for copy-related loop/phi values
+                    // whose coalescing saves hot register copies even if their
+                    // combined degree is slightly above K.
+                    static EXTRA: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                    let extra = *EXTRA.get_or_init(|| {
+                        std::env::var("DCC_MIR_RA_COALESCE_EXTRA")
+                            .ok()
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(if mir.blocks.len() >= 256 { 64 } else { 0 })
+                    });
                     let mut sig: HashSet<Reg> = HashSet::default();
                     if let Some(ns) = self.adj.get(&a) {
                         for n in ns {
@@ -835,7 +845,7 @@ impl Graph {
                             }
                         }
                     }
-                    sig.len() < k
+                    sig.len() < k + extra
                 };
                 if !ok {
                     idx += 1;
@@ -877,7 +887,49 @@ fn collect_remat_candidates(mir: &MirFunction) -> HashMap<Reg, RematKind> {
             for &d in &defs_r {
                 *defs.entry(d).or_insert(0) += 1;
             }
-            if let Some(r) = &inst.remat {
+            // Infer rematerialization for cheap constant/address definitions
+            // even when a pass created them without carrying the lower's remat
+            // tag (e.g. constants selected late in isel or folded copies).
+            let inferred = inst.remat.clone().or_else(|| match &inst.kind {
+                MirInstKind::Mov {
+                    dst: Reg::Virt(v),
+                    src: Value::Imm(x),
+                    width,
+                } if matches!(*width, 4 | 8)
+                    && mir
+                        .vregs
+                        .get(*v as usize)
+                        .is_some_and(|i| i.class == RegClass::Gp) =>
+                {
+                    Some(RematKind::Imm(*x))
+                },
+                MirInstKind::FloatConst {
+                    dst: Reg::Virt(_),
+                    bits,
+                    width,
+                } => Some(RematKind::Float {
+                    bits: *bits,
+                    width: *width,
+                }),
+                MirInstKind::AddrOf {
+                    dst: Reg::Virt(_),
+                    sym,
+                    is_func,
+                } => Some(RematKind::Sym {
+                    name: sym.clone(),
+                    is_func: *is_func,
+                }),
+                MirInstKind::FrameAddr {
+                    dst: Reg::Virt(_),
+                    slot,
+                    addend,
+                } => Some(RematKind::FrameAddr {
+                    slot: *slot,
+                    addend: *addend,
+                }),
+                _ => None,
+            });
+            if let Some(r) = &inferred {
                 if defs_r.len() == 1 {
                     if let Reg::Virt(v) = defs_r[0] {
                         cand.insert(Reg::Virt(v), r.clone());
@@ -938,11 +990,13 @@ pub(crate) fn compute_block_weights(mir: &MirFunction) -> Vec<f64> {
     for &(latch, header) in &back_edges {
         let mut seen = vec![false; n];
         let mut stack = vec![latch];
+        let mut body_count = 0usize;
         while let Some(b) = stack.pop() {
             if (b as usize) >= n || seen[b as usize] || b == header {
                 continue;
             }
             seen[b as usize] = true;
+            body_count += 1;
             weights[b as usize] += loop_bonus;
             for &p in &preds[b as usize] {
                 if !seen[p as usize] && p != header {
@@ -963,9 +1017,14 @@ pub(crate) fn compute_block_weights(mir: &MirFunction) -> Vec<f64> {
                     .and_then(|v| v.parse::<f64>().ok())
                     .unwrap_or(8.0)
             });
-            weights[header as usize] += loop_bonus * factor;
+            // A huge switch dispatch loop has hundreds of mutually exclusive
+            // case blocks; static additive body weights make a value used in
+            // many cases look hotter than a loop-carried value updated once
+            // per dispatch.  Scale the header weight by the natural-loop size
+            // so control state (nVmStep/pc/pOp) outranks case-local values.
+            weights[header as usize] += loop_bonus * (factor + body_count as f64);
             if (latch as usize) < n && latch != header {
-                weights[latch as usize] += loop_bonus * (factor * 0.5);
+                weights[latch as usize] += loop_bonus * (factor * 0.5 + body_count as f64 * 0.25);
             }
         }
     }

@@ -17,22 +17,19 @@ ret
 main:
 sub $0x18,%rsp
 mov $0x0,%ecx
-movsd 0x0(%rip),%xmm1
 lea 0x0(%rip),%rdx
 movslq %ecx,%rax
 movsd (%rdx,%rax,8),%xmm2
 movsd %xmm2,%xmm0
+movsd 0x0(%rip),%xmm1
 ucomisd %xmm1,%xmm2
 seta %al
 movzbl %al,%eax
 test %eax,%eax
 jne <main>
-mov %ecx,%ecx
 lea 0x1(%rcx),%ecx
 cmp $0x3,%ecx
-jge <main>
-mov %ecx,%ecx
-jmp <main>
+jl <main>
 lea 0x8(%rsp),%rsi
 movsd %xmm0,(%rsi)
 mov $0x1,%rdi

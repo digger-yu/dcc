@@ -59,6 +59,19 @@ fn is_hoistable_kind(kind: &MirInstKind) -> bool {
             | MirInstKind::AddrOf { .. }
             | MirInstKind::StringAddr { .. }
             | MirInstKind::Lea { .. }
+            // Rematerialisable constants are cheaper to recreate at the use
+            // than to keep live across a huge loop (switch case constants in
+            // sqlite3VdbeExec otherwise occupy dozens of frame spill slots).
+            | MirInstKind::Mov {
+                src: Value::Imm(_),
+                ..
+            }
+            | MirInstKind::FloatConst { .. }
+            // One-instruction integer conversions (e.g. repeated u8->int
+            // widening of an invariant encoding byte in VdbeExec cases) are
+            // cheap to redo locally and disastrous to keep live across a
+            // large dispatch switch.
+            | MirInstKind::Convert { .. }
     ) {
         return false;
     }

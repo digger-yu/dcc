@@ -28,8 +28,6 @@ cmp %edi,%eax
 jge <va_sum_int>
 mov $0x0,%ecx
 mov $0x0,%edx
-jmp <va_sum_int>
-mov %ecx,%ecx
 mov (%r8),%ebx
 cmp $0x28,%ebx
 setbe %r11b
@@ -51,13 +49,13 @@ mov %rax,0x8(%r8)
 add (%rsi),%edx
 lea 0x1(%rcx),%ecx
 cmp %r9d,%ecx
-jge <va_sum_int>
-jmp <va_sum_int>
-mov $0x0,%edx
+jl <va_sum_int>
 mov %rdx,%rax
 mov 0xc8(%rsp),%rbx
 add $0xd8,%rsp
 ret
+mov $0x0,%edx
+jmp <va_sum_int>
 <nop padding>
 va_sum_dbl:
 sub $0xd8,%rsp
@@ -91,8 +89,6 @@ cmp %r8d,%eax
 jge <va_sum_dbl>
 mov $0x0,%ecx
 movsd %xmm1,%xmm0
-jmp <va_sum_dbl>
-mov %ecx,%ecx
 mov 0x4(%rdi),%r11d
 cmp $0xa0,%r11d
 setbe %r9b
@@ -115,10 +111,8 @@ movsd (%rdx),%xmm1
 addsd %xmm1,%xmm0
 lea 0x1(%rcx),%ecx
 cmp %r8d,%ecx
-jge <va_sum_dbl>
-jmp <va_sum_dbl>
+jl <va_sum_dbl>
+movsd %xmm0,%xmm1
 movsd %xmm1,%xmm0
 add $0xd8,%rsp
 ret
-movsd %xmm0,%xmm1
-jmp <va_sum_dbl>

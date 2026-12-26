@@ -1248,6 +1248,9 @@ pub(crate) fn select(mir: &mut MirFunction, _frame_pointer: bool, preserve_debug
     timed_pass!("fuse_mem_rmw", fuse_mem_rmw(mir));
     timed_pass!("fuse_address_ops", fuse_address_ops(mir));
     timed_pass!("fuse_lea_chains", fuse_lea_chains(mir));
+    // fuse_lea_chains can turn Mov+Shift into a two-address Lea whose base is
+    // still the preceding copy destination; collapse the now-redundant copy.
+    fold_mov_lea_pairs(mir);
     timed_pass!("fuse_memory_lookahead", fuse_memory_ops_lookahead(mir));
     timed_pass!("if_convert_returns", if_convert_returns(mir));
     timed_pass!("mark_nonnegative_loop_iv", mark_nonnegative_loop_iv(mir));
@@ -1294,7 +1297,131 @@ fn reg_use_def_counts(mir: &MirFunction) -> (HashMap<Reg, usize>, HashMap<Reg, u
 /// conservative single-use copy propagation, and dead pure-def elimination.
 /// All rewrites are block-local and only touch value registers, never memory
 /// or ABI-visible side effects.
+/// Collapse `(u32)s` lowering artefacts shaped as
+/// `Mov t64, s; Alu32.And t, 0xffffffff; Mov32 d, t` into a single
+/// `Mov32 d, s`.  The 32-bit move already truncates and zero-extends the low
+/// half; keeping the temporary mask sequence costs two extra instructions on
+/// hot conversion paths (e.g. sqlite3VdbeExec record serialization).
+fn fold_narrow_mask_copies(mir: &mut MirFunction) {
+    let (uses, defs) = reg_use_def_counts(mir);
+    for bb in &mut mir.blocks {
+        let mut insts = std::mem::take(&mut bb.insts);
+        let mut i = 0usize;
+        while i + 2 < insts.len() {
+            let pat = match (&insts[i].kind, &insts[i + 1].kind, &insts[i + 2].kind) {
+                (
+                    MirInstKind::Mov {
+                        dst: Reg::Virt(t),
+                        src: Value::Reg(Reg::Virt(s)),
+                        width: 8,
+                    },
+                    MirInstKind::Alu {
+                        op: AluOp::And,
+                        dst: Reg::Virt(at),
+                        src: Value::Imm(k),
+                        width: 4,
+                    },
+                    MirInstKind::Mov {
+                        dst: Reg::Virt(d),
+                        src: Value::Reg(Reg::Virt(mt)),
+                        width: 4,
+                    },
+                ) if at == t
+                    && mt == t
+                    && t != s
+                    && t != d
+                    && (*k as u32) == u32::MAX
+                    && insts[i].call_group.is_none()
+                    && insts[i + 1].call_group.is_none()
+                    && insts[i + 2].call_group.is_none()
+                    && !insts[i].branch_only
+                    && !insts[i + 1].branch_only
+                    && !insts[i + 2].branch_only
+                    && uses.get(&Reg::Virt(*t)).copied().unwrap_or(0) == 2
+                    && defs.get(&Reg::Virt(*t)).copied().unwrap_or(0) == 2 =>
+                {
+                    Some((*t, *s, *d))
+                },
+                _ => None,
+            };
+            if let Some((_t, s, d)) = pat {
+                insts[i].kind = MirInstKind::Nop;
+                insts[i + 1].kind = MirInstKind::Nop;
+                insts[i + 2].kind = MirInstKind::Mov {
+                    dst: Reg::Virt(d),
+                    src: Value::Reg(Reg::Virt(s)),
+                    width: 4,
+                };
+                insts[i + 2].remat = None;
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        insts.retain(|i| !matches!(i.kind, MirInstKind::Nop));
+        bb.insts = insts;
+    }
+}
+
+/// Fold `Mov d, s; Lea d, [.. d ..]` into a single `Lea d, [.. s ..]`.
+/// Lowering's two-address arithmetic emits the copy before constant-multiply
+/// LEA selection; using `s` directly avoids a hot extra register move.
+fn fold_mov_lea_pairs(mir: &mut MirFunction) {
+    for bb in &mut mir.blocks {
+        let mut insts = std::mem::take(&mut bb.insts);
+        let mut i = 0usize;
+        while i + 1 < insts.len() {
+            let mut fold = None;
+            if !insts[i].branch_only
+                && !insts[i + 1].branch_only
+                && insts[i].call_group.is_none()
+                && insts[i + 1].call_group.is_none()
+            {
+                if let (
+                    MirInstKind::Mov {
+                        dst,
+                        src: Value::Reg(s),
+                        width: mw,
+                    },
+                    MirInstKind::Lea {
+                        dst: ld,
+                        base,
+                        index,
+                        disp,
+                        width: lw,
+                    },
+                ) = (&insts[i].kind, &insts[i + 1].kind)
+                {
+                    if dst == ld && mw == lw {
+                        fold = Some((*dst, *s, *base, *index, *disp, *lw));
+                    }
+                }
+            }
+            if let Some((dst, s, base, index, disp, width)) = fold {
+                let new_base = if base == dst { s } else { base };
+                let new_index = index.map(|(r, sc)| if r == dst { (s, sc) } else { (r, sc) });
+                insts[i].kind = MirInstKind::Nop;
+                insts[i + 1].kind = MirInstKind::Lea {
+                    dst,
+                    base: new_base,
+                    index: new_index,
+                    disp,
+                    width,
+                };
+                insts[i + 1].remat = None;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        insts.retain(|i| !matches!(i.kind, MirInstKind::Nop));
+        bb.insts = insts;
+    }
+}
+
 fn cleanup_machine(mir: &mut MirFunction) {
+    fold_narrow_mask_copies(mir);
+    fold_mov_lea_pairs(mir);
     let vreg_meta: Vec<(u8, RegClass)> = mir.vregs.iter().map(|v| (v.width, v.class)).collect();
     // 1. Legalise identical-type Convert to plain Mov, fold identity LEAs to
     // Movs (so coalescing/copy propagation can remove them), and remove
@@ -2703,12 +2830,12 @@ fn inst_uses_count(mir: &MirFunction) -> HashMap<Reg, usize> {
 ///     and identity 1 as no-op;
 ///   * fold `Mov d, base; Alu Add/Sub d, imm|idx` into a single safe LEA
 ///     (width 4/8, GP operands, non-RSP index, i32 displacement only).
-fn select_instructions(mir: &mut MirFunction) {
-    // `x & 0xffffffff` on a 64-bit GP value is exactly a 32-bit operation:
-    // both truncate to 32 bits and zero-extend the upper half while setting
-    // identical ZF/SF/PF/CF/OF flags.  Keeping it at width 4 avoids a
-    // movabs 0xffffffff + and sequence (the 32-bit immediate form encodes the
-    // same mask directly).
+/// `x & mask` on a 64-bit GP value with `0 <= mask <= u32::MAX` is exactly a
+/// 32-bit operation: both clear the upper 32 bits of the result and set
+/// identical ZF/SF/PF/CF/OF flags.  Lowering may first materialise the mask in
+/// a single-use virtual register, so this must also run after immediate
+/// folding; otherwise RA materialises a 64-bit movabs that later becomes dead.
+fn narrow_u32_and_masks(mir: &mut MirFunction) {
     for bb in &mut mir.blocks {
         for inst in &mut bb.insts {
             if let MirInstKind::Alu {
@@ -2718,7 +2845,7 @@ fn select_instructions(mir: &mut MirFunction) {
                 width: 8,
             } = &inst.kind
             {
-                if (*k as u64) == u32::MAX as u64 {
+                if *k >= 0 && (*k as u64) <= u32::MAX as u64 {
                     inst.kind = MirInstKind::Alu {
                         op: AluOp::And,
                         dst: *dst,
@@ -2729,6 +2856,10 @@ fn select_instructions(mir: &mut MirFunction) {
             }
         }
     }
+}
+
+fn select_instructions(mir: &mut MirFunction) {
+    narrow_u32_and_masks(mir);
     let uses = inst_uses_count(mir);
     let mut gp_index_ok: HashSet<Reg> = HashSet::default();
     for (i, info) in mir.vregs.iter().enumerate() {
@@ -3014,6 +3145,10 @@ fn select_instructions(mir: &mut MirFunction) {
         }
         bb.insts = out;
     }
+    // Immediate-folded masks (`mov mask; and reg, mask` -> `and reg, imm`)
+    // are only visible now; narrow them before RA can materialise a wide
+    // immediate into a scratch register.
+    narrow_u32_and_masks(mir);
 }
 
 /// Clone a straight-line pure arm block into fresh virtual registers so it
@@ -4012,7 +4147,7 @@ fn strip_redundant_converts_pre_ra(mir: &mut MirFunction) {
                             Some(MirInstKind::Mov {
                                 dst: *dst,
                                 src: Value::Reg(*s),
-                                width: 8,
+                                width: if to.width >= 8 { 8 } else { 4 },
                             })
                         }
                     } else {
@@ -5712,5 +5847,74 @@ mod tests {
             .insts
             .iter()
             .any(|i| matches!(i.kind, MirInstKind::Cmov { .. }))));
+    }
+
+    #[test]
+    fn folds_mov_into_two_address_lea() {
+        let mut f = MirFunction::new("t".to_string(), Type::Int, Vec::new(), false);
+        let s = f.new_vreg(RegClass::Gp, 4, None);
+        let d = f.new_vreg(RegClass::Gp, 4, None);
+        let mut bb = MirBlock::new(0, "entry".into(), ".L0".into());
+        bb.insts = vec![
+            MirInst::new(
+                MirInstKind::Mov {
+                    dst: d,
+                    src: Value::Reg(s),
+                    width: 4,
+                },
+                sp(),
+            ),
+            MirInst::new(
+                MirInstKind::Lea {
+                    dst: d,
+                    base: d,
+                    index: Some((d, 1)),
+                    disp: 0,
+                    width: 4,
+                },
+                sp(),
+            ),
+        ];
+        f.blocks = vec![bb];
+        f.entry = 0;
+        fold_mov_lea_pairs(&mut f);
+        assert_eq!(f.blocks[0].insts.len(), 1);
+        match &f.blocks[0].insts[0].kind {
+            MirInstKind::Lea {
+                dst, base, index, ..
+            } => {
+                assert_eq!(*dst, d);
+                assert_eq!(*base, s);
+                assert_eq!(*index, Some((s, 1)));
+            },
+            other => panic!("expected folded Lea, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn folds_u32_mask_into_width4_and() {
+        let mut f = MirFunction::new("t".to_string(), Type::Long, Vec::new(), false);
+        let d = f.new_vreg(RegClass::Gp, 8, None);
+        let mut bb = MirBlock::new(0, "entry".into(), ".L0".into());
+        bb.insts = vec![MirInst::new(
+            MirInstKind::Alu {
+                op: AluOp::And,
+                dst: d,
+                src: Value::Imm(u32::MAX as i64),
+                width: 8,
+            },
+            sp(),
+        )];
+        f.blocks = vec![bb];
+        f.entry = 0;
+        narrow_u32_and_masks(&mut f);
+        assert!(matches!(
+            f.blocks[0].insts[0].kind,
+            MirInstKind::Alu {
+                op: AluOp::And,
+                width: 4,
+                ..
+            }
+        ));
     }
 }

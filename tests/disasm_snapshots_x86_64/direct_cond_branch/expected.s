@@ -37,14 +37,13 @@ ret
 j_dowhile:
 mov %edi,%edi
 mov $0x0,%ecx
-jmp <j_dowhile>
-mov %edi,%edi
 lea (%rdi,%rcx,1),%ecx
 lea -0x1(%rdi),%edi
 test %edi,%edi
 jg <j_dowhile>
 mov %rcx,%rax
 ret
+<nop padding>
 j_float_still_materializes:
 ucomisd %xmm0,%xmm1
 seta %al

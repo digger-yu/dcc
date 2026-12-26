@@ -701,7 +701,6 @@ mov %edx,(%rax,%rcx,4)
 lea 0x1(%rdx),%edx
 cmp $0x14,%edx
 jge <main>
-mov %edx,%edx
 jmp <main>
 mov $0x0,%ecx
 lea 0x0(%rip),%rdx
@@ -711,7 +710,6 @@ movss %xmm0,(%rdx,%rax,4)
 lea 0x1(%rcx),%ecx
 cmp $0x50,%ecx
 jge <main>
-mov %ecx,%ecx
 jmp <main>
 sub $0x8,%rsp
 mov $0x4,%rdi
@@ -744,9 +742,7 @@ test %eax,%eax
 jne <main>
 lea 0x1(%rdx),%edx
 cmp $0x14,%edx
-jge <main>
-mov %edx,%edx
-jmp <main>
+jl <main>
 mov $0x0,%eax
 add $0x8,%rsp
 ret
