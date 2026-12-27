@@ -1259,6 +1259,9 @@ pub(crate) fn select(mir: &mut MirFunction, _frame_pointer: bool, preserve_debug
     timed_pass!("strip_converts", strip_redundant_converts_pre_ra(mir));
     timed_pass!("simplify_compare_truth", simplify_compare_truth(mir));
     timed_pass!("mark_branch_cmps", mark_branch_only_cmps(mir));
+    if timed_pass!("endian", super::endian::fold(mir)) {
+        timed_pass!("cleanup_post_endian", cleanup_machine(mir));
+    }
     timed_pass!("finalize_flags", finalize_operand_flags(mir));
 }
 

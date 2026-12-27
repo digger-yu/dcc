@@ -1940,7 +1940,9 @@ fn phys_def_zeroes_upper32(kind: &MirInstKind, dst: PhysReg) -> bool {
         }
         | MirInstKind::CmovCmp {
             dst: d, width: 4, ..
-        } => *d == Reg::Phys(dst),
+        }
+        | MirInstKind::CmpSet { dst: d, .. }
+        | MirInstKind::CmpSetMem { dst: d, .. } => *d == Reg::Phys(dst),
         // Loading a non-negative immediate that fits in u32 produces a
         // canonical zero-extended 64-bit value as well.
         MirInstKind::Mov {
@@ -1978,7 +1980,7 @@ fn phys_def_zeroes_upper32(kind: &MirInstKind, dst: PhysReg) -> bool {
 /// every use reads at most 32 bits.  This lets empty phi-edge blocks collapse
 /// and removes a redundant instruction on every hot loop backedge.
 fn remove_redundant_width4_self_moves(mir: &mut MirFunction) -> bool {
-    let mut cands: HashSet<PhysReg> = HashSet::default();
+    let mut cand_mask: u32 = 0;
     for bb in &mir.blocks {
         for inst in &bb.insts {
             if let MirInstKind::Mov {
@@ -1987,113 +1989,95 @@ fn remove_redundant_width4_self_moves(mir: &mut MirFunction) -> bool {
                 width: 4,
             } = &inst.kind
             {
-                if d == s && d.class == RegClass::Gp {
-                    cands.insert(*d);
+                if d == s && d.class == RegClass::Gp && d.num < 16 {
+                    cand_mask |= 1u32 << d.num;
                 }
             }
         }
     }
-    if cands.is_empty() {
+    if cand_mask == 0 {
         return false;
     }
-    let mut wide_used: HashSet<PhysReg> = HashSet::default();
-    for bb in &mir.blocks {
-        for inst in &bb.insts {
-            let (uses, _) = super::regalloc::inst_uses_defs_raw(inst);
-            let mut totals: HashMap<PhysReg, usize> = HashMap::default();
-            for u in uses.as_slice() {
-                if let Reg::Phys(p) = *u {
-                    if cands.contains(&p) {
-                        *totals.entry(p).or_insert(0) += 1;
-                    }
-                }
-            }
-            if totals.is_empty() {
-                continue;
-            }
-            let mut clone = inst.kind.clone();
-            let mut mapped: HashMap<PhysReg, usize> = HashMap::default();
-            map_use_regs_in_kind(&mut clone, 4, &mut |r| {
-                if let Reg::Phys(p) = *r {
-                    if cands.contains(&p) {
-                        *mapped.entry(p).or_insert(0) += 1;
-                    }
-                }
-            });
-            for (p, total) in totals {
-                if mapped.get(&p).copied().unwrap_or(0) != total {
-                    wide_used.insert(p);
-                }
-            }
-        }
-        let mut tu = Vec::new();
-        term_uses(&bb.term, &mut tu);
-        let mut totals: HashMap<PhysReg, usize> = HashMap::default();
-        for u in &tu {
-            if let Reg::Phys(p) = *u {
-                if cands.contains(&p) {
-                    *totals.entry(p).or_insert(0) += 1;
-                }
-            }
-        }
-        if !totals.is_empty() {
-            let mut clone = bb.term.clone();
-            let mut mapped: HashMap<PhysReg, usize> = HashMap::default();
-            map_use_regs_in_term(&mut clone, 4, &mut |r| {
-                if let Reg::Phys(p) = *r {
-                    if cands.contains(&p) {
-                        *mapped.entry(p).or_insert(0) += 1;
-                    }
-                }
-            });
-            for (p, total) in totals {
-                if mapped.get(&p).copied().unwrap_or(0) != total {
-                    wide_used.insert(p);
-                }
-            }
-        }
-    }
-    let removable_all: HashSet<PhysReg> = cands
-        .iter()
-        .copied()
-        .filter(|p| !wide_used.contains(p))
-        .collect();
-    // For registers with wide uses, a width4 self-move is only needed when
-    // the upper 32 bits may be dirty at that program point.  Track the must-
-    // zero-extension state over the machine CFG instead of requiring every
-    // definition in the whole function (including unrelated call clobbers)
-    // to be zero-extending; otherwise one caller-saved clobber keeps every
-    // `movl r,r` on hot loop backedges alive.
-    let point_cands: HashSet<PhysReg> = cands
-        .iter()
-        .copied()
-        .filter(|p| wide_used.contains(p))
-        .collect();
-    if point_cands.is_empty() {
-        let mut changed = false;
-        for bb in &mut mir.blocks {
-            for inst in &mut bb.insts {
-                if let MirInstKind::Mov {
-                    dst: Reg::Phys(d),
-                    src: Value::Reg(Reg::Phys(s)),
-                    width: 4,
-                } = &inst.kind
-                {
-                    if d == s && removable_all.contains(d) {
-                        inst.kind = MirInstKind::Nop;
-                        changed = true;
-                    }
-                }
-            }
-            bb.insts.retain(|i| !matches!(i.kind, MirInstKind::Nop));
-        }
-        return changed;
-    }
-    let mut cand_mask: u32 = 0;
-    for p in &point_cands {
-        cand_mask |= 1u32 << p.num;
-    }
     let n = mir.blocks.len();
+    if n == 0 {
+        return false;
+    }
+    let entry = mir.entry as usize;
+
+    // Wide use mask for one instruction: registers whose upper 32 bits are
+    // observed by a >32-bit operand (including 64-bit address/index bases).
+    let wide_uses_of = |kind: &MirInstKind| -> u32 {
+        let (uses, _) = super::regalloc::inst_uses_defs_kind(kind);
+        let mut total = [0usize; 16];
+        for u in uses.as_slice() {
+            if let Reg::Phys(p) = *u {
+                if p.class == RegClass::Gp && p.num < 16 && (cand_mask & (1u32 << p.num)) != 0 {
+                    total[p.num as usize] += 1;
+                }
+            }
+        }
+        let mut mapped = [0usize; 16];
+        let mut clone = kind.clone();
+        super::ir::map_use_regs_in_kind(&mut clone, 4, &mut |r| {
+            if let Reg::Phys(p) = *r {
+                if p.class == RegClass::Gp && p.num < 16 && (cand_mask & (1u32 << p.num)) != 0 {
+                    mapped[p.num as usize] += 1;
+                }
+            }
+        });
+        let mut mask = 0u32;
+        for r in 0..16 {
+            if total[r] > mapped[r] {
+                mask |= 1u32 << r;
+            }
+        }
+        mask
+    };
+    let defs_mask_of = |kind: &MirInstKind| -> u32 {
+        let (_, defs) = super::regalloc::inst_uses_defs_kind(kind);
+        let mut mask = 0u32;
+        for d in defs.as_slice() {
+            if let Reg::Phys(p) = *d {
+                if p.class == RegClass::Gp && p.num < 16 {
+                    mask |= 1u32 << p.num;
+                }
+            }
+        }
+        mask
+    };
+    let term_wide_uses = |term: &MirTerm| -> u32 {
+        let mut total = [0usize; 16];
+        let mut tu = Vec::new();
+        term_uses(term, &mut tu);
+        for u in tu {
+            if let Reg::Phys(p) = u {
+                if p.class == RegClass::Gp && p.num < 16 && (cand_mask & (1u32 << p.num)) != 0 {
+                    total[p.num as usize] += 1;
+                }
+            }
+        }
+        let mut mapped = [0usize; 16];
+        let mut clone = term.clone();
+        super::ir::map_use_regs_in_term(&mut clone, 4, &mut |r| {
+            if let Reg::Phys(p) = *r {
+                if p.class == RegClass::Gp && p.num < 16 && (cand_mask & (1u32 << p.num)) != 0 {
+                    mapped[p.num as usize] += 1;
+                }
+            }
+        });
+        let mut mask = 0u32;
+        for r in 0..16 {
+            if total[r] > mapped[r] {
+                mask |= 1u32 << r;
+            }
+        }
+        mask
+    };
+
+    // Backward may-liveness of upper-32 bits: `live_after` contains register
+    // bit r when some path reaches a wide read of r before r is overwritten.
+    let mut live_in = vec![0u32; n];
+    let mut live_out = vec![0u32; n];
     let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
     for b in 0..n {
         for s in mir.succs(b as u32) {
@@ -2102,17 +2086,49 @@ fn remove_redundant_width4_self_moves(mir: &mut MirFunction) -> bool {
             }
         }
     }
-    let entry = mir.entry as usize;
-    let mut in_masks: Vec<u32> = vec![cand_mask; n];
-    let mut out_masks: Vec<u32> = vec![cand_mask; n];
-    if entry < n {
-        in_masks[entry] = 0;
+    let _ = &preds;
+    let mut rounds = 0usize;
+    loop {
+        let mut changed = false;
+        for bid in (0..n).rev() {
+            let mut live = 0u32;
+            for s in mir.succs(bid as u32) {
+                if let Some(&v) = live_in.get(s as usize) {
+                    live |= v;
+                }
+            }
+            let bb = &mir.blocks[bid];
+            live |= term_wide_uses(&bb.term);
+            for inst in bb.insts.iter().rev() {
+                let d = defs_mask_of(&inst.kind);
+                let u = wide_uses_of(&inst.kind);
+                live = (live & !d) | u;
+            }
+            if live_out[bid] != live {
+                live_out[bid] = live;
+                changed = true;
+            }
+            if live_in[bid] != live {
+                live_in[bid] = live;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        rounds += 1;
+        if rounds >= 64 {
+            return false;
+        }
     }
-    let transfer = |cur: &mut u32, inst: &MirInst| {
-        let (_u, defs) = super::regalloc::inst_uses_defs_raw(inst);
+
+    // Forward must-zero-extension state to cover self-moves whose upper read
+    // is live but whose upper bits are already known zero.
+    let transfer_zero = |cur: &mut u32, inst: &MirInst| {
+        let (_, defs) = super::regalloc::inst_uses_defs_raw(inst);
         for d in defs.as_slice() {
             if let Reg::Phys(p) = *d {
-                if p.class == RegClass::Gp && (cand_mask & (1u32 << p.num)) != 0 {
+                if p.class == RegClass::Gp && p.num < 16 && (cand_mask & (1u32 << p.num)) != 0 {
                     if phys_def_zeroes_upper32(&inst.kind, p) {
                         *cur |= 1u32 << p.num;
                     } else {
@@ -2122,6 +2138,12 @@ fn remove_redundant_width4_self_moves(mir: &mut MirFunction) -> bool {
             }
         }
     };
+    let mut in_zero = vec![cand_mask; n];
+    let mut out_zero = vec![cand_mask; n];
+    if entry < n {
+        in_zero[entry] = 0;
+    }
+    let mut zrounds = 0usize;
     loop {
         let mut changed = false;
         for bid in 0..n {
@@ -2130,33 +2152,47 @@ fn remove_redundant_width4_self_moves(mir: &mut MirFunction) -> bool {
             } else {
                 let mut m = cand_mask;
                 for &p in &preds[bid] {
-                    if let Some(&out) = out_masks.get(p as usize) {
+                    if let Some(&out) = out_zero.get(p as usize) {
                         m &= out;
                     }
                 }
                 m
             };
-            if new_in != in_masks[bid] {
-                in_masks[bid] = new_in;
+            if new_in != in_zero[bid] {
+                in_zero[bid] = new_in;
                 changed = true;
             }
             let mut cur = new_in;
             for inst in &mir.blocks[bid].insts {
-                transfer(&mut cur, inst);
+                transfer_zero(&mut cur, inst);
             }
-            if cur != out_masks[bid] {
-                out_masks[bid] = cur;
+            if cur != out_zero[bid] {
+                out_zero[bid] = cur;
                 changed = true;
             }
         }
         if !changed {
             break;
         }
+        zrounds += 1;
+        if zrounds >= 64 {
+            return false;
+        }
     }
+
     let mut changed = false;
     for bid in 0..n {
-        let mut cur = in_masks[bid];
-        for inst in &mut mir.blocks[bid].insts {
+        let bb = &mir.blocks[bid];
+        let mut live_after = vec![0u32; bb.insts.len()];
+        let mut live = live_out[bid] | term_wide_uses(&bb.term);
+        for i in (0..bb.insts.len()).rev() {
+            live_after[i] = live;
+            let d = defs_mask_of(&bb.insts[i].kind);
+            let u = wide_uses_of(&bb.insts[i].kind);
+            live = (live & !d) | u;
+        }
+        let mut cur = in_zero[bid];
+        for (i, inst) in mir.blocks[bid].insts.iter_mut().enumerate() {
             let mut remove = false;
             if let MirInstKind::Mov {
                 dst: Reg::Phys(d),
@@ -2164,18 +2200,20 @@ fn remove_redundant_width4_self_moves(mir: &mut MirFunction) -> bool {
                 width: 4,
             } = &inst.kind
             {
-                if d == s
-                    && (removable_all.contains(d)
-                        || ((cand_mask & (1u32 << d.num)) != 0 && (cur & (1u32 << d.num)) != 0))
-                {
-                    remove = true;
+                if d == s && d.class == RegClass::Gp && d.num < 16 {
+                    let bit = 1u32 << d.num;
+                    let upper_live = (live_after[i] & bit) != 0;
+                    let known_zero = (cur & bit) != 0;
+                    if !upper_live || known_zero {
+                        remove = true;
+                    }
                 }
             }
             if remove {
                 inst.kind = MirInstKind::Nop;
                 changed = true;
             } else {
-                transfer(&mut cur, inst);
+                transfer_zero(&mut cur, inst);
             }
         }
         mir.blocks[bid]

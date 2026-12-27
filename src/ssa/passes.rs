@@ -7436,20 +7436,589 @@ fn loop_call_is_no_write(callee: &Operand, no_write_calls: &HashSet<String>) -> 
     }
 }
 
-/// P22b: hoist loop-invariant non-volatile memory loads (`Load` / `IndexLoad`)
-/// to the unique preheader when:
-///   * the loop body performs no memory-clobbering operation (except calls to
-///     functions proven no-write by unified IPA);
-///   * the address/index operands are loop invariant (single-version base and
-///     defined outside the loop or previously hoisted);
-///   * the address roots in a storage object valid before the loop (`AddrOf`
-///     of a local/global, or a direct array/global base), so a zero-trip loop
-///     does not gain a speculative potentially-faulting dereference.
+/// P22b: hoist loop-invariant non-volatile memory loads (`Load` / `IndexLoad` /
+/// `MemberLoad`) to the unique preheader.
 ///
-/// This closes the gap explicitly left by P22 (`loop_invariant_code_motion`):
-/// loops like `for (...) sum += a[2];` or `for (...) sum += *p;` where `p =
-/// &local` now load once instead of every iteration.
+/// The loop may write memory, as long as every store/call is proven not to
+/// alias the candidate load location.  Alias reasoning uses one of:
+///   * two distinct named objects (locals/globals) are disjoint;
+///   * two accesses through the same named/pointer base are disjoint when
+///     their known byte intervals do not overlap (struct fields and constant
+///     array indices);
+///   * a non-escaping local object cannot be written through an unknown
+///     pointer.
+/// Unrecognised stores/calls/volatile accesses remain opaque barriers.
+///
+/// The address/index operands must be loop invariant, single-version bases
+/// defined outside the loop (or previously hoisted), and the address must
+/// root in storage valid at the preheader so a zero-trip loop does not gain a
+/// speculative possibly-faulting dereference.
 pub fn loop_memory_invariant_hoist(func: &mut Function, no_write_calls: &HashSet<String>) -> bool {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Base {
+        Object(String),
+        Pointer(String),
+        Opaque,
+    }
+    #[derive(Clone, Debug)]
+    struct Loc {
+        base: Base,
+        /// Half-open byte interval relative to `base`; `None` = whole object.
+        span: Option<(i64, i64)>,
+    }
+    #[derive(Clone, Debug)]
+    enum Clobber {
+        Access(Loc, bool /* vol atomic? */),
+        Opaque,
+    }
+
+    fn const_operand(o: &Operand, defs: &HashMap<String, InstKind>, depth: u8) -> Option<i128> {
+        if depth > 8 {
+            return None;
+        }
+        if let Some(c) = int_operand_val(o) {
+            return Some(c);
+        }
+        match o {
+            Operand::Var(v) => match defs.get(&v.name())? {
+                InstKind::Bin { op, l, r } => {
+                    let a = const_operand(l, defs, depth + 1)?;
+                    let b = const_operand(r, defs, depth + 1)?;
+                    match op {
+                        BinOp::Add => a.checked_add(b),
+                        BinOp::Sub => a.checked_sub(b),
+                        BinOp::Mul => a.checked_mul(b),
+                        _ => None,
+                    }
+                },
+                InstKind::Cast { e, .. } => const_operand(e, defs, depth + 1),
+                InstKind::Un { op: UnOp::Neg, e } => {
+                    const_operand(e, defs, depth + 1).and_then(|x| x.checked_neg())
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn field_offset_unwrap(obj_ty: &Type, field: &str, is_arrow: bool) -> Option<(i64, i64)> {
+        let record = if is_arrow {
+            match obj_ty {
+                Type::Ptr(q) => &q.base,
+                _ => return None,
+            }
+        } else {
+            obj_ty
+        };
+        let Type::Struct(_, fields, _, _, _) = record else {
+            return None;
+        };
+        if record.has_vla() {
+            return None;
+        }
+        let (f, extra) = crate::ast::find_field(fields, field)?;
+        if f.bit_width.is_some() || f.quals.is_volatile() {
+            return None;
+        }
+        let size = f.ty.size() as i64;
+        if size <= 0 {
+            return None;
+        }
+        Some(((f.offset + extra) as i64, size))
+    }
+
+    fn loc_from_addr(
+        addr: &Operand,
+        defs: &HashMap<String, InstKind>,
+        local_types: &HashMap<String, Type>,
+        depth: u8,
+    ) -> Loc {
+        if depth > 8 {
+            return Loc {
+                base: Base::Opaque,
+                span: None,
+            };
+        }
+        match addr {
+            Operand::SymAddr(name, _) => Loc {
+                base: Base::Object(format!("sym:{name}")),
+                span: Some((0, 1)),
+            },
+            Operand::Var(v) => {
+                if let Some(kind) = defs.get(&v.name()) {
+                    match kind {
+                        InstKind::AddrOf { base } => {
+                            return Loc {
+                                base: Base::Object(base.clone()),
+                                span: Some((0, 0)),
+                            };
+                        },
+                        InstKind::MemberAddr {
+                            obj,
+                            obj_ty,
+                            field,
+                            is_arrow,
+                            ..
+                        } => {
+                            if let Some((off, size)) = field_offset_unwrap(obj_ty, field, *is_arrow)
+                            {
+                                let mut inner = loc_from_addr(obj, defs, local_types, depth + 1);
+                                if let Base::Object(_) | Base::Pointer(_) = inner.base {
+                                    if let Some((lo, hi)) = inner.span {
+                                        if hi == lo {
+                                            inner.span = Some((lo + off, lo + off + size));
+                                            return inner;
+                                        }
+                                    }
+                                }
+                                // Pointer/dot base: preserve identity with field span.
+                                let base = if let Some(kind2) = defs.get(&match obj {
+                                    Operand::Var(ov) => ov.name(),
+                                    _ => String::new(),
+                                }) {
+                                    let _ = kind2;
+                                    inner.base
+                                } else {
+                                    inner.base
+                                };
+                                return Loc {
+                                    base,
+                                    span: Some((off, off + size)),
+                                };
+                            }
+                            return Loc {
+                                base: Base::Opaque,
+                                span: None,
+                            };
+                        },
+                        InstKind::IndexAddr { arr, idx, ty } => {
+                            let mut inner = loc_from_addr(arr, defs, local_types, depth + 1);
+                            let esize = ty.size() as i64;
+                            if let (Some((lo, hi)), Some(k)) =
+                                (inner.span, const_operand(idx, defs, 0))
+                            {
+                                if hi == lo && esize > 0 {
+                                    if let Some(off) = k.checked_mul(esize as i128) {
+                                        let off = off as i64;
+                                        if let (Some(a), Some(b)) = (
+                                            lo.checked_add(off),
+                                            lo.checked_add(off).and_then(|x| x.checked_add(esize)),
+                                        ) {
+                                            inner.span = Some((a, b));
+                                            return inner;
+                                        }
+                                    }
+                                }
+                            }
+                            // Unknown index: keep the base but treat as whole object.
+                            inner.span = None;
+                            return inner;
+                        },
+                        InstKind::Cast { e, .. } => {
+                            return loc_from_addr(e, defs, local_types, depth + 1);
+                        },
+                        InstKind::Load { .. } => {
+                            // Dereferencing a loaded pointer: base identity is the
+                            // loaded value's SSA name, not the loaded slot itself.
+                            return Loc {
+                                base: Base::Pointer(v.name()),
+                                span: None,
+                            };
+                        },
+                        _ => {},
+                    }
+                }
+                // Direct aggregate object used as an address (array/struct local).
+                if matches!(v.ty, Type::Array(..) | Type::Struct(..) | Type::Union(..))
+                    && local_types.contains_key(&v.base)
+                {
+                    return Loc {
+                        base: Base::Object(v.base.clone()),
+                        span: None,
+                    };
+                }
+                // A pointer value: identity is its SSA version so different
+                // reassignments are not conflated.
+                Loc {
+                    base: Base::Pointer(v.name()),
+                    span: None,
+                }
+            },
+            _ => Loc {
+                base: Base::Opaque,
+                span: None,
+            },
+        }
+    }
+
+    fn addressed_size(
+        addr: &Operand,
+        defs: &HashMap<String, InstKind>,
+        local_types: &HashMap<String, Type>,
+    ) -> Option<i64> {
+        match addr {
+            Operand::Var(v) => {
+                if let Some(kind) = defs.get(&v.name()) {
+                    match kind {
+                        InstKind::AddrOf { base } => {
+                            return local_types.get(base).map(|t| t.size().max(1) as i64);
+                        },
+                        InstKind::MemberAddr { ty, .. } => {
+                            let sz = ty.size();
+                            return (sz > 0).then_some(sz as i64);
+                        },
+                        InstKind::IndexAddr { ty, .. } => {
+                            let sz = ty.size();
+                            return (sz > 0).then_some(sz as i64);
+                        },
+                        _ => {},
+                    }
+                }
+                match &v.ty {
+                    Type::Ptr(q) => {
+                        let sz = q.base.size();
+                        (sz > 0).then_some(sz as i64)
+                    },
+                    Type::Array(elem, _) => {
+                        let sz = elem.base.size();
+                        (sz > 0).then_some(sz as i64)
+                    },
+                    _ => {
+                        let sz = v.ty.size();
+                        (sz > 0).then_some(sz as i64)
+                    },
+                }
+            },
+            Operand::SymAddr(_, Type::Ptr(q)) => {
+                let sz = q.base.size();
+                (sz > 0).then_some(sz as i64)
+            },
+            Operand::SymAddr(..) => None,
+            _ => None,
+        }
+    }
+
+    fn make_span(mut loc: Loc, size: Option<i64>) -> Loc {
+        match (loc.span.take(), size) {
+            (Some((lo, hi)), Some(sz)) if hi == lo => loc.span = Some((lo, lo + sz)),
+            (Some((lo, hi)), _) if hi > lo => loc.span = Some((lo, hi)),
+            _ => loc.span = None,
+        }
+        loc
+    }
+
+    fn interval_overlap(a: &Loc, b: &Loc) -> bool {
+        match (a.span, b.span) {
+            (Some((al, ah)), Some((bl, bh))) => al < bh && bl < ah,
+            _ => true,
+        }
+    }
+
+    fn may_alias(a: &Loc, b: &Loc, escapes: &HashSet<String>, locals: &HashSet<String>) -> bool {
+        use Base::*;
+        match (&a.base, &b.base) {
+            (Opaque, _) | (_, Opaque) => true,
+            (Object(x), Object(y)) => {
+                if x == y {
+                    interval_overlap(a, b)
+                } else {
+                    false
+                }
+            },
+            (Pointer(x), Pointer(y)) => {
+                if x == y {
+                    interval_overlap(a, b)
+                } else {
+                    true
+                }
+            },
+            (Object(x), Pointer(_)) | (Pointer(_), Object(x)) => {
+                // Only a non-escaping function-local object is guaranteed not
+                // to be reachable through an arbitrary pointer.
+                !locals.contains(x) || escapes.contains(x)
+            },
+        }
+    }
+
+    fn clobber_of(
+        k: &InstKind,
+        defs: &HashMap<String, InstKind>,
+        local_types: &HashMap<String, Type>,
+        no_write_calls: &HashSet<String>,
+    ) -> Option<Clobber> {
+        match k {
+            InstKind::Load {
+                is_volatile: true, ..
+            }
+            | InstKind::IndexLoad {
+                is_volatile: true, ..
+            }
+            | InstKind::MemberLoad {
+                is_volatile: true, ..
+            } => Some(Clobber::Opaque),
+            InstKind::Store {
+                e,
+                is_volatile: false,
+                ..
+            } => {
+                let loc = make_span(
+                    loc_from_addr(e, defs, local_types, 0),
+                    addressed_size(e, defs, local_types),
+                );
+                Some(Clobber::Access(loc, false))
+            },
+            InstKind::IndexStore {
+                arr,
+                idx,
+                ty,
+                is_volatile: false,
+                ..
+            } => {
+                let mut loc = loc_from_addr(arr, defs, local_types, 0);
+                let esize = ty.size() as i64;
+                if let (Some(k), Some((lo, hi))) = (const_operand(idx, defs, 0), loc.span) {
+                    if hi == lo && esize > 0 {
+                        if let Some(off) = k.checked_mul(esize as i128) {
+                            let off = off as i64;
+                            if let Some(a) = lo.checked_add(off) {
+                                loc.span = Some((a, a + esize));
+                            }
+                        }
+                    }
+                }
+                if loc.span.is_none() {
+                    // Keep base identity; unknown element may touch any offset.
+                }
+                Some(Clobber::Access(loc, false))
+            },
+            InstKind::MemberStore {
+                obj,
+                obj_ty,
+                field,
+                ty,
+                is_volatile: false,
+                is_arrow,
+                ..
+            } => {
+                let size = ty.size() as i64;
+                let loc = if let Some((off, _)) = field_offset_unwrap(obj_ty, field, *is_arrow) {
+                    let mut inner = if *is_arrow {
+                        match obj {
+                            Operand::Var(v) => {
+                                // Arrow base is the pointer value, not its slot address.
+                                if let Some(kind) = defs.get(&v.name()) {
+                                    match kind {
+                                        InstKind::AddrOf { base } => Loc {
+                                            base: Base::Object(base.clone()),
+                                            span: Some((0, 0)),
+                                        },
+                                        InstKind::MemberAddr {
+                                            obj: o2,
+                                            obj_ty: ot2,
+                                            field: f2,
+                                            is_arrow: ia2,
+                                            ..
+                                        } => {
+                                            if let Some((off2, sz2)) =
+                                                field_offset_unwrap(ot2, f2, *ia2)
+                                            {
+                                                let mut l = loc_from_addr(o2, defs, local_types, 1);
+                                                if let Some((lo, hi)) = l.span {
+                                                    if hi == lo {
+                                                        l.span = Some((lo + off2, lo + off2 + sz2));
+                                                    }
+                                                }
+                                                l
+                                            } else {
+                                                Loc {
+                                                    base: Base::Opaque,
+                                                    span: None,
+                                                }
+                                            }
+                                        },
+                                        _ => Loc {
+                                            base: Base::Pointer(v.name()),
+                                            span: None,
+                                        },
+                                    }
+                                } else {
+                                    Loc {
+                                        base: Base::Pointer(v.name()),
+                                        span: None,
+                                    }
+                                }
+                            },
+                            _ => Loc {
+                                base: Base::Opaque,
+                                span: None,
+                            },
+                        }
+                    } else {
+                        loc_from_addr(obj, defs, local_types, 0)
+                    };
+                    // Apply field offset relative to the base object/pointer.
+                    match inner.span {
+                        Some((lo, hi)) if hi == lo => {
+                            inner.span = Some((lo + off, lo + off + size))
+                        },
+                        _ => inner.span = Some((off, off + size)),
+                    }
+                    inner
+                } else {
+                    Loc {
+                        base: Base::Opaque,
+                        span: None,
+                    }
+                };
+                Some(Clobber::Access(loc, false))
+            },
+            InstKind::Call { callee, .. } => {
+                if loop_call_is_no_write(callee, no_write_calls) {
+                    None
+                } else {
+                    Some(Clobber::Opaque)
+                }
+            },
+            InstKind::Invoke { .. }
+            | InstKind::EhLandingPad { .. }
+            | InstKind::PreservedDecl { .. }
+            | InstKind::InlineAsm { .. } => Some(Clobber::Opaque),
+            _ => None,
+        }
+    }
+
+    fn member_load_loc(
+        obj: &Operand,
+        obj_ty: &Type,
+        field: &str,
+        ty: &Type,
+        is_arrow: bool,
+        defs: &HashMap<String, InstKind>,
+        local_types: &HashMap<String, Type>,
+    ) -> Option<Loc> {
+        let (off, fsize) = field_offset_unwrap(obj_ty, field, is_arrow)?;
+        let size = if ty.size() > 0 { ty.size() as i64 } else { fsize };
+        let base = if is_arrow {
+            match obj {
+                Operand::Var(v) => {
+                    // A pointer parameter: its pointee storage is not known
+                    // valid at the preheader, so reject hoisting.
+                    let kind = defs.get(&v.name())?;
+                    match kind {
+                        InstKind::AddrOf { base } => Base::Object(base.clone()),
+                        InstKind::MemberAddr {
+                            obj: o2,
+                            obj_ty: ot2,
+                            field: f2,
+                            is_arrow: ia2,
+                            ..
+                        } => {
+                            let inner =
+                                member_load_loc(o2, ot2, f2, &Type::Void, *ia2, defs, local_types)?;
+                            if let Base::Opaque = inner.base {
+                                return None;
+                            }
+                            if let Some((lo, _hi)) = inner.span {
+                                let b = inner.base;
+                                return Some(Loc {
+                                    base: b,
+                                    span: Some((lo + off, lo + off + size)),
+                                });
+                            }
+                            let b = inner.base;
+                            return Some(Loc {
+                                base: b,
+                                span: Some((off, off + size)),
+                            });
+                        },
+                        InstKind::IndexAddr { .. } => {
+                            let inner = loc_from_addr(obj, defs, local_types, 0);
+                            if let Base::Opaque = inner.base {
+                                return None;
+                            }
+                            return Some(Loc {
+                                base: inner.base,
+                                span: Some((off, off + size)),
+                            });
+                        },
+                        _ => Base::Pointer(v.name()),
+                    }
+                },
+                _ => return None,
+            }
+        } else {
+            match obj {
+                Operand::Var(v) => {
+                    let rec = match obj_ty {
+                        Type::Ptr(q) if is_arrow => &q.base,
+                        _ => obj_ty,
+                    };
+                    if rec.has_vla() {
+                        return None;
+                    }
+                    if matches!(v.ty, Type::Struct(..) | Type::Union(..))
+                        || local_types.contains_key(&v.base)
+                    {
+                        Base::Object(v.base.clone())
+                    } else {
+                        return None;
+                    }
+                },
+                _ => return None,
+            }
+        };
+        Some(Loc {
+            base,
+            span: Some((off, off + size)),
+        })
+    }
+
+    fn candidate_load_loc(
+        k: &InstKind,
+        defs: &HashMap<String, InstKind>,
+        local_types: &HashMap<String, Type>,
+    ) -> Option<Loc> {
+        match k {
+            InstKind::Load {
+                e,
+                ty,
+                is_volatile: false,
+            } => Some(make_span(
+                loc_from_addr(e, defs, local_types, 0),
+                Some(ty.size().max(1) as i64),
+            )),
+            InstKind::IndexLoad {
+                arr,
+                idx,
+                ty,
+                is_volatile: false,
+            } => {
+                let mut loc = loc_from_addr(arr, defs, local_types, 0);
+                let esize = ty.size() as i64;
+                if let (Some(k), Some((lo, hi))) = (const_operand(idx, defs, 0), loc.span) {
+                    if hi == lo && esize > 0 {
+                        if let Some(off) = k.checked_mul(esize as i128) {
+                            let off = off as i64;
+                            if let Some(a) = lo.checked_add(off) {
+                                loc.span = Some((a, a + esize));
+                            }
+                        }
+                    }
+                }
+                Some(loc)
+            },
+            InstKind::MemberLoad {
+                obj,
+                obj_ty,
+                field,
+                ty,
+                is_volatile: false,
+                is_arrow,
+            } => member_load_loc(obj, obj_ty, field, ty, *is_arrow, defs, local_types),
+            _ => None,
+        }
+    }
+
     let doms = crate::ssa::dominators(func);
     let preds = crate::ssa::preds(func);
     let order = crate::ssa::rpo(func);
@@ -7457,6 +8026,8 @@ pub fn loop_memory_invariant_hoist(func: &mut Function, no_write_calls: &HashSet
     let defs = collect_defs(func);
     let var_table = collect_var_table(func);
     let local_types = func.local_types.clone();
+    let escapes = escaping_bases(func);
+    let locals = local_object_names(func);
     let mut base_versions: HashMap<String, usize> = HashMap::default();
     for v in var_table.values() {
         *base_versions.entry(v.base.clone()).or_insert(0) += 1;
@@ -7479,8 +8050,6 @@ pub fn loop_memory_invariant_hoist(func: &mut Function, no_write_calls: &HashSet
     let mut headers: Vec<String> = func.blocks.keys().cloned().collect();
     headers.sort();
     let mut total_changed = false;
-    // Avoid hoisting from the same loop more than a small bounded number of
-    // sweeps: each sweep only exposes operands of the previous hoisted load.
     for header in headers {
         let Some((_latches, body)) = crate::ssa::loop_exit::loop_shape(func, &header, &doms) else {
             continue;
@@ -7498,48 +8067,24 @@ pub fn loop_memory_invariant_hoist(func: &mut Function, no_write_calls: &HashSet
         let Some(term) = func.blocks.get(preheader).map(|b| &b.term) else {
             continue;
         };
-        // Accept both a dedicated jump preheader and the common `for` shape
-        // whose condition block is outside the natural-loop body and branches
-        // to the header on the taken edge.  The hoisted loads only target
-        // storage valid before the loop, so executing them before that
-        // condition (including on the zero-trip path) cannot add a fault.
         let succs = crate::ssa::cfg::term_succs(term);
         if !succs.contains(&header.as_str()) {
             continue;
         }
 
-        // The loop must not write memory through stores/calls/asm.  Calls to
-        // unified-IPA no-write functions are transparent for load invariance.
-        let mut loop_clobbers_memory = false;
+        // Collect all memory-clobbering operations in the loop.  Calls to
+        // unified-IPA no-write functions are transparent; everything else is
+        // tested per candidate load with the alias model above.
+        let mut clobbers: Vec<Clobber> = Vec::new();
         for bb_name in order.iter().filter(|b| body.contains(*b)) {
             let Some(bb) = func.blocks.get(bb_name) else {
                 continue;
             };
             for inst in &bb.insts {
-                loop_clobbers_memory |= match &inst.kind {
-                    InstKind::Store { .. }
-                    | InstKind::IndexStore { .. }
-                    | InstKind::MemberStore { .. }
-                    | InstKind::Invoke { .. }
-                    | InstKind::EhLandingPad { .. }
-                    | InstKind::PreservedDecl { .. }
-                    | InstKind::InlineAsm { .. } => true,
-                    InstKind::Load {
-                        is_volatile: true, ..
-                    }
-                    | InstKind::IndexLoad {
-                        is_volatile: true, ..
-                    }
-                    | InstKind::MemberLoad {
-                        is_volatile: true, ..
-                    } => true,
-                    InstKind::Call { callee, .. } => !loop_call_is_no_write(callee, no_write_calls),
-                    _ => false,
-                };
+                if let Some(c) = clobber_of(&inst.kind, &defs, &local_types, no_write_calls) {
+                    clobbers.push(c);
+                }
             }
-        }
-        if loop_clobbers_memory {
-            continue;
         }
 
         let mut hoisted: HashSet<String> = HashSet::default();
@@ -7598,11 +8143,64 @@ pub fn loop_memory_invariant_hoist(func: &mut Function, no_write_calls: &HashSet
                                     &local_types,
                                 )
                         },
+                        InstKind::MemberLoad {
+                            obj,
+                            obj_ty,
+                            field,
+                            ty,
+                            is_volatile: false,
+                            is_arrow,
+                        } => {
+                            mem_operand_invariant(obj, &body, &def_block, &hoisted, &base_versions)
+                                && if *is_arrow {
+                                    match obj {
+                                        Operand::Var(v) => {
+                                            mem_operand_outside_loop(v, &body, &def_block, &hoisted)
+                                                && matches!(
+                                                    defs.get(&v.name()),
+                                                    Some(InstKind::AddrOf { .. })
+                                                        | Some(InstKind::MemberAddr { .. })
+                                                        | Some(InstKind::IndexAddr { .. })
+                                                )
+                                        },
+                                        _ => false,
+                                    }
+                                } else {
+                                    true
+                                }
+                                && member_load_loc(
+                                    obj,
+                                    obj_ty,
+                                    field,
+                                    ty,
+                                    *is_arrow,
+                                    &defs,
+                                    &local_types,
+                                )
+                                .is_some()
+                        },
                         _ => false,
                     };
-                    if eligible {
-                        moves.push((bb_name.clone(), inst.clone()));
+                    if !eligible {
+                        continue;
                     }
+                    let Some(loc) = candidate_load_loc(&inst.kind, &defs, &local_types) else {
+                        continue;
+                    };
+                    let conflicts = clobbers.iter().any(|c| match c {
+                        Clobber::Opaque => true,
+                        Clobber::Access(_cl, _) => {
+                            let cloc = match c {
+                                Clobber::Access(l, _) => l,
+                                _ => unreachable!(),
+                            };
+                            may_alias(&loc, cloc, &escapes, &locals)
+                        },
+                    });
+                    if conflicts {
+                        continue;
+                    }
+                    moves.push((bb_name.clone(), inst.clone()));
                 }
             }
             if moves.is_empty() {

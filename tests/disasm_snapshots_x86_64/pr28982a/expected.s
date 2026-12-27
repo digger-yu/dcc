@@ -78,7 +78,6 @@ mov 0x80(%rbp),%rdi
 mov 0x88(%rbp),%r11
 mov 0x90(%rbp),%rbx
 mov 0x98(%rbp),%rbp
-mov %eax,%eax
 mov %rbx,0x68(%rsp)
 mov %rcx,0x140(%rsp)
 mov %rdx,0x138(%rsp)
@@ -390,6 +389,7 @@ mov 0x1c0(%rsp),%rbp
 mov 0x1c8(%rsp),%rbx
 add $0x1d8,%rsp
 ret
+<nop padding>
 main:
 mov $0x0,%edx
 lea 0x0(%rip),%rax

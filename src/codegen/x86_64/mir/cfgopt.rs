@@ -68,6 +68,13 @@ pub(crate) fn optimize(mir: &mut MirFunction) -> bool {
             live_after = next.0;
             defs = next.1;
         }
+        if propagate_path_available_copies(mir) {
+            changed = true;
+            any_changed |= cfg_fixpoint(mir);
+            let next = compute_live_and_defs(mir);
+            live_after = next.0;
+            defs = next.1;
+        }
         if !changed {
             break;
         }
@@ -1544,6 +1551,345 @@ fn remove_redundant_narrow_self_moves(mir: &mut MirFunction) -> bool {
             }
         }
         bb.insts.retain(|i| !matches!(i.kind, MirInstKind::Nop));
+    }
+    changed
+}
+
+/// Forward a single-definition copy `d = s` past a CFG region when `s` is
+/// provably unchanged on every path from the copy to all uses of `d` in one
+/// other block.  Unlike [`copy_propagate`], the source may have multiple
+/// definitions elsewhere in the function — only the paths between the copy
+/// and its uses need to preserve the value.  This removes copy/spill pairs
+/// placed at a loop/dispatch header to feed a single branch arm.
+fn propagate_path_available_copies(mir: &mut MirFunction) -> bool {
+    let n = mir.blocks.len();
+    if n < 2 {
+        return false;
+    }
+    let nv = mir.vregs.len();
+    let mut succs: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for bb in &mir.blocks {
+        let i = bb.id as usize;
+        if i >= n {
+            continue;
+        }
+        let mut out = Vec::new();
+        super::licm::term_succs(&bb.term, &mut out);
+        out.retain(|&s| (s as usize) < n);
+        out.sort_unstable();
+        out.dedup();
+        for &s in &out {
+            preds[s as usize].push(bb.id);
+        }
+        succs[i] = out;
+    }
+    let doms = super::licm::compute_dominators(n, mir.entry, &succs, &preds);
+
+    let mut def_count = vec![0u32; nv];
+    let mut use_count = vec![0u32; nv];
+    let mut use_block: Vec<Option<usize>> = vec![None; nv];
+    let mut use_bad = vec![false; nv];
+    for (bi, bb) in mir.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            let in_call = inst.call_group.is_some();
+            visit_inst_uses_defs(
+                &inst.kind,
+                |u| {
+                    if let Reg::Virt(v) = u {
+                        let vi = v as usize;
+                        if vi < nv {
+                            use_count[vi] += 1;
+                            if in_call {
+                                use_bad[vi] = true;
+                            }
+                            match use_block[vi] {
+                                None => use_block[vi] = Some(bi),
+                                Some(prev) if prev == bi => {},
+                                Some(_) => use_bad[vi] = true,
+                            }
+                        }
+                    }
+                },
+                |d| {
+                    if let Reg::Virt(v) = d {
+                        let vi = v as usize;
+                        if vi < nv {
+                            def_count[vi] += 1;
+                        }
+                    }
+                },
+            );
+        }
+        visit_term_uses(&bb.term, |u| {
+            if let Reg::Virt(v) = u {
+                let vi = v as usize;
+                if vi < nv {
+                    use_count[vi] += 1;
+                    match use_block[vi] {
+                        None => use_block[vi] = Some(bi),
+                        Some(prev) if prev == bi => {},
+                        Some(_) => use_bad[vi] = true,
+                    }
+                }
+            }
+        });
+    }
+
+    struct Cand {
+        bid: usize,
+        idx: usize,
+        dst: Reg,
+        src: Reg,
+        use_bid: usize,
+        width: u8,
+    }
+    let mut cands: Vec<Cand> = Vec::new();
+    let mut cand_dsts: HashSet<Reg> = HashSet::default();
+    for (bid, bb) in mir.blocks.iter().enumerate() {
+        for (idx, inst) in bb.insts.iter().enumerate() {
+            if inst.call_group.is_some() || inst.branch_only {
+                continue;
+            }
+            let MirInstKind::Mov {
+                dst: Reg::Virt(d),
+                src: Value::Reg(Reg::Virt(s)),
+                width,
+            } = &inst.kind
+            else {
+                continue;
+            };
+            if d == s || !matches!(*width, 4 | 8) {
+                continue;
+            }
+            let (dr, sr) = (Reg::Virt(*d), Reg::Virt(*s));
+            let (di, si) = (*d as usize, *s as usize);
+            if di >= nv || si >= nv || def_count[di] != 1 || use_bad[di] || use_count[di] == 0 {
+                continue;
+            }
+            let Some(ub) = use_block[di] else { continue };
+            if ub == bid {
+                continue;
+            }
+            if !doms.dominates(bid as u32, ub as u32) {
+                continue;
+            }
+            if mir.vreg_class(dr) != mir.vreg_class(sr)
+                || mir.vreg_width(dr) != mir.vreg_width(sr)
+                || mir.vreg_width(dr) != *width
+            {
+                continue;
+            }
+            // A 32-bit copy zero-extends the upper half; substituting its
+            // source into a 64-bit use is only safe when every use in U is
+            // at most 32 bits wide.
+            if *width == 4 {
+                let mut total = 0usize;
+                let mut mapped = 0usize;
+                let ub_bb = &mir.blocks[ub];
+                for inst in &ub_bb.insts {
+                    let (uses, _) = super::regalloc::inst_uses_defs_raw(inst);
+                    total += uses.iter().filter(|&&r| r == dr).count();
+                    let mut clone = inst.kind.clone();
+                    super::ir::map_use_regs_in_kind(&mut clone, 4, &mut |r| {
+                        if *r == dr {
+                            mapped += 1;
+                        }
+                    });
+                }
+                let mut tu = Vec::new();
+                term_uses(&ub_bb.term, &mut tu);
+                total += tu.iter().filter(|&&r| r == dr).count();
+                let mut tclone = ub_bb.term.clone();
+                super::ir::map_use_regs_in_term(&mut tclone, 4, &mut |r| {
+                    if *r == dr {
+                        mapped += 1;
+                    }
+                });
+                if total != mapped {
+                    continue;
+                }
+            }
+            cands.push(Cand {
+                bid,
+                idx,
+                dst: dr,
+                src: sr,
+                use_bid: ub,
+                width: *width,
+            });
+            cand_dsts.insert(dr);
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    cands.retain(|c| !cand_dsts.contains(&c.src));
+
+    let defines = |kind: &MirInstKind, r: Reg| -> bool {
+        let mut found = false;
+        visit_inst_defs(kind, |d| {
+            if d == r {
+                found = true;
+            }
+        });
+        found
+    };
+
+    let mut changed = false;
+    let mut removals: Vec<(usize, usize)> = Vec::new();
+    for c in cands {
+        let b = c.bid;
+        let u = c.use_bid;
+        // Restrict analysis to nodes on a path from B to U that do not
+        // re-enter B: re-entering B re-establishes `d = s`, so prefixes before
+        // that point are irrelevant.
+        let mut can_reach_u = vec![false; n];
+        let mut bstack = vec![u];
+        can_reach_u[u] = true;
+        while let Some(x) = bstack.pop() {
+            if x == b {
+                continue;
+            }
+            for &p in &preds[x] {
+                let pi = p as usize;
+                if !can_reach_u[pi] {
+                    can_reach_u[pi] = true;
+                    bstack.push(pi);
+                }
+            }
+        }
+        let mut reach = vec![false; n];
+        let mut stack = vec![b];
+        reach[b] = true;
+        while let Some(x) = stack.pop() {
+            for &sx in &succs[x] {
+                let si = sx as usize;
+                if si != b && can_reach_u[si] && !reach[si] {
+                    reach[si] = true;
+                    stack.push(si);
+                }
+            }
+        }
+        if !reach[u] {
+            continue;
+        }
+        let after_copy_clean = !mir.blocks[b].insts[c.idx + 1..]
+            .iter()
+            .any(|inst| defines(&inst.kind, c.src));
+        let clean_in_block = |bid: usize, d: &dyn Fn(&MirInstKind) -> bool| -> bool {
+            !mir.blocks[bid].insts.iter().any(|inst| d(&inst.kind))
+        };
+        // Greatest fixpoint on the relevant subgraph.
+        let mut in_safe = vec![true; n];
+        let mut out_safe = vec![true; n];
+        for bid in 0..n {
+            if !reach[bid] {
+                in_safe[bid] = false;
+                out_safe[bid] = false;
+            }
+        }
+        out_safe[b] = after_copy_clean;
+        let mut rounds = 0usize;
+        loop {
+            let mut changed_iter = false;
+            for bid in 0..n {
+                if bid == b || !reach[bid] {
+                    continue;
+                }
+                let mut v = true;
+                let mut any = false;
+                for &p in &preds[bid] {
+                    let pi = p as usize;
+                    if pi == b || reach[pi] {
+                        any = true;
+                        if !out_safe[pi] {
+                            v = false;
+                            break;
+                        }
+                    }
+                }
+                let v = v && any;
+                if in_safe[bid] != v {
+                    in_safe[bid] = v;
+                    changed_iter = true;
+                }
+                let out_v = v && clean_in_block(bid, &|k| defines(k, c.src));
+                if out_safe[bid] != out_v {
+                    out_safe[bid] = out_v;
+                    changed_iter = true;
+                }
+            }
+            if !changed_iter {
+                break;
+            }
+            rounds += 1;
+            if rounds >= 64 {
+                return false;
+            }
+        }
+        let mut safe = in_safe[u];
+        if !safe {
+            continue;
+        }
+        // Pre-validate all uses in the destination block before rewriting.
+        let mut valid = true;
+        {
+            let bb = &mir.blocks[u];
+            for inst in &bb.insts {
+                let (uses, _) = super::regalloc::inst_uses_defs_raw(inst);
+                if uses.contains(&c.dst) && !safe {
+                    valid = false;
+                    break;
+                }
+                if defines(&inst.kind, c.src) {
+                    safe = false;
+                }
+            }
+            if valid {
+                let mut tu = Vec::new();
+                term_uses(&bb.term, &mut tu);
+                if tu.contains(&c.dst) && !safe {
+                    valid = false;
+                }
+            }
+        }
+        if !valid {
+            continue;
+        }
+        // Apply the rewrite in U.
+        {
+            let bb = &mut mir.blocks[u];
+            for inst in &mut bb.insts {
+                let (uses, _) = super::regalloc::inst_uses_defs_raw(inst);
+                if uses.contains(&c.dst) {
+                    let mut clone = inst.kind.clone();
+                    super::ir::map_use_regs_in_kind(&mut clone, 8, &mut |r| {
+                        if *r == c.dst {
+                            *r = c.src;
+                        }
+                    });
+                    inst.kind = clone;
+                }
+            }
+            let mut tu = Vec::new();
+            term_uses(&bb.term, &mut tu);
+            if tu.contains(&c.dst) {
+                replace_reg_in_term(&mut bb.term, c.dst, c.src);
+            }
+        }
+        removals.push((b, c.idx));
+        changed = true;
+    }
+    if !removals.is_empty() {
+        removals.sort_unstable_by(|a, b| b.cmp(a));
+        for (bid, idx) in removals {
+            if let Some(bb) = mir.blocks.get_mut(bid) {
+                if idx < bb.insts.len() {
+                    bb.insts.remove(idx);
+                }
+            }
+        }
     }
     changed
 }
