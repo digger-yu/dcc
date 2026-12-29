@@ -2135,6 +2135,9 @@ impl Preprocessor {
         }
         dirs.extend(self.include_paths.iter().cloned());
         dirs.extend(self.system_paths.iter().cloned());
+        // GCC 内建 include 路径必须在系统路径之前，确保 stdarg.h 等头文件
+        // 来自 GCC 工具链而非系统，这样 __gnuc_va_list 等内建类型才能被正确定义
+        dirs.extend(host_gcc_include_dirs().iter().cloned());
         for d in [
             "/usr/local/include",
             "/usr/include",
@@ -2143,7 +2146,6 @@ impl Preprocessor {
         ] {
             dirs.push(PathBuf::from(d));
         }
-        dirs.extend(host_gcc_include_dirs().iter().cloned());
         for d in [
             "/usr/include/linux",
             "/usr/include/asm",
@@ -2249,7 +2251,14 @@ impl Preprocessor {
                 return Some(p);
             }
         }
-        // 5. 标准系统路径 (含多架构支持)
+        // 5. GCC 内建 include 路径（必须在系统路径之前）
+        for dir in host_gcc_include_dirs() {
+            let p = dir.join(name);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        // 6. 标准系统路径 (含多架构支持)
         let system_dirs = [
             "/usr/local/include",
             "/usr/include",
