@@ -2,7 +2,7 @@ bar:
 sub $0x40008,%rsp
 lea (%rsp),%rdi
 lea 0x40010(%rsp),%rsi
-mov $0x40000,%rdx
+mov $0x40000,%edx
 call <bar>
 mov (%rsp),%ecx
 lea 0x0(%rip),%rax
@@ -712,7 +712,7 @@ cmp $0x50,%ecx
 jge <main>
 jmp <main>
 sub $0x8,%rsp
-mov $0x4,%rdi
+mov $0x4,%edi
 call <main>
 mov $0x0,%edx
 lea 0x0(%rip),%rcx

@@ -91,7 +91,7 @@ lea 0x4(%rbp),%r13
 cmp 0x0(%rbp),%eax
 je <main>
 jmp <main>
-mov $0x0,%rdi
+mov $0x0,%edi
 call <main>
 mov $0x0,%eax
 mov 0x8(%rsp),%r14

@@ -2558,7 +2558,7 @@ mov $0xbb,%eax
 or %eax,%ecx
 mov %ecx,0x3(%rdx)
 and $0xff,%ecx
-mov $0x3,%rdi
+mov $0x3,%edi
 call <main>
 call <main>
 cmp $0x36,%eax
@@ -2571,7 +2571,7 @@ mov $0x33,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x3f,%ecx
-mov $0xfb,%rdi
+mov $0xfb,%edi
 call <main>
 call <main>
 cmp $0x377,%eax
@@ -2585,7 +2585,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x33df,%rdi
+mov $0x33df,%edi
 call <main>
 call <main>
 cmp $0x2e0d,%eax
@@ -2599,7 +2599,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x18,%rdi
+mov $0x18,%edi
 call <main>
 call <main>
 cmp $0xd,%eax
@@ -2612,7 +2612,7 @@ mov $0x15,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x1f,%ecx
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 call <main>
 test %eax,%eax
@@ -2626,7 +2626,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x5,%ecx
 and $0x1,%ecx
-mov $0x407d7,%rdi
+mov $0x407d7,%edi
 call <main>
 call <main>
 cmp $0x20407d7,%eax
@@ -2640,7 +2640,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x3ffffff,%ecx
-mov $0x2c9,%rdi
+mov $0x2c9,%edi
 call <main>
 call <main>
 cmp $0x6b85,%eax
@@ -2653,7 +2653,7 @@ mov $0x68bc,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0xffff,%ecx
-mov $0x11,%rdi
+mov $0x11,%edi
 call <main>
 call <main>
 cmp $0xad,%eax
@@ -2666,7 +2666,7 @@ mov $0x9c,%eax
 or %eax,%ecx
 mov %ecx,0x2(%rdx)
 and $0xff,%ecx
-mov $0xc7,%rdi
+mov $0xc7,%edi
 call <main>
 call <main>
 cmp $0x82,%eax
@@ -2738,7 +2738,7 @@ and $0xffffff00,%eax
 or %esi,%eax
 mov %eax,0x3(%rdi)
 and $0xff,%eax
-mov $0x3,%rdi
+mov $0x3,%edi
 call <main>
 call <main>
 cmp $0x34,%eax
@@ -2751,7 +2751,7 @@ mov $0x33,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x3f,%ecx
-mov $0xfb,%rdi
+mov $0xfb,%edi
 call <main>
 call <main>
 cmp $0x27d,%eax
@@ -2765,7 +2765,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x33df,%rdi
+mov $0x33df,%edi
 call <main>
 call <main>
 cmp $0x7a2f,%eax
@@ -2779,7 +2779,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x18,%rdi
+mov $0x18,%edi
 call <main>
 call <main>
 cmp $0x16,%eax
@@ -2792,7 +2792,7 @@ mov $0x15,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x1f,%ecx
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 call <main>
 test %eax,%eax
@@ -2806,7 +2806,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x5,%ecx
 and $0x1,%ecx
-mov $0x407d7,%rdi
+mov $0x407d7,%edi
 call <main>
 call <main>
 cmp $0x2000001,%eax
@@ -2820,7 +2820,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x3ffffff,%ecx
-mov $0x2c9,%rdi
+mov $0x2c9,%edi
 call <main>
 call <main>
 cmp $0x68bd,%eax
@@ -2833,7 +2833,7 @@ mov $0x68bc,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0xffff,%ecx
-mov $0x11,%rdi
+mov $0x11,%edi
 call <main>
 call <main>
 cmp $0x9d,%eax
@@ -2846,7 +2846,7 @@ mov $0x9c,%eax
 or %eax,%ecx
 mov %ecx,0x2(%rdx)
 and $0xff,%ecx
-mov $0xc7,%rdi
+mov $0xc7,%edi
 call <main>
 call <main>
 cmp $0xbc,%eax
@@ -2918,7 +2918,7 @@ and $0xffffff00,%eax
 or %esi,%eax
 mov %eax,0x3(%rdi)
 and $0xff,%eax
-mov $0x3,%rdi
+mov $0x3,%edi
 call <main>
 call <main>
 cmp $0x34,%eax
@@ -2931,7 +2931,7 @@ mov $0x33,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x3f,%ecx
-mov $0xfb,%rdi
+mov $0xfb,%edi
 call <main>
 call <main>
 cmp $0x27d,%eax
@@ -2945,7 +2945,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x33df,%rdi
+mov $0x33df,%edi
 call <main>
 call <main>
 cmp $0x7a2f,%eax
@@ -2959,7 +2959,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x18,%rdi
+mov $0x18,%edi
 call <main>
 call <main>
 cmp $0x16,%eax
@@ -2972,7 +2972,7 @@ mov $0x15,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x1f,%ecx
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 call <main>
 test %eax,%eax
@@ -2986,7 +2986,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x5,%ecx
 and $0x1,%ecx
-mov $0x407d7,%rdi
+mov $0x407d7,%edi
 call <main>
 call <main>
 cmp $0x2000001,%eax
@@ -3000,7 +3000,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x3ffffff,%ecx
-mov $0x2c9,%rdi
+mov $0x2c9,%edi
 call <main>
 call <main>
 cmp $0x68bd,%eax
@@ -3013,7 +3013,7 @@ mov $0x68bc,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0xffff,%ecx
-mov $0x11,%rdi
+mov $0x11,%edi
 call <main>
 call <main>
 cmp $0x9d,%eax
@@ -3026,7 +3026,7 @@ mov $0x9c,%eax
 or %eax,%ecx
 mov %ecx,0x2(%rdx)
 and $0xff,%ecx
-mov $0xc7,%rdi
+mov $0xc7,%edi
 call <main>
 call <main>
 cmp $0xbc,%eax
@@ -3098,7 +3098,7 @@ and $0xffffff00,%eax
 or %esi,%eax
 mov %eax,0x3(%rdi)
 and $0xff,%eax
-mov $0x3,%rdi
+mov $0x3,%edi
 call <main>
 call <main>
 cmp $0x30,%eax
@@ -3111,7 +3111,7 @@ mov $0x33,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x3f,%ecx
-mov $0xfb,%rdi
+mov $0xfb,%edi
 call <main>
 call <main>
 cmp $0x181,%eax
@@ -3125,7 +3125,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x33df,%rdi
+mov $0x33df,%edi
 call <main>
 call <main>
 cmp $0x464f,%eax
@@ -3139,7 +3139,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x18,%rdi
+mov $0x18,%edi
 call <main>
 call <main>
 cmp $0x1d,%eax
@@ -3152,7 +3152,7 @@ mov $0x15,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x1f,%ecx
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 call <main>
 test %eax,%eax
@@ -3166,7 +3166,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x5,%ecx
 and $0x1,%ecx
-mov $0x407d7,%rdi
+mov $0x407d7,%edi
 call <main>
 call <main>
 cmp $0x1fbf829,%eax
@@ -3180,7 +3180,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x3ffffff,%ecx
-mov $0x2c9,%rdi
+mov $0x2c9,%edi
 call <main>
 call <main>
 cmp $0x65f3,%eax
@@ -3193,7 +3193,7 @@ mov $0x68bc,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0xffff,%ecx
-mov $0x11,%rdi
+mov $0x11,%edi
 call <main>
 call <main>
 cmp $0x8b,%eax
@@ -3206,7 +3206,7 @@ mov $0x9c,%eax
 or %eax,%ecx
 mov %ecx,0x2(%rdx)
 and $0xff,%ecx
-mov $0xc7,%rdi
+mov $0xc7,%edi
 call <main>
 call <main>
 cmp $0xf4,%eax
@@ -3278,7 +3278,7 @@ and $0xffffff00,%eax
 or %esi,%eax
 mov %eax,0x3(%rdi)
 and $0xff,%eax
-mov $0x3,%rdi
+mov $0x3,%edi
 call <main>
 call <main>
 cmp $0x32,%eax
@@ -3291,7 +3291,7 @@ mov $0x33,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x3f,%ecx
-mov $0xfb,%rdi
+mov $0xfb,%edi
 call <main>
 call <main>
 cmp $0x27b,%eax
@@ -3305,7 +3305,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x33df,%rdi
+mov $0x33df,%edi
 call <main>
 call <main>
 cmp $0x7a2d,%eax
@@ -3319,7 +3319,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x18,%rdi
+mov $0x18,%edi
 call <main>
 call <main>
 cmp $0x14,%eax
@@ -3332,7 +3332,7 @@ mov $0x15,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x1f,%ecx
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 call <main>
 test %eax,%eax
@@ -3346,7 +3346,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x5,%ecx
 and $0x1,%ecx
-mov $0x407d7,%rdi
+mov $0x407d7,%edi
 call <main>
 call <main>
 cmp $0x1ffffff,%eax
@@ -3360,7 +3360,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x3ffffff,%ecx
-mov $0x2c9,%rdi
+mov $0x2c9,%edi
 call <main>
 call <main>
 cmp $0x68bb,%eax
@@ -3373,7 +3373,7 @@ mov $0x68bc,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0xffff,%ecx
-mov $0x11,%rdi
+mov $0x11,%edi
 call <main>
 call <main>
 cmp $0x9b,%eax
@@ -3386,7 +3386,7 @@ mov $0x9c,%eax
 or %eax,%ecx
 mov %ecx,0x2(%rdx)
 and $0xff,%ecx
-mov $0xc7,%rdi
+mov $0xc7,%edi
 call <main>
 call <main>
 cmp $0xba,%eax
@@ -3458,7 +3458,7 @@ and $0xffffff00,%eax
 or %esi,%eax
 mov %eax,0x3(%rdi)
 and $0xff,%eax
-mov $0x3,%rdi
+mov $0x3,%edi
 call <main>
 call <main>
 cmp $0x32,%eax
@@ -3471,7 +3471,7 @@ mov $0x33,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x3f,%ecx
-mov $0xfb,%rdi
+mov $0xfb,%edi
 call <main>
 call <main>
 cmp $0x27b,%eax
@@ -3485,7 +3485,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x33df,%rdi
+mov $0x33df,%edi
 call <main>
 call <main>
 cmp $0x7a2d,%eax
@@ -3499,7 +3499,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x18,%rdi
+mov $0x18,%edi
 call <main>
 call <main>
 cmp $0x14,%eax
@@ -3512,7 +3512,7 @@ mov $0x15,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x1f,%ecx
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 call <main>
 test %eax,%eax
@@ -3526,7 +3526,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x5,%ecx
 and $0x1,%ecx
-mov $0x407d7,%rdi
+mov $0x407d7,%edi
 call <main>
 call <main>
 cmp $0x1ffffff,%eax
@@ -3540,7 +3540,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x3ffffff,%ecx
-mov $0x2c9,%rdi
+mov $0x2c9,%edi
 call <main>
 call <main>
 cmp $0x68bb,%eax
@@ -3553,7 +3553,7 @@ mov $0x68bc,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0xffff,%ecx
-mov $0x11,%rdi
+mov $0x11,%edi
 call <main>
 call <main>
 cmp $0x9b,%eax
@@ -3566,7 +3566,7 @@ mov $0x9c,%eax
 or %eax,%ecx
 mov %ecx,0x2(%rdx)
 and $0xff,%ecx
-mov $0xc7,%rdi
+mov $0xc7,%edi
 call <main>
 call <main>
 cmp $0xba,%eax
@@ -3638,7 +3638,7 @@ and $0xffffff00,%eax
 or %esi,%eax
 mov %eax,0x3(%rdi)
 and $0xff,%eax
-mov $0x3,%rdi
+mov $0x3,%edi
 call <main>
 call <main>
 cmp $0x3,%eax
@@ -3651,7 +3651,7 @@ mov $0x33,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x3f,%ecx
-mov $0xfb,%rdi
+mov $0xfb,%edi
 call <main>
 call <main>
 cmp $0x78,%eax
@@ -3665,7 +3665,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x33df,%rdi
+mov $0x33df,%edi
 call <main>
 call <main>
 cmp $0x320e,%eax
@@ -3679,7 +3679,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x18,%rdi
+mov $0x18,%edi
 call <main>
 call <main>
 cmp $0x10,%eax
@@ -3692,7 +3692,7 @@ mov $0x15,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x1f,%ecx
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 call <main>
 cmp $0x1,%eax
@@ -3706,7 +3706,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x5,%ecx
 and $0x1,%ecx
-mov $0x407d7,%rdi
+mov $0x407d7,%edi
 call <main>
 call <main>
 test %eax,%eax
@@ -3720,7 +3720,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x3ffffff,%ecx
-mov $0x2c9,%rdi
+mov $0x2c9,%edi
 call <main>
 call <main>
 cmp $0x88,%eax
@@ -3733,7 +3733,7 @@ mov $0x68bc,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0xffff,%ecx
-mov $0x11,%rdi
+mov $0x11,%edi
 call <main>
 call <main>
 cmp $0x10,%eax
@@ -3746,7 +3746,7 @@ mov $0x9c,%eax
 or %eax,%ecx
 mov %ecx,0x2(%rdx)
 and $0xff,%ecx
-mov $0xc7,%rdi
+mov $0xc7,%edi
 call <main>
 call <main>
 cmp $0x83,%eax
@@ -3818,7 +3818,7 @@ and $0xffffff00,%eax
 or %esi,%eax
 mov %eax,0x3(%rdi)
 and $0xff,%eax
-mov $0x3,%rdi
+mov $0x3,%edi
 call <main>
 call <main>
 cmp $0x33,%eax
@@ -3831,7 +3831,7 @@ mov $0x33,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x3f,%ecx
-mov $0xfb,%rdi
+mov $0xfb,%edi
 call <main>
 call <main>
 cmp $0x2ff,%eax
@@ -3845,7 +3845,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x33df,%rdi
+mov $0x33df,%edi
 call <main>
 call <main>
 cmp $0x7bff,%eax
@@ -3859,7 +3859,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x18,%rdi
+mov $0x18,%edi
 call <main>
 call <main>
 cmp $0x1d,%eax
@@ -3872,7 +3872,7 @@ mov $0x15,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x1f,%ecx
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 call <main>
 cmp $0x1,%eax
@@ -3886,7 +3886,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x5,%ecx
 and $0x1,%ecx
-mov $0x407d7,%rdi
+mov $0x407d7,%edi
 call <main>
 call <main>
 cmp $0x20407d7,%eax
@@ -3900,7 +3900,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x3ffffff,%ecx
-mov $0x2c9,%rdi
+mov $0x2c9,%edi
 call <main>
 call <main>
 cmp $0x6afd,%eax
@@ -3913,7 +3913,7 @@ mov $0x68bc,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0xffff,%ecx
-mov $0x11,%rdi
+mov $0x11,%edi
 call <main>
 call <main>
 cmp $0x9d,%eax
@@ -3926,7 +3926,7 @@ mov $0x9c,%eax
 or %eax,%ecx
 mov %ecx,0x2(%rdx)
 and $0xff,%ecx
-mov $0xc7,%rdi
+mov $0xc7,%edi
 call <main>
 call <main>
 cmp $0xff,%eax
@@ -3998,7 +3998,7 @@ and $0xffffff00,%eax
 or %esi,%eax
 mov %eax,0x3(%rdi)
 and $0xff,%eax
-mov $0x3,%rdi
+mov $0x3,%edi
 call <main>
 call <main>
 cmp $0x30,%eax
@@ -4011,7 +4011,7 @@ mov $0x33,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x3f,%ecx
-mov $0xfb,%rdi
+mov $0xfb,%edi
 call <main>
 call <main>
 cmp $0x287,%eax
@@ -4025,7 +4025,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x33df,%rdi
+mov $0x33df,%edi
 call <main>
 call <main>
 cmp $0x49f1,%eax
@@ -4039,7 +4039,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x18,%rdi
+mov $0x18,%edi
 call <main>
 call <main>
 cmp $0xd,%eax
@@ -4052,7 +4052,7 @@ mov $0x15,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x1f,%ecx
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 call <main>
 test %eax,%eax
@@ -4066,7 +4066,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x5,%ecx
 and $0x1,%ecx
-mov $0x407d7,%rdi
+mov $0x407d7,%edi
 call <main>
 call <main>
 cmp $0x20407d7,%eax
@@ -4080,7 +4080,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x3ffffff,%ecx
-mov $0x2c9,%rdi
+mov $0x2c9,%edi
 call <main>
 call <main>
 cmp $0x6a75,%eax
@@ -4093,7 +4093,7 @@ mov $0x68bc,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0xffff,%ecx
-mov $0x11,%rdi
+mov $0x11,%edi
 call <main>
 call <main>
 cmp $0x8d,%eax
@@ -4106,7 +4106,7 @@ mov $0x9c,%eax
 or %eax,%ecx
 mov %ecx,0x2(%rdx)
 and $0xff,%ecx
-mov $0xc7,%rdi
+mov $0xc7,%edi
 call <main>
 call <main>
 cmp $0x7c,%eax
@@ -4178,7 +4178,7 @@ and $0xffffff00,%eax
 or %esi,%eax
 mov %eax,0x3(%rdi)
 and $0xff,%eax
-mov $0x3,%rdi
+mov $0x3,%edi
 call <main>
 call <main>
 cmp $0x11,%eax
@@ -4191,7 +4191,7 @@ mov $0x33,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x3f,%ecx
-mov $0xfb,%rdi
+mov $0xfb,%edi
 call <main>
 call <main>
 cmp $0x2,%eax
@@ -4205,7 +4205,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x33df,%rdi
+mov $0x33df,%edi
 call <main>
 call <main>
 cmp $0x2,%eax
@@ -4219,7 +4219,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x18,%rdi
+mov $0x18,%edi
 call <main>
 call <main>
 test %eax,%eax
@@ -4232,7 +4232,7 @@ mov $0x15,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x1f,%ecx
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 call <main>
 cmp $0x1,%eax
@@ -4246,7 +4246,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x5,%ecx
 and $0x1,%ecx
-mov $0x407d7,%rdi
+mov $0x407d7,%edi
 call <main>
 call <main>
 cmp $0x7f,%eax
@@ -4260,7 +4260,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x3ffffff,%ecx
-mov $0x2c9,%rdi
+mov $0x2c9,%edi
 call <main>
 call <main>
 cmp $0x25,%eax
@@ -4273,7 +4273,7 @@ mov $0x68bc,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0xffff,%ecx
-mov $0x11,%rdi
+mov $0x11,%edi
 call <main>
 call <main>
 cmp $0x9,%eax
@@ -4286,7 +4286,7 @@ mov $0x9c,%eax
 or %eax,%ecx
 mov %ecx,0x2(%rdx)
 and $0xff,%ecx
-mov $0xc7,%rdi
+mov $0xc7,%edi
 call <main>
 call <main>
 test %eax,%eax
@@ -4358,7 +4358,7 @@ and $0xffffff00,%eax
 or %esi,%eax
 mov %eax,0x3(%rdi)
 and $0xff,%eax
-mov $0x3,%rdi
+mov $0x3,%edi
 call <main>
 call <main>
 test %eax,%eax
@@ -4371,7 +4371,7 @@ mov $0x33,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x3f,%ecx
-mov $0xfb,%rdi
+mov $0xfb,%edi
 call <main>
 call <main>
 cmp $0x86,%eax
@@ -4385,7 +4385,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x33df,%rdi
+mov $0x33df,%edi
 call <main>
 call <main>
 cmp $0x1270,%eax
@@ -4399,7 +4399,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x18,%rdi
+mov $0x18,%edi
 call <main>
 call <main>
 cmp $0x15,%eax
@@ -4412,7 +4412,7 @@ mov $0x15,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x1f,%ecx
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 call <main>
 test %eax,%eax
@@ -4426,7 +4426,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x5,%ecx
 and $0x1,%ecx
-mov $0x407d7,%rdi
+mov $0x407d7,%edi
 call <main>
 call <main>
 cmp $0x1c57,%eax
@@ -4440,7 +4440,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x3ffffff,%ecx
-mov $0x2c9,%rdi
+mov $0x2c9,%edi
 call <main>
 call <main>
 cmp $0x1af,%eax
@@ -4453,7 +4453,7 @@ mov $0x68bc,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0xffff,%ecx
-mov $0x11,%rdi
+mov $0x11,%edi
 call <main>
 call <main>
 cmp $0x3,%eax
@@ -4466,7 +4466,7 @@ mov $0x9c,%eax
 or %eax,%ecx
 mov %ecx,0x2(%rdx)
 and $0xff,%ecx
-mov $0xc7,%rdi
+mov $0xc7,%edi
 call <main>
 call <main>
 cmp $0xbb,%eax
@@ -4538,7 +4538,7 @@ and $0xffffff00,%eax
 or %esi,%eax
 mov %eax,0x3(%rdi)
 and $0xff,%eax
-mov $0x3,%rdi
+mov $0x3,%edi
 call <main>
 call <main>
 cmp $0x36,%eax
@@ -4551,7 +4551,7 @@ mov $0x33,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x3f,%ecx
-mov $0xfb,%rdi
+mov $0xfb,%edi
 call <main>
 call <main>
 cmp $0x27f,%eax
@@ -4565,7 +4565,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x33df,%rdi
+mov $0x33df,%edi
 call <main>
 call <main>
 cmp $0x7a31,%eax
@@ -4579,7 +4579,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x18,%rdi
+mov $0x18,%edi
 call <main>
 call <main>
 cmp $0x18,%eax
@@ -4592,7 +4592,7 @@ mov $0x15,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x1f,%ecx
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 call <main>
 test %eax,%eax
@@ -4606,7 +4606,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x5,%ecx
 and $0x1,%ecx
-mov $0x407d7,%rdi
+mov $0x407d7,%edi
 call <main>
 call <main>
 cmp $0x2000003,%eax
@@ -4620,7 +4620,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x3ffffff,%ecx
-mov $0x2c9,%rdi
+mov $0x2c9,%edi
 call <main>
 call <main>
 cmp $0x68bf,%eax
@@ -4633,7 +4633,7 @@ mov $0x68bc,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0xffff,%ecx
-mov $0x11,%rdi
+mov $0x11,%edi
 call <main>
 call <main>
 cmp $0x9f,%eax
@@ -4646,7 +4646,7 @@ mov $0x9c,%eax
 or %eax,%ecx
 mov %ecx,0x2(%rdx)
 and $0xff,%ecx
-mov $0xc7,%rdi
+mov $0xc7,%edi
 call <main>
 call <main>
 cmp $0xbe,%eax
@@ -4718,7 +4718,7 @@ and $0xffffff00,%eax
 or %esi,%eax
 mov %eax,0x3(%rdi)
 and $0xff,%eax
-mov $0x3,%rdi
+mov $0x3,%edi
 call <main>
 call <main>
 cmp $0x2c,%eax
@@ -4731,7 +4731,7 @@ mov $0x33,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x3f,%ecx
-mov $0xfb,%rdi
+mov $0xfb,%edi
 call <main>
 call <main>
 cmp $0x275,%eax
@@ -4745,7 +4745,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x33df,%rdi
+mov $0x33df,%edi
 call <main>
 call <main>
 cmp $0x7a27,%eax
@@ -4759,7 +4759,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x18,%rdi
+mov $0x18,%edi
 call <main>
 call <main>
 cmp $0xe,%eax
@@ -4772,7 +4772,7 @@ mov $0x15,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x1f,%ecx
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 call <main>
 test %eax,%eax
@@ -4786,7 +4786,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x5,%ecx
 and $0x1,%ecx
-mov $0x407d7,%rdi
+mov $0x407d7,%edi
 call <main>
 call <main>
 cmp $0x1fffff9,%eax
@@ -4800,7 +4800,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x3ffffff,%ecx
-mov $0x2c9,%rdi
+mov $0x2c9,%edi
 call <main>
 call <main>
 cmp $0x68b5,%eax
@@ -4813,7 +4813,7 @@ mov $0x68bc,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0xffff,%ecx
-mov $0x11,%rdi
+mov $0x11,%edi
 call <main>
 call <main>
 cmp $0x95,%eax
@@ -4826,7 +4826,7 @@ mov $0x9c,%eax
 or %eax,%ecx
 mov %ecx,0x2(%rdx)
 and $0xff,%ecx
-mov $0xc7,%rdi
+mov $0xc7,%edi
 call <main>
 call <main>
 cmp $0xb4,%eax
@@ -4898,7 +4898,7 @@ and $0xffffff00,%eax
 or %esi,%eax
 mov %eax,0x3(%rdi)
 and $0xff,%eax
-mov $0x3,%rdi
+mov $0x3,%edi
 call <main>
 call <main>
 cmp $0x11,%eax
@@ -4911,7 +4911,7 @@ mov $0x33,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x3f,%ecx
-mov $0xfb,%rdi
+mov $0xfb,%edi
 call <main>
 call <main>
 cmp $0x14,%eax
@@ -4925,7 +4925,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x33df,%rdi
+mov $0x33df,%edi
 call <main>
 call <main>
 cmp $0x4,%eax
@@ -4939,7 +4939,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x18,%rdi
+mov $0x18,%edi
 call <main>
 call <main>
 cmp $0x15,%eax
@@ -4952,7 +4952,7 @@ mov $0x15,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x1f,%ecx
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 call <main>
 cmp $0x1,%eax
@@ -4966,7 +4966,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x5,%ecx
 and $0x1,%ecx
-mov $0x407d7,%rdi
+mov $0x407d7,%edi
 call <main>
 call <main>
 test %eax,%eax
@@ -4980,7 +4980,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x3ffffff,%ecx
-mov $0x2c9,%rdi
+mov $0x2c9,%edi
 call <main>
 call <main>
 cmp $0x14,%eax
@@ -4993,7 +4993,7 @@ mov $0x68bc,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0xffff,%ecx
-mov $0x11,%rdi
+mov $0x11,%edi
 call <main>
 call <main>
 cmp $0x14,%eax
@@ -5006,7 +5006,7 @@ mov $0x9c,%eax
 or %eax,%ecx
 mov %ecx,0x2(%rdx)
 and $0xff,%ecx
-mov $0xc7,%rdi
+mov $0xc7,%edi
 call <main>
 call <main>
 cmp $0x11,%eax
@@ -5078,7 +5078,7 @@ and $0xffffff00,%eax
 or %esi,%eax
 mov %eax,0x3(%rdi)
 and $0xff,%eax
-mov $0x3,%rdi
+mov $0x3,%edi
 call <main>
 call <main>
 cmp $0x33,%eax
@@ -5091,7 +5091,7 @@ mov $0x33,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x3f,%ecx
-mov $0xfb,%rdi
+mov $0xfb,%edi
 call <main>
 call <main>
 cmp $0x27f,%eax
@@ -5105,7 +5105,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x33df,%rdi
+mov $0x33df,%edi
 call <main>
 call <main>
 cmp $0x7a3f,%eax
@@ -5119,7 +5119,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x18,%rdi
+mov $0x18,%edi
 call <main>
 call <main>
 cmp $0x17,%eax
@@ -5132,7 +5132,7 @@ mov $0x15,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x1f,%ecx
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 call <main>
 cmp $0x1,%eax
@@ -5146,7 +5146,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x5,%ecx
 and $0x1,%ecx
-mov $0x407d7,%rdi
+mov $0x407d7,%edi
 call <main>
 call <main>
 cmp $0x2000013,%eax
@@ -5160,7 +5160,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x3ffffff,%ecx
-mov $0x2c9,%rdi
+mov $0x2c9,%edi
 call <main>
 call <main>
 cmp $0x68bf,%eax
@@ -5173,7 +5173,7 @@ mov $0x68bc,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0xffff,%ecx
-mov $0x11,%rdi
+mov $0x11,%edi
 call <main>
 call <main>
 cmp $0x9f,%eax
@@ -5186,7 +5186,7 @@ mov $0x9c,%eax
 or %eax,%ecx
 mov %ecx,0x2(%rdx)
 and $0xff,%ecx
-mov $0xc7,%rdi
+mov $0xc7,%edi
 call <main>
 call <main>
 cmp $0xbb,%eax
@@ -5258,7 +5258,7 @@ and $0xffffff00,%eax
 or %esi,%eax
 mov %eax,0x3(%rdi)
 and $0xff,%eax
-mov $0x3,%rdi
+mov $0x3,%edi
 call <main>
 call <main>
 cmp $0x16,%eax
@@ -5271,7 +5271,7 @@ mov $0x33,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x3f,%ecx
-mov $0xfb,%rdi
+mov $0xfb,%edi
 call <main>
 call <main>
 cmp $0x259,%eax
@@ -5285,7 +5285,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x33df,%rdi
+mov $0x33df,%edi
 call <main>
 call <main>
 cmp $0x7a0b,%eax
@@ -5299,7 +5299,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x18,%rdi
+mov $0x18,%edi
 call <main>
 call <main>
 cmp $0x10,%eax
@@ -5312,7 +5312,7 @@ mov $0x15,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x1f,%ecx
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 call <main>
 test %eax,%eax
@@ -5326,7 +5326,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x5,%ecx
 and $0x1,%ecx
-mov $0x407d7,%rdi
+mov $0x407d7,%edi
 call <main>
 call <main>
 cmp $0x2000025,%eax
@@ -5340,7 +5340,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x3ffffff,%ecx
-mov $0x2c9,%rdi
+mov $0x2c9,%edi
 call <main>
 call <main>
 cmp $0x6899,%eax
@@ -5353,7 +5353,7 @@ mov $0x68bc,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0xffff,%ecx
-mov $0x11,%rdi
+mov $0x11,%edi
 call <main>
 call <main>
 cmp $0xb9,%eax
@@ -5366,7 +5366,7 @@ mov $0x9c,%eax
 or %eax,%ecx
 mov %ecx,0x2(%rdx)
 and $0xff,%ecx
-mov $0xc7,%rdi
+mov $0xc7,%edi
 call <main>
 call <main>
 cmp $0x9e,%eax
@@ -5438,7 +5438,7 @@ and $0xffffff00,%eax
 or %esi,%eax
 mov %eax,0x3(%rdi)
 and $0xff,%eax
-mov $0x3,%rdi
+mov $0x3,%edi
 call <main>
 call <main>
 cmp $0x3,%eax
@@ -5451,7 +5451,7 @@ mov $0x33,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x3f,%ecx
-mov $0xfb,%rdi
+mov $0xfb,%edi
 call <main>
 call <main>
 cmp $0x25,%eax
@@ -5465,7 +5465,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x33df,%rdi
+mov $0x33df,%edi
 call <main>
 call <main>
 cmp $0x72f,%eax
@@ -5479,7 +5479,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x18,%rdi
+mov $0x18,%edi
 call <main>
 call <main>
 cmp $0x1,%eax
@@ -5492,7 +5492,7 @@ mov $0x15,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x1f,%ecx
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 call <main>
 test %eax,%eax
@@ -5506,7 +5506,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x5,%ecx
 and $0x1,%ecx
-mov $0x407d7,%rdi
+mov $0x407d7,%edi
 call <main>
 call <main>
 cmp $0x1e1e1e,%eax
@@ -5520,7 +5520,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x3ffffff,%ecx
-mov $0x2c9,%rdi
+mov $0x2c9,%edi
 call <main>
 call <main>
 cmp $0x629,%eax
@@ -5533,7 +5533,7 @@ mov $0x68bc,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0xffff,%ecx
-mov $0x11,%rdi
+mov $0x11,%edi
 call <main>
 call <main>
 cmp $0x9,%eax
@@ -5546,7 +5546,7 @@ mov $0x9c,%eax
 or %eax,%ecx
 mov %ecx,0x2(%rdx)
 and $0xff,%ecx
-mov $0xc7,%rdi
+mov $0xc7,%edi
 call <main>
 call <main>
 cmp $0xb,%eax
@@ -5618,7 +5618,7 @@ and $0xffffff00,%eax
 or %esi,%eax
 mov %eax,0x3(%rdi)
 and $0xff,%eax
-mov $0x3,%rdi
+mov $0x3,%edi
 call <main>
 call <main>
 cmp $0xd,%eax
@@ -5631,7 +5631,7 @@ mov $0x33,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x3f,%ecx
-mov $0xfb,%rdi
+mov $0xfb,%edi
 call <main>
 call <main>
 cmp $0x9,%eax
@@ -5645,7 +5645,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x33df,%rdi
+mov $0x33df,%edi
 call <main>
 call <main>
 cmp $0x4,%eax
@@ -5659,7 +5659,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x7ff,%ecx
-mov $0x18,%rdi
+mov $0x18,%edi
 call <main>
 call <main>
 cmp $0x2,%eax
@@ -5672,7 +5672,7 @@ mov $0x15,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0x1f,%ecx
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 call <main>
 cmp $0x1,%eax
@@ -5686,7 +5686,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x5,%ecx
 and $0x1,%ecx
-mov $0x407d7,%rdi
+mov $0x407d7,%edi
 call <main>
 call <main>
 cmp $0xe,%eax
@@ -5700,7 +5700,7 @@ or %eax,%ecx
 mov %ecx,(%rdx)
 shr $0x6,%ecx
 and $0x3ffffff,%ecx
-mov $0x2c9,%rdi
+mov $0x2c9,%edi
 call <main>
 call <main>
 cmp $0x3,%eax
@@ -5713,7 +5713,7 @@ mov $0x68bc,%eax
 or %eax,%ecx
 mov %ecx,(%rdx)
 and $0xffff,%ecx
-mov $0x11,%rdi
+mov $0x11,%edi
 call <main>
 call <main>
 cmp $0x4,%eax
@@ -5726,7 +5726,7 @@ mov $0x9c,%eax
 or %eax,%ecx
 mov %ecx,0x2(%rdx)
 and $0xff,%ecx
-mov $0xc7,%rdi
+mov $0xc7,%edi
 call <main>
 call <main>
 cmp $0x10,%eax

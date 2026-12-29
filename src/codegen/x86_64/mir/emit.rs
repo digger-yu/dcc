@@ -8,7 +8,7 @@
 use crate::ast::{BlockItem, Decl, Expr, FuncDecl, Program, Stmt, Type};
 use crate::codegen::x86_64::codegen::{AbiClass, DebugVarLoc, JumpKind};
 use crate::codegen::x86_64::eh_tables::FuncCfi;
-use crate::codegen::x86_64::insn::Insn;
+use crate::codegen::x86_64::insn::{imm32_short_mov_on, Insn};
 use crate::codegen::x86_64::opcode::{MemOperand as OpcodeMemOperand, X86_64Opcode, X87Op};
 use crate::codegen::x86_64::Codegen;
 use crate::location::{Location, RegBank, RegId};
@@ -107,6 +107,14 @@ fn push_modrm_mem(out: &mut Vec<u8>, reg_field: u8, base: u8, index: Option<(u8,
 
 fn emit_mov_imm(cg: &mut Codegen, dst: u8, imm: i64, width: u8) {
     let mut out = Vec::new();
+    // 64 位臂的选形与 legacy 同一真源（`Insn::mov_reg_imm_compact` /
+    // `imm32_short_mov_on`）：非负 imm32 走 5/6 字节零扩展短形 `B8+r id`
+    // （高 32 位清零，对 imm >= 0 是保值变换），负 imm32 走 7 字节符号扩展形，
+    // 超出 i32 只能 movabs。MIR 此前绕过该判据恒发 7 字节形，正是体量档
+    // 「分阶段缺口」的形状：legacy 两臂能省 2 字节/站点，MIR 臂省不下来。
+    // 旋钮 `DCC_IMM32_SHORT_MOV=0` 退回一律 7 字节（量尺用；该旋钮本身在
+    // `legacy_knob_set` 名单里，设了就整 TU 走 legacy，MIR 臂里它恒为开）。
+    let mut gas: Option<String> = None;
     match width {
         1 => {
             let force = dst >= 4;
@@ -126,7 +134,18 @@ fn emit_mov_imm(cg: &mut Codegen, dst: u8, imm: i64, width: u8) {
             out.extend_from_slice(&(imm as u32).to_le_bytes());
         },
         _ => {
-            if imm >= i32::MIN as i64 && imm <= i32::MAX as i64 {
+            if imm >= 0 && imm <= i32::MAX as i64 && imm32_short_mov_on() {
+                if dst >= 8 {
+                    out.push(0x41); // REX.B
+                }
+                out.push(0xB8 + (dst & 7));
+                out.extend_from_slice(&(imm as i32).to_le_bytes());
+                gas = Some(format!(
+                    "mov ${}, {}",
+                    imm,
+                    crate::codegen::x86_64::emit::gas::REG32[(dst & 15) as usize]
+                ));
+            } else if imm >= i32::MIN as i64 && imm <= i32::MAX as i64 {
                 push_rex(&mut out, true, 0, 0, dst, false);
                 out.push(0xC7);
                 out.push(modrm_reg(0, dst));
@@ -138,7 +157,12 @@ fn emit_mov_imm(cg: &mut Codegen, dst: u8, imm: i64, width: u8) {
             }
         },
     }
-    emit(cg, &out);
+    match gas {
+        Some(g) => {
+            cg.emit_insn(&Insn::raw_with_gas(&out, &g));
+        },
+        None => emit(cg, &out),
+    }
 }
 
 fn gp_of(r: Reg) -> Option<u8> {

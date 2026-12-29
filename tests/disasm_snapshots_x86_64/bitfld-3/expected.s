@@ -191,7 +191,7 @@ mov $0x1,%eax
 test %eax,%eax
 je <main>
 call <main>
-mov $0x0,%rdi
+mov $0x0,%edi
 mov (%rsp),%rbp
 mov 0x8(%rsp),%rbx
 add $0x18,%rsp

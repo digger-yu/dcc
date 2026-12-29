@@ -13,13 +13,13 @@ addl $0x1,(%rax)
 ret
 main:
 sub $0x8,%rsp
-mov $0x0,%rdi
+mov $0x0,%edi
 call <main>
 lea 0x0(%rip),%rax
 cmpl $0x3,(%rax)
 je <main>
 call <main>
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 lea 0x0(%rip),%rax
 cmpl $0x4,(%rax)

@@ -43,10 +43,10 @@ ret
 main:
 sub $0x158,%rsp
 mov %rbx,0x148(%rsp)
-mov $0x0,%rdx
+mov $0x0,%edx
 mov %rdx,0x120(%rsp)
 mov %rdx,0x128(%rsp)
-mov $0x5,%rax
+mov $0x5,%eax
 mov %rax,0x120(%rsp)
 mov %rdx,0x128(%rsp)
 lea 0x130(%rsp),%rdi
@@ -64,7 +64,7 @@ movzbl %al,%eax
 test %eax,%eax
 je <main>
 call <main>
-mov $0x0,%rdx
+mov $0x0,%edx
 mov %rdx,0x110(%rsp)
 mov %rdx,0x118(%rsp)
 movabs $0x500000005,%rax
@@ -85,7 +85,7 @@ movzbl %al,%eax
 test %eax,%eax
 je <main>
 call <main>
-mov $0x0,%rcx
+mov $0x0,%ecx
 mov %rcx,0x100(%rsp)
 mov %rcx,0x108(%rsp)
 mov %rcx,0x100(%rsp)

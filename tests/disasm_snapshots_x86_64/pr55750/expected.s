@@ -56,9 +56,9 @@ shr $0x1,%ecx
 and $0x7f,%ecx
 shl $0x19,%ecx
 sar $0x19,%ecx
-mov $0x0,%rdi
+mov $0x0,%edi
 call <main>
-mov $0x1,%rdi
+mov $0x1,%edi
 call <main>
 lea 0x0(%rip),%rdx
 mov (%rdx),%eax
