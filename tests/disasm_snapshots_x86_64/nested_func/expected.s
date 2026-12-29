@@ -41,10 +41,10 @@ sub $0x40,%rsp
 mov %r10,-0x40(%r13)
 mov %rdi,-0x10(%r13)
 mov %r10,%r11
-mov -0x10(%r11),%eax
+mov -0x10(%r10),%eax
 add -0x10(%r13,%riz,1),%eax
 mov %r10,%r11
-mov -0x8(%r11),%r8d
+mov -0x8(%r10),%r8d
 add %r8d,%eax
 add $0x40,%rsp
 pop %r13

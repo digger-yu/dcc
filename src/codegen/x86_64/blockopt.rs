@@ -1223,8 +1223,8 @@ pub(crate) const R_LOADSLOT: u16 = 1 << 13;
 /// （`hit_capacity=0`，在 `lvm.o` 上打开后产出逐字节相同的对象），`R_TYPED` 买 0 条。
 ///
 /// 旧的「`DCC_BLOCKOPT=0..3` 逐字不变」不变量**故意不再成立**（它成立在一批
-/// 永不生效的代码上）；`0..2` 三档依旧逐字不变，判据见
-/// `rules_for_maps_levels_without_drift`。
+/// 永不生效的代码上）；档 1 依旧逐字不变，档 2 起按 SQL 热循环调优翻入
+/// `R_CPYBASE`，判据见 `rules_for_maps_levels_without_drift`。
 ///
 /// 默认档位图里的 `R_IMMSEXT` 在内，根据是两负载的配对测量：
 /// SQLite `median(r)=0.9482`、95%CI=[0.9334,0.9588]、**25/25 同向** ⇒ 保留；
@@ -1254,8 +1254,8 @@ pub(crate) fn rules_for(level: u8) -> u16 {
     match level {
         0 => 0,
         1 => R_SEXT,
-        2 => R_SEXT | R_COPY,
-        _ => R_SEXT | R_COPY | R_SLOT | R_RAW | R_ZBITS | R_IMMSEXT | R_LOADSLOT,
+        2 => R_SEXT | R_COPY | R_CPYBASE,
+        _ => R_SEXT | R_COPY | R_CPYBASE | R_SLOT | R_RAW | R_ZBITS | R_IMMSEXT | R_LOADSLOT,
     }
 }
 
@@ -3577,18 +3577,22 @@ mod tests {
     fn rules_for_maps_levels_without_drift() {
         assert_eq!(rules_for(0), 0);
         assert_eq!(rules_for(1), R_SEXT);
-        assert_eq!(rules_for(2), R_SEXT | R_COPY);
+        // 档 2 在 SQL 热循环调优中翻入 `R_CPYBASE`（基址副本改写）；档 1 依旧
+        // 逐字不变，那是「单条规则能单独关」的归因基础。
+        assert_eq!(rules_for(2), R_SEXT | R_COPY | R_CPYBASE);
         // 档 3 是默认档，已翻入 `R_RAW` 与 `R_ZBITS`（理由与实测读数写在函数
-        // 注释里）。0..2 三档继续逐字不变，那是「单条规则能单独关」的归因基础。
+        // 注释里）；`R_CPYBASE` 随档 2 的调优决定一并进入。
         assert_eq!(
             rules_for(3),
-            R_SEXT | R_COPY | R_SLOT | R_RAW | R_ZBITS | R_IMMSEXT | R_LOADSLOT
+            R_SEXT | R_COPY | R_CPYBASE | R_SLOT | R_RAW | R_ZBITS | R_IMMSEXT | R_LOADSLOT
         );
         // `level()` 把 >3 夹到 3，位图也必须落在同一处。
         assert_eq!(rules_for(4), rules_for(3));
         assert_eq!(rules_for(255), rules_for(3));
-        // 三条实测买 0 条的臂必须仍在默认位图之外：「翻默认」只能翻有读数的。
-        let not_flipped = R_DEADW | R_CPY32 | R_CPYBASE | R_CALLSLOT | R_TYPED | R_LRU;
+        // 实测买 0 条的臂必须仍在默认位图之外：「翻默认」只能翻有读数的。
+        // `R_CPYBASE` 已按 -O2/-O3 调优决定移出本名单（进入默认档）；其余
+        // 未实证臂维持在外。
+        let not_flipped = R_DEADW | R_CPY32 | R_CALLSLOT | R_TYPED | R_LRU;
         assert_eq!(rules_for(3) & not_flipped, 0, "未实证的臂不得顺带打开");
         // 新补的那批事实（`R_IMMSEXT`）已过了两负载的配对测量才进默认档：
         // SQLite median 0.9482 / CI 上界 0.9588 / 25⁄25 同向（保留），Lua median 0.9847 /
