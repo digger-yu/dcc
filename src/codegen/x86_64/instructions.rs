@@ -3249,6 +3249,10 @@ impl Codegen {
     ///
     /// 与 `_at` 同一条宽度/扩展规则（4 字节有符号在非 `DCC_INT32` 下是 `movsxd`），
     /// 只多一个 ModRM disp —— 这是「基址留在原号、不搬进 `%rax`」的那条路要的形态。
+    ///
+    /// **帧槽 CSE**：如果同一帧槽偏移在本函数里已被装载过，这里优先复用已有寄存器，
+    /// 避免重复 `mov disp(%r13), %reg` / `movsxd disp(%r13), %reg`。缓冲在函数起始被清零，
+    /// 保证跨函数不泄漏。
     pub fn emit_load_mem_typed_at_disp(
         &mut self,
         size: usize,
@@ -3258,12 +3262,38 @@ impl Codegen {
         dst: u8,
     ) -> bool {
         use crate::codegen::shared::asm_operand::Width;
+
+        // --- 帧槽 CSE 开始：当 base == 13（%r13）且有符号整负载，检查缓冲 ---
+        if base == 13 && matches!(size, 4 | 8) && !matches!(ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
+            if let Some(&cached_dst) = self.frame_slot_cache.get(&disp) {
+                if cached_dst == dst {
+                    // 缓存命中且寄存器相同，直接复用，不发指令
+                    return true;
+                }
+                // 寄存器不同，发一条 `mov dst, cached_dst` 复制值
+                self.emit_insn(&Insn::mov_rm_mem(
+                    true,
+                    Width::B64,
+                    dst,
+                    cached_dst,
+                    0,
+                ));
+                // 更新缓存：记录目标寄存器为本偏移的新缓存
+                self.frame_slot_cache.insert(disp, dst);
+                // 复制完成后直接返回，不再发原负载指令
+                return true;
+            }
+        }
+        // --- 帧槽 CSE 结束 ---
+
         if matches!(ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
             return false;
         }
         match size {
             8 => {
                 self.emit_insn(&Insn::mov_rm_mem(true, Width::B64, dst, base, disp));
+                // 8字节有符号负载后，记入帧槽缓存（偏移 -> 目标寄存器），供下次复用
+                self.frame_slot_cache.insert(disp, dst);
             },
             4 => {
                 if Self::is_signed_int(ty) && !crate::codegen::x86_64::emit::expr::int32_model() {
@@ -3278,6 +3308,8 @@ impl Codegen {
                 } else {
                     self.emit_insn(&Insn::mov_rm_mem(true, Width::B32, dst, base, disp));
                 }
+                // 32字节在 32位模型下也不走 sign-ext，但为保险也记录缓存
+                self.frame_slot_cache.insert(disp, dst);
             },
             2 => {
                 self.emit_insn(&Insn::mov_ext_mem(
@@ -3288,6 +3320,7 @@ impl Codegen {
                     base,
                     disp,
                 ));
+                self.frame_slot_cache.insert(disp, dst);
             },
             1 => {
                 self.emit_insn(&Insn::mov_ext_mem(
@@ -3298,6 +3331,7 @@ impl Codegen {
                     base,
                     disp,
                 ));
+                self.frame_slot_cache.insert(disp, dst);
             },
             _ => return false,
         }

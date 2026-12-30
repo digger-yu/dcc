@@ -154,6 +154,10 @@ pub struct Codegen {
     /// 本函数里嵌套最深的位域 RMW 链层数（BF RMW 带的尺寸输入，单源于
     /// `abi::layout::bf_rmw_band_reserve`）。与 `max_vec_bytes` 同一趟规划写下。
     pub bf_rmw_max_depth: usize,
+    /// 帧槽 CSE 缓存：在基本块内，从同一帧槽装载后的后续装载直接复用寄存器，
+    /// 避免重复 `mov disp(%r13), %reg`。键是帧槽偏移，值是已缓存的寄存器号。
+    /// 该缓冲在 `emit` 入口处被清零，保证跨块不泄漏。
+    pub frame_slot_cache: HashMap<i32, u8>,
     /// `__builtin_shuffle` / `__builtin_shufflevector` 的**站点嵌套层号**（0 起）。
     /// 内层站点在外层实参物化期间跑，两边的拼接镜像/掩码/结果必须各用自己的
     /// 槽；层号乘上每站槽数从向量带尾部往下定位（实参表达式自己的 binop 嵌套从带
@@ -1416,6 +1420,7 @@ impl Codegen {
             needs_cx_band: false,
             max_cx_bytes: 0,
             bf_rmw_max_depth: 0,
+            frame_slot_cache: HashMap::new(),
             vec_perm_level: 0,
             late_slot_used: 0,
             late_var_cursor: 0,

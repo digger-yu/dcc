@@ -1392,9 +1392,6 @@ impl MirInstKind {
                 | CmpSetMem { .. }
                 | CmovCmp { .. }
                 | OverflowOp { .. }
-                | Alu { .. }
-                | AluMem { .. }
-                | MemAlu { .. }
                 | Imul { .. }
                 | Unary { .. }
                 | Shift { .. }

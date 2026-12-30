@@ -809,6 +809,8 @@ impl Codegen {
         self.func_canary =
             self.target.stack_protector && self.func_canary_needed(f, func_facts.as_ref());
         self.var_map.clear();
+        self.frame_slot_cache.clear();
+        // 槽 CSE 缓冲在函数开始时清零，避免跨函数泄漏
         // 段地址槽登记表是逐函数状态：不清就会把上一个函数的 `t = &gv` 广播到
         // 下一个函数的同名槽位（误发前缀 = 访存到错误的段）。
         self.local_addr_seg.clear();
