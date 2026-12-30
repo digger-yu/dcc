@@ -52,15 +52,17 @@ pub fn run_with_target(
             }
             if let Some(body) = &mut f.body {
                 // Profile-guided: hot 函数在 -O2 即可展开（`DCC_PGO=0` 回退），
-                // O3 仍对全函数展开；cold 函数收紧到 2 次以控制体积。
-                let pgo_hot = pgo_hot_enabled() && level >= 2 && f.is_hot;
-                if level >= 3 || pgo_hot {
+                // O1 也对热函数展开；O3 仍对全函数展开；cold 函数收紧到 2 次以控制体积。
+                let pgo_hot = pgo_hot_enabled() && level >= 1 && f.is_hot;
+                if level >= 1 || pgo_hot {
                     let max_trip: usize = if f.is_hot {
-                        16
+                        if level >= 3 { 16 } else { 4 }
                     } else if pgo_hot_enabled() && f.is_cold {
                         2
-                    } else {
+                    } else if level >= 3 {
                         4
+                    } else {
+                        2
                     };
                     unroll_block(body, max_trip);
                 }
