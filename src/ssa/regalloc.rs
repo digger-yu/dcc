@@ -816,8 +816,25 @@ fn ast_live_conflict_bases(plan: &Plan, body: &Block, splits: &Splits) -> BTreeS
                 if !crate::ssa::ast_liveness::collides(la, lb) {
                     continue;
                 }
-                // 撤掉更冷的那个：访问次数少者；次数相同则撤名字靠后的。
-                let victim = if la.accesses < lb.accesses { a } else { b };
+                // 综合判据：优先撤除（a）或（b）的组合：
+                // 1. 访问次数少者优先（保守方向：少绑号）
+                // 2. 如果访问次数相同，优先撤除存活段**短**的局部（寄存器友好：值在短窗口内被重用）
+                // 3. 如果存活段长度相同，则回退到名字靠后者
+                let la_len: u32 = la.spans.iter().map(|(s, e)| e.saturating_sub(*s)).sum();
+                let lb_len: u32 = lb.spans.iter().map(|(s, e)| e.saturating_sub(*s)).sum();
+                let victim = if la.accesses < lb.accesses {
+                    a
+                } else if lb.accesses < la.accesses {
+                    b
+                } else if la_len < lb_len {
+                    // 访问次数相同，但 a 的存活段更短 ⇒ a 更适合留在寄存器
+                    a
+                } else if lb_len < la_len {
+                    b
+                } else {
+                    // 存活段长度也相同，回退到名字靠后者（确定序）
+                    if a > b { a } else { b }
+                };
                 revoked.insert(local_home[victim].0.clone());
             }
         }

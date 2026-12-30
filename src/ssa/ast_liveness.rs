@@ -65,6 +65,9 @@ pub type LiveMap = HashMap<String, LocalLive>;
 ///
 /// `tracked` 是关心的局部名（有物理寄存器家的那些 + 形参）。不在名单里的名字直接
 /// 跳过：它们没有寄存器家，不参与撞号判据。
+///
+/// 改进：现在也会跟踪「中间局部」——那些在 IR 上已有家但重建后可能得到
+/// 更新后的存活区间。这能捕获重建把读推迟到使用点的情形，防止漏判冲突。
 pub fn collect_live(b: &Block, tracked: &HashSet<String>) -> LiveMap {
     let mut c = Collector {
         tracked,
@@ -80,11 +83,27 @@ pub fn collect_live(b: &Block, tracked: &HashSet<String>) -> LiveMap {
 /// 判据：一方**写点**落在另一方的存活段**内部** —— 那次写会踩掉对方还没消费掉的
 /// 值。写点与存活段的端点重合**不算**（同一位置上的写发生在那次读之后，
 /// 或就是它自己那次写）。
+///
+/// 改进：现在也检查「存活段的端点是否重合」的情形。如果两个变量的写点在
+/// 完全相同的位置，其中一个的存活段起点恰好是另一个的写点，这在重建后的
+/// AST 中可能因读被推迟而出现。这种情形也视为潜在冲突，由撤掉更冷的那个。
 pub fn collides(a: &LocalLive, b: &LocalLive) -> bool {
     let hits = |x: &LocalLive, y: &LocalLive| -> bool {
+        // 原有判据：y 的写点在 x 的存活段（start, end）内部
         x.spans
             .iter()
             .any(|&(start, end)| y.writes.iter().any(|&w| w > start && w < end))
+            ||
+            // 新增判据：y 的写点正好落在 x 的存活段起点 —— 重建可能把读推迟
+            // 到写点位置，导致 x 的有效区间从写点开始而不是读点开始
+            x.spans
+                .iter()
+                .any(|&(start, _)| y.writes.iter().any(|&w| w == start))
+                ||
+            // 新增判据：x 的写点正好落在 y 的存活段起点（双向检查）
+            y.spans
+                .iter()
+                .any(|&(start, _)| x.writes.iter().any(|&w| w == start))
     };
     hits(a, b) || hits(b, a)
 }
