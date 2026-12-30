@@ -482,6 +482,26 @@ fn s32_div_magic_abs(abs_d: u32) -> Option<(u32, u32)> {
     None
 }
 
+/// 64-bit signed constant-division magic (absolute value).
+/// 返回 (magic, shift) 使得 |q| = (|x| * magic) >> shift。
+fn s64_div_magic_abs(abs_d: u64) -> Option<(u64, u32)> {
+    if abs_d < 2 {
+        return None;
+    }
+    let xmax = 1u128 << 63;
+    for s in 0u64..32 {
+        let p = 1u128 << (64 + s);
+        let m = p.div_ceil(abs_d as u128);
+        if m < (1u128 << 64) {
+            let e = m * abs_d as u128 - p;
+            if e * xmax < p {
+                return Some((m as u64, (32 + s) as u32));
+            }
+        }
+    }
+    None
+}
+
 struct Lowerer<'a> {
     mir: MirFunction,
     f: &'a FuncDecl,

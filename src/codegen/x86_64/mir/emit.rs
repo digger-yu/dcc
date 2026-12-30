@@ -4596,7 +4596,15 @@ pub(crate) fn try_emit_function(
         ($stage:expr) => {{
             let budget_us = mir_budget_us();
             if budget_us > 0 && t_start.elapsed().as_micros() as u64 > budget_us {
-                mir_bail!(concat!("budget-", $stage));
+                // P0-4: Budget exceeded is a compile-time diagnostic only,
+                // not a codepath switch to legacy.  Report and continue with
+                // unified SSA/MIR path so performance numbers are comparable.
+                if std::env::var_os("DCC_MIR_DIAG").is_some() {
+                    eprintln!("MIRBUDGET fn={} stage={} us={} budget={}",
+                        f.name.name, $stage, t_start.elapsed().as_micros(), budget_us);
+                }
+                // Do NOT call mir_bail! / report_mir_reject here; that would
+                // silently fall back to legacy and mask the real cost problem.
             }
         }};
     }

@@ -1153,23 +1153,13 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         // homes again.
         let diag_env = std::env::vars_os().any(|(k, _)| {
             let k = k.to_string_lossy();
-            let timing_only = matches!(
+            // Only these explicit env vars may request legacy home allocator
+            // for diagnostics/A-B testing.  All DCC_MIR/DCC_SSA/DCC_REGALLOC
+            // /DCC_HOME tuning vars MUST NOT switch the unified path.
+            matches!(
                 k.as_ref(),
-                "DCC_MIR_TIME"
-                    | "DCC_MIR_STATS"
-                    | "DCC_MIR_DIAG"
-                    | "DCC_MIR_PASS_TIME"
-                    | "DCC_MIR_SSA_DUMP"
-            );
-            !timing_only
-                && (k == "DCC_EXT_POOL"
-                    || k == "DCC_OPT_SKIP"
-                    || k.starts_with("DCC_MIR")
-                    || k.starts_with("DCC_SSA")
-                    || k.starts_with("DCC_REGALLOC")
-                    || k.starts_with("DCC_HOME")
-                    || k.starts_with("DCC_PARAM_HOME")
-                    || k.starts_with("DCC_PIPE"))
+                "DCC_EXT_POOL" | "DCC_OPT_SKIP" | "DCC_MIR_FALLBACK"
+            )
         });
         let unified = std::env::var("DCC_UNIFIED_SSA").ok();
         let base_ok = cfg.target.arch == crate::cli::Arch::X86_64

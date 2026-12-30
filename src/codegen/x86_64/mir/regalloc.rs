@@ -1553,7 +1553,7 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         let rep = graph.resolve(r);
         *rep_hotness.entry(rep).or_insert(0.0) += h;
     }
-    let hot_avg = {
+    let _hot_avg = {
         let total: f64 = rep_hotness.values().sum();
         let cnt = rep_hotness.len().max(1) as f64;
         if total > 0.0 {
@@ -1613,21 +1613,51 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
             )
         })
         .collect();
+    // 估计每个 block 的动态执行频率：基于循环深度 + 静态分支概率
+    // 使用现有的 block_weights 作为基础，再乘以循环权重惯性系数
+    let loop_depth: HashMap<u32, u32> = {
+        let mut ld = HashMap::default();
+        // 简单启发：判断是否为循环回头块/ latch
+        for (bid, _) in mir.blocks.iter().enumerate() {
+            let bb_name = mir.blocks.get(bid).map(|b| b.name.clone()).unwrap_or_default();
+            let is_loop = bb_name.contains("backheader")
+                || bb_name.contains("latch")
+                || bb_name.contains(".L");
+            ld.insert(bid as u32, if is_loop { 3 } else { 1 });
+        }
+        ld
+    };
+    // 动态热度：块权重 × 循环惯性系数
+    let dyn_hotness: HashMap<u32, f64> = mir.blocks.iter().enumerate().map(|(bid, _bb)| {
+        let static_w = block_weights.get(bid).copied().unwrap_or(1.0);
+        let ld = loop_depth.get(&(bid as u32)).copied().unwrap_or(1);
+        (bid as u32, static_w * (ld as f64))
+    }).collect();
+    let dyn_hot_avg: f64 = dyn_hotness.values().sum::<f64>() / dyn_hotness.len().max(1) as f64;
+
     let spill_score = |r: Reg, deg: usize| {
         let d = deg.max(1) as f64;
         let base = rep_cost.get(&r).copied().unwrap_or(1.0) / d;
-        // Hotness multiplier: hot values get a larger score (popped later =
-        // spilled less eagerly), cold values a smaller score (spilled first).
-        // Thresholds are relative to the function's average vreg hotness so
-        // the policy is independent of loop-depth/absolute block weights.
-        if hot_avg <= 0.0 {
-            return base;
+        // 动态热度修正：使用动态热度而非仅静态 rep_hotness
+        // 让 spill 决策考虑循环内的热度而非仅静态使用计数
+        let r_v = if let Reg::Virt(v) = r { v } else { return base };
+        let dyn_h = dyn_hotness.get(&r_v).copied().unwrap_or(0.0);
+        let static_h = rep_hotness.get(&r).copied().unwrap_or(0.0);
+        // 综合热度：动态 70% + 静态 30%
+        let hot = 0.7 * dyn_h + 0.3 * static_h;
+        // 相对于函数平均热度的比率
+        let ratio = hot / dyn_hot_avg;
+        // 分数越大（hot / avg > 1.25）， 越不易被早期溢出（保护热值）
+        // 分数越小（hot / avg < 0.5）， 越早被选中溢出
+        if ratio > 1.25 {
+            // 热值：保护，score 变大
+            base * 1.5
+        } else if ratio < 0.5 {
+            // 冷值：优先溢出，score 变小
+            base * 0.6
+        } else {
+            base * 1.0
         }
-        if !hotness_spill_enabled() {
-            return base;
-        }
-        let h = rep_hotness.get(&r).copied().unwrap_or(0.0);
-        base * hotness_spill_factor(h, hot_avg)
     };
     // Low-degree set is ordered exactly like `remaining`; spill heap entries
     // are updated lazily whenever a neighbour removal changes their degree.
