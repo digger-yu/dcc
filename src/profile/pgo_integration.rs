@@ -57,8 +57,12 @@ impl Default for PgoIntegrationConfig {
 
 impl PgoIntegrationConfig {
     /// 是否应该运行 PGO 集成
+    ///
+    /// 现 now supports O1 及以上档位：O1 启用 LICM 热函数展开的 PGO，
+    /// O2+ 增加引导内联/IPA-SRA 判据。门限从 2 降至 1 可让
+    /// -O1 受益于 profile 驱动的循环优化与热度分类。
     pub fn should_run(&self) -> bool {
-        self.enabled && self.opt_level >= 2
+        self.enabled && self.opt_level >= 1
     }
 }
 
