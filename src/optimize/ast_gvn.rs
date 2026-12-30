@@ -14,9 +14,10 @@ use std::rc::Rc;
 use crate::ast::{BinOp, Block, BlockItem, Decl, Expr, Program, Stmt, Type};
 use crate::ir::Module;
 
-/// `-O2+`：函数级 GVN + 拷贝传播 + 临时变量合并。
+/// `-O1+`：函数级 GVN + 拷贝传播 + 临时变量合并。
+/// 在 -O1 下仅对没有 static locals 的函数运行，避免粗略的作废判据。
 pub fn run(module: &mut Module, level: u8) {
-    if level < 2 {
+    if level < 1 {
         return;
     }
     // FENV_ACCESS ON: 浮点运算依赖运行时舍入模式/异常标志, 不能跨表达式 CSE.

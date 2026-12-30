@@ -270,7 +270,7 @@ pub fn optimize_with_full_target(
     // callees for literal call sites so downstream constant folding can remove
     // the specialized branches. Runs before inlining so the specialized body is
     // visible to the normal inline/fold pipeline.
-    if level >= 2 && !opt_skipped("ipa_specialize") {
+    if level >= 1 && !opt_skipped("ipa_specialize") {
         crate::facts::run_pass("ipa_specialize", module, &mut facts, |m| {
             crate::ipa::specialize(m, level)
         });
@@ -303,7 +303,7 @@ pub fn optimize_with_full_target(
     }
     // Unified IPA: drop discarded direct calls to leaf helpers proven
     // readnone/no-write/terminating, when every argument is side-effect-free.
-    if level >= 2 && !opt_skipped("fold_unused_pure_calls") {
+    if level >= 1 && !opt_skipped("fold_unused_pure_calls") {
         crate::facts::run_pass(
             "fold_unused_pure_calls",
             module,
@@ -856,7 +856,7 @@ pub fn optimize_with_full_target(
     }
     // `ast_gvn` 是函数级 GVN + 拷贝传播 + 临时合并（见 `ast_gvn.rs` 的 -O2+ 注释），
     // 且 `opt_ssa_gate.rs` 第 6 条记录过它的全函数写入集合陷阱，保持 -O2 起。
-    if level >= 2 && !opt_skipped("ast_gvn") {
+    if level >= 1 && !opt_skipped("ast_gvn") {
         crate::facts::run_pass("ast_gvn", module, &mut facts, |m| crate::ast_gvn::run(m, level));
         dump_after_pass("ast_gvn", module);
     }
@@ -868,9 +868,11 @@ pub fn optimize_with_full_target(
         // 包进一个块（与循环无关的纯结构改写），因此 `has_loop == false` 并不等于
         // 「loop_opt 无事可做」；`DCC_GATE_CHECK=1` 的副本指纹断言实测会抓到它。
         // `-O1/-O2` 只跑 LICM（只搬循环体内的不变声明），门才成立。
-        let loop_gate = level < 3
-            && (!crate::facts::any_func_has_loop(module.source())
-                || !crate::pass_probe::gate("loop_opt"));
+        // loop_opt 现在对所有 -O 档生效：O1/-O2 只跑 LICM 与基础展开，
+        // O3 额外启用全链路展开、分块与向量化。调整门限以接入 O3
+        // 的额外通道（tile/peel/向量化由 level >= 3 内部判断）。
+        let loop_gate = !crate::facts::any_func_has_loop(module.source())
+            || !crate::pass_probe::gate("loop_opt");
         if gate_skips("loop_opt", loop_gate) {
             gate_check_noop("loop_opt", module, |m| {
                 crate::loop_opt::run_with_target(m, level, has_vnni, vec_bits, x86_backend);
