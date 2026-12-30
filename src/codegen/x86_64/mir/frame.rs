@@ -1844,6 +1844,8 @@ fn layout_block_order(
     // back to the latch.  Besides shortening the backedge branch to one
     // conditional jump, this lets a latch containing real phi-copy moves fall
     // through into the header instead of executing Movs + unconditional JMP.
+    // Current implementation handles Jmp(h) terms; conditional branches are
+    // handled by the existing block layout weights (PGO hot-first fallthrough).
     let n = mir.blocks.len();
     let mut idx = 0usize;
     while idx < order.len() {
@@ -2227,6 +2229,10 @@ fn remove_redundant_width4_self_moves(mir: &mut MirFunction) -> bool {
 /// (self moves between the same physical register).  `emit_mov_rr` already
 /// treats width>=4 self-moves as no-ops; dropping them here lets the layout
 /// see empty edge blocks and alias them away.
+///
+/// A 32-bit self move is not a no-op on x86_64: writing the low 32 bits
+/// clears the upper 32 bits.  Keep it so coalescing a narrow copy cannot
+/// silently drop the zero-extension.
 fn strip_post_ra_noops(mir: &mut MirFunction) {
     for bb in &mut mir.blocks {
         bb.insts.retain(|inst| {

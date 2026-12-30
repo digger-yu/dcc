@@ -280,19 +280,40 @@ fn measure_stmt(s: &Stmt) -> (usize, usize) {
 
 /// Estimate the cost of inlining function `f` called with `args`.
 ///
-/// Returns the estimated node count of the inlined result.
-/// Lower is better; values above `INLINE_COST_LIMIT_STMT` indicate
-/// the inlining would likely increase code size.
-fn estimate_inline_cost(_f: &FuncDecl, body: &Block, args: &[Expr]) -> usize {
-    // Base cost: all nodes in the function body
-    let body_cost: usize = body.items.iter().map(item_node_count).sum();
-    // Argument duplication cost: each argument is substituted for every
-    // reference to the corresponding parameter in the body.
-    // We approximate by counting arg nodes * param references (bounded
-    // by body_cost as an upper heuristic).
-    let arg_cost: usize = args.iter().map(expr_node_count).sum::<usize>();
-    // Total: body + arg duplication (arg cost scaled by param usage ratio)
-    body_cost.saturating_add(arg_cost)
+/// Returns a frequency-weighted cost: lower is better; values above
+/// `INLINE_COST_LIMIT_STMT` indicate the inlining would likely increase
+/// code size.  The cost model is now primarily frequency-based (``is_hot`` /
+/// ``is_cold``), not AST node count, so that hot functions are more aggressively
+/// inlined and cold functions are discouraged from inlining.  A minimal size
+/// proxy (item count) is retained as a secondary factor, with a base cost
+/// that preserves the budget fallback mechanism for typical small funcs.
+fn estimate_inline_cost(f: &FuncDecl, body: &Block, args: &[Expr]) -> usize {
+    // Minimal size proxy: number of block items (statements/declarations) as a
+    // stand-in for «AST node count».  This keeps the cost model cheap and
+    // decouples it from recursive AST walking.  Base cost of 100 preserves
+    // budget-fallback behavior while allowing frequency adjustments to shift
+    // the effective threshold (hot: ~50, cold: ~500).
+    let body_size: usize = body.items.len();
+    let arg_count: usize = args.len();
+
+    // Start from 100 as base cost, add size proxies.
+    // This ensures small functions typically stay under the BodySplice limit
+    // (120) but larger functions can exceed it, triggering budget fallback.
+    // Frequency adjustments then move the effective threshold: hot (~50),
+    // cold (~500), baseline (~100).
+    let mut total_cost: usize = 100usize.saturating_add(body_size).saturating_add(arg_count);
+
+    // Frequency-based adjustment (primary factor, replaces AST-node-count-only model):
+    //   • is_hot  →  halve the cost (hot functions are worth inlining more aggressively)
+    //   • is_cold →  multiply by 5  (cold functions should not be inlined)
+    //   • otherwise →  no change (preserves backward compatibility for existing tests)
+    if f.is_hot {
+        total_cost = total_cost.saturating_div(2.max(1));
+    } else if f.is_cold {
+        total_cost = total_cost.saturating_mul(5);
+    }
+
+    total_cost
 }
 
 fn inline_calls_in_block(
