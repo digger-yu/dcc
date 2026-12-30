@@ -7160,17 +7160,25 @@ pub fn gvn(func: &mut Function) -> bool {
         if renames.is_empty() && !rewrote_in_place {
             break;
         }
-        // 4. 应用本轮改名 + 删除冗余指令/phi。
-        rename_uses(func, &renames);
+        // 4. 退化的 phi 可能互相引用。仅删除已改写到最终来源的定义。
+        let closed = close_renames(&renames);
+        rename_uses(func, &closed);
         for (bb_name, names) in &dead {
             if let Some(bb) = func.blocks.get_mut(bb_name) {
-                bb.insts
-                    .retain(|i| !i.dest.as_ref().is_some_and(|d| names.contains(&d.name())));
+                bb.insts.retain(|i| {
+                    !i.dest.as_ref().is_some_and(|d| {
+                        let name = d.name();
+                        names.contains(&name) && closed.contains_key(&name)
+                    })
+                });
             }
         }
         for (bb_name, names) in &phi_dead {
             if let Some(bb) = func.blocks.get_mut(bb_name) {
-                bb.phis.retain(|p| !names.contains(&p.dest.name()));
+                bb.phis.retain(|p| {
+                    let name = p.dest.name();
+                    !names.contains(&name) || !closed.contains_key(&name)
+                });
             }
         }
         total_changed = true;
@@ -9229,8 +9237,7 @@ where
 /// 本实现做两件确定性的事 (均需重算 phi 与 CFG 缓存):
 ///   1. **常量分支折叠**: `Branch` 的条件已是常量 (`Operand::Int`) ⇒ 退化 `Jump(target)`,
 ///      并从未走到的后继里剔掉本块那条 phi 入边 (入边不足两个时 phi 退化);
-///   2. **空跳转链合并**: `Jump(t)` 且 t 无 phi 无指令 ⇒ 直接改跳到 t 的目标, t 随后
-///      因不可达被除。
+///   2. **空跳转链合并**: 绕过单前驱的空跳板，同步改写目标的 phi 并移除跳板。
 /// 两者叠代到不变化 (有上限): 一轮折叠会暴露下一轮的常量条件。
 ///
 /// 更激进的穿线 (沿支配路径把上游常量条件复制下来、重定向入边) 需要改 CFG 拓扑与
@@ -9241,33 +9248,25 @@ pub fn jump_threading(func: &mut Function) -> bool {
         let mut changed_this_round = false;
         // 1. 常量分支折叠
         for bb_name in ordered_block_names(func) {
-            let Some(bb) = func.blocks.get(&bb_name) else {
+            let Some(bb) = func.blocks.get_mut(&bb_name) else {
                 continue;
             };
-            let taken = match &bb.term {
-                Terminator::Branch {
-                    cond: Operand::Int(v) | Operand::IntTy(v, _),
-                    t,
-                    f,
-                } => Some(if *v != 0 { t.clone() } else { f.clone() }),
-                _ => None,
+            let Terminator::Branch {
+                cond: Operand::Int(v) | Operand::IntTy(v, _),
+                t,
+                f,
+            } = &bb.term
+            else {
+                continue;
             };
-            let Some(target) = taken else { continue };
-            let dropped = match &bb.term {
-                Terminator::Branch { t, f, .. } => {
-                    if *t == target {
-                        f.clone()
-                    } else {
-                        t.clone()
-                    }
-                },
-                _ => continue,
-            };
-            if let Some(b) = func.blocks.get_mut(&bb_name) {
-                b.term = Terminator::Jump(target);
-                changed_this_round = true;
+            let (target, dropped) = if *v != 0 { (t, f) } else { (f, t) };
+            // 两臂同目标时仍有这条前驱边，必须保留对应的 phi 值。
+            let dropped = (target != dropped).then(|| dropped.clone());
+            bb.term = Terminator::Jump(target.clone());
+            changed_this_round = true;
+            if let Some(dropped) = dropped {
+                prune_phi_incoming(func, &dropped, &bb_name);
             }
-            prune_phi_incoming(func, &dropped, &bb_name);
         }
         // 2. 空跳转链合并: `Jump(t)` 且 t 是「无指令、无 phi」的纯跳板 ⇒ 直接指到 t 的目标。
         //
@@ -9275,8 +9274,9 @@ pub fn jump_threading(func: &mut Function) -> bool {
         // 多前驱跳板是真正的汇合点，`bb→t→u` 改接成 `bb→u` 后，u 的 phi 仍只有
         // `t` 那一行；t 一旦变成不可达被删，那一行就被当成死行剔掉，phi 塌成单入边
         // （循环变量因此永远读进循环前的版本，实测按版本分裂后死循环）。
-        let pred_map = crate::ssa::cfg::collect_all_preds(func);
-        let mut redirs: Vec<(String, String, String)> = Vec::new();
+        // bb→t→u 改为 bb→u 并删除 t，只替换 u 的一个前驱，所有保留块的
+        // 前驱数不变。入口还有隐式的函数调用路径，不能作为跳板删除。
+        let pred_counts = crate::ssa::cfg::predecessor_counts(func);
         for bb_name in ordered_block_names(func) {
             let Some(bb) = func.blocks.get(&bb_name) else {
                 continue;
@@ -9284,8 +9284,8 @@ pub fn jump_threading(func: &mut Function) -> bool {
             let Terminator::Jump(t) = &bb.term else {
                 continue;
             };
-            if t == &bb_name {
-                continue; // 自环不是链
+            if t == &bb_name || t == &func.entry || pred_counts.get(t) != Some(&1) {
+                continue;
             }
             let Some(tb) = func.blocks.get(t) else {
                 continue;
@@ -9299,33 +9299,23 @@ pub fn jump_threading(func: &mut Function) -> bool {
             if u == t || u == &bb_name {
                 continue;
             }
-            // 跳板必须只有 `bb` 一个前驱：这样「t 那一行的值」在 bb 出口同样成立，
-            // 改标成 bb 不会把别的路径的值混进来。
-            let sole = pred_map
-                .get(t)
-                .is_some_and(|ps| ps.len() == 1 && ps[0] == bb_name);
-            if !sole {
-                continue;
-            }
-            redirs.push((bb_name.clone(), t.clone(), u.clone()));
-        }
-        for (b, t, u) in redirs {
-            // phi 行的前驱名跟着边一起改：`u` 的 phi 行 `t` → `b`。
+            let u = u.clone();
+            let t = t.clone();
+            // phi 行的前驱名跟着边一起改：`u` 的 phi 行 `t` → `bb_name`。
             if let Some(target) = func.blocks.get_mut(&u) {
                 for phi in &mut target.phis {
                     for (_, p) in &mut phi.incoming {
                         if p == &t {
-                            *p = b.clone();
+                            *p = bb_name.clone();
                         }
                     }
                 }
             }
-            if let Some(bb) = func.blocks.get_mut(&b) {
-                if matches!(&bb.term, Terminator::Jump(x) if x == &t) {
-                    bb.term = Terminator::Jump(u);
-                    changed_this_round = true;
-                }
-            }
+            func.blocks.get_mut(&bb_name).unwrap().term = Terminator::Jump(u);
+            // 立即移除跳板。否则 A→B→C→D 绕过 B 后，本轮还会从 B 出发
+            // 绕过 C，把 D 的 phi 错改给已不可达的 B。下一步统一清理 block_order。
+            func.blocks.remove(&t);
+            changed_this_round = true;
         }
         // 3. 不可达块剔除 (沿终结符派生的后继, 不读可能陈旧的 `bb.succs`)
         if drop_unreachable_blocks(func) {
@@ -9345,33 +9335,13 @@ pub fn jump_threading(func: &mut Function) -> bool {
     changed_any
 }
 
-/// 删边后维护目标块的 phi: 剔掉来自已不存在入边的来路; 只剩一个入边时退化。
+/// 先只删入边；本轮所有退化的 phi 在剔除不可达块后一次性处理。
 fn prune_phi_incoming(func: &mut Function, bb_name: &str, pred: &str) {
     let Some(bb) = func.blocks.get_mut(bb_name) else {
         return;
     };
     for phi in &mut bb.phis {
         phi.incoming.retain(|(_, p)| p != pred);
-    }
-    // 退化 phi: 只剩一个入边时它不再是合并点, 直接用那个值。
-    let mut renames: HashMap<String, SsaVar> = HashMap::default();
-    let mut drop: Vec<String> = Vec::new();
-    for phi in &bb.phis {
-        if phi.incoming.len() == 1 {
-            renames.insert(phi.dest.name(), phi.incoming[0].0.clone());
-            drop.push(phi.dest.name());
-        }
-    }
-    if !drop.is_empty() {
-        bb.phis.retain(|p| !drop.contains(&p.dest.name()));
-        if !renames.is_empty() {
-            // 只作用在本块内: 被退化的 phi 其入边值必然支配本块, 而本块以外不会
-            // 再引用这个 phi 的产物 (它在其它块里的引用同样应该改写)。
-            // 因此改名必须走全局 `rename_uses`, 不能只改本块。
-            drop.clear();
-            let snapshot = renames.clone();
-            rename_uses(func, &snapshot);
-        }
     }
 }
 
@@ -9408,47 +9378,28 @@ fn repair_phis_after_edge_removal(func: &mut Function) -> bool {
     let mut live: HashSet<String> = func.blocks.keys().cloned().collect();
     live.insert(func.entry.clone());
     let mut changed = false;
-    // 先剔除死行 (可能一次就把 phi 降到单入边)。
+    let mut renames: HashMap<String, SsaVar> = HashMap::default();
     for bb in func.blocks.values_mut() {
-        for phi in &mut bb.phis {
+        bb.phis.retain_mut(|phi| {
             let before = phi.incoming.len();
             phi.incoming.retain(|(_, p)| live.contains(p));
-            if phi.incoming.len() != before {
-                changed = true;
+            changed |= phi.incoming.len() != before || phi.incoming.is_empty();
+            if let [(source, _)] = phi.incoming.as_slice() {
+                renames.insert(phi.dest.name(), source.clone());
             }
+            !phi.incoming.is_empty()
+        });
+    }
+    // 连续折叠分支时，x.3 → x.2 → x.1 的中间定义也会被删除。
+    // rename_uses 只查一次表，必须先追到最终来源；不能解析的环保留原定义。
+    let closed = close_renames(&renames);
+    if !closed.is_empty() {
+        rename_uses(func, &closed);
+        for bb in func.blocks.values_mut() {
+            bb.phis.retain(|phi| !closed.contains_key(&phi.dest.name()));
         }
     }
-    // 退化: 只剩 0/1 个入边的 phi 不再是 phi。0 入边的 dest 已成悬空名, 同样必须除。
-    let var_table = collect_var_table(func);
-    let mut renames: HashMap<String, SsaVar> = HashMap::default();
-    let mut drop: Vec<(String, String)> = Vec::new();
-    for bb_name in ordered_block_names(func) {
-        let Some(bb) = func.blocks.get(&bb_name) else {
-            continue;
-        };
-        for phi in &bb.phis {
-            match phi.incoming.len() {
-                0 => {
-                    drop.push((bb_name.clone(), phi.dest.name()));
-                },
-                1 => {
-                    register_rename(&mut renames, &var_table, &phi.dest, &phi.incoming[0].0.name());
-                    drop.push((bb_name.clone(), phi.dest.name()));
-                },
-                _ => {},
-            }
-        }
-    }
-    if !renames.is_empty() {
-        rename_uses(func, &renames);
-    }
-    let dropped_any = !drop.is_empty();
-    for (bb_name, dest) in drop {
-        if let Some(bb) = func.blocks.get_mut(&bb_name) {
-            bb.phis.retain(|p| p.dest.name() != dest);
-        }
-    }
-    changed || !renames.is_empty() || dropped_any
+    changed || !closed.is_empty()
 }
 
 /// 刷新 `bb.preds` / `bb.succs` 缓存。**委派给 `ssa::refresh_cfg`** —— 同一份事实
@@ -13052,6 +13003,82 @@ void cast_ge_reachable(unsigned int s)
             "entry 应直接跳到最终目标"
         );
         assert!(!f.blocks.contains_key(&mid), "空跳板块应不可达而被剔除");
+    }
+
+    #[test]
+    fn jump_threading_keeps_phi_values_across_overlapping_jumps() {
+        for order in [["left", "b", "c"], ["c", "b", "left"]] {
+            let mut f = Function::new("chain".into(), Type::Int, span());
+            f.params = vec![y_var("cond"), y_var("lo"), y_var("hi")];
+            for name in order {
+                f.add_block(name.into());
+            }
+            f.add_block("right".into());
+            f.add_block("join".into());
+            f.blocks.get_mut("entry").unwrap().term = Terminator::Branch {
+                cond: Operand::Var(y_var("cond")),
+                t: "left".into(),
+                f: "right".into(),
+            };
+            for (from, to) in [("left", "b"), ("b", "c"), ("c", "join"), ("right", "join")] {
+                f.blocks.get_mut(from).unwrap().term = Terminator::Jump(to.into());
+            }
+            let join = f.blocks.get_mut("join").unwrap();
+            join.phis.push(crate::ssa::Phi {
+                dest: y_var("result"),
+                incoming: vec![(y_var("lo"), "c".into()), (y_var("hi"), "right".into())],
+            });
+            join.term = Terminator::Ret {
+                val: Some(Operand::Var(y_var("result"))),
+            };
+
+            assert!(jump_threading(&mut f));
+            assert_eq!(f.block_order, ["entry", "left", "right", "join"]);
+            let join = &f.blocks["join"];
+            assert_eq!(join.preds, ["left", "right"]);
+            assert_eq!(join.phis.len(), 1, "order: {order:?}");
+            assert_eq!(
+                join.phis[0].incoming,
+                [(y_var("lo"), "left".into()), (y_var("hi"), "right".into())]
+            );
+            assert!(!jump_threading(&mut f));
+        }
+    }
+
+    #[test]
+    fn jump_threading_preserves_shared_branch_target_and_entry_backedge() {
+        // entry → head → repeat → entry，另一条路径从 head 经 step 回到 head。
+        let mut f = Function::new("loop".into(), Type::Int, span());
+        f.params = vec![y_var("initial"), y_var("next")];
+        for name in ["head", "repeat", "step"] {
+            f.add_block(name.into());
+        }
+        f.blocks.get_mut("entry").unwrap().term = Terminator::Jump("head".into());
+        f.blocks.get_mut("repeat").unwrap().term = Terminator::Jump("entry".into());
+        f.blocks.get_mut("step").unwrap().term = Terminator::Branch {
+            cond: Operand::Int(0),
+            t: "head".into(),
+            f: "head".into(),
+        };
+        let incoming = vec![
+            (y_var("initial"), "entry".into()),
+            (y_var("next"), "step".into()),
+        ];
+        let head = f.blocks.get_mut("head").unwrap();
+        head.phis.push(crate::ssa::Phi {
+            dest: y_var("i"),
+            incoming: incoming.clone(),
+        });
+        head.term = Terminator::Branch {
+            cond: Operand::Var(y_var("i")),
+            t: "repeat".into(),
+            f: "step".into(),
+        };
+
+        assert!(jump_threading(&mut f));
+        assert!(matches!(&f.blocks["step"].term, Terminator::Jump(t) if t == "head"));
+        assert_eq!(f.blocks["head"].preds, ["entry", "step"]);
+        assert_eq!(f.blocks["head"].phis[0].incoming, incoming);
     }
 
     /// P14 根因的回归守卫: 上提必须沿依赖关包络, 不得按 dest 名字字典序重排。

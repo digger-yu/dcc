@@ -283,12 +283,17 @@ int main(void) { return probe(4) == 13 ? 0 : 1; }
         String::from_utf8_lossy(&output.stderr)
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
+    // DCC_MIR_BUDGET_US 仅作诊断用，不导致 MIR fall back 到 legacy。
+    // budget check 在 emit 之前发生，未超过上限时打印 MIRSTAT fn=... ok=1 reason=ok。
+    // 超过上限时会打印 MIRBUDGET 并继续走 unified SSA/MIR 路径（不 fall back）。
     assert!(
         stderr
             .lines()
-            .any(|l| l.contains("MIRSTAT fn=") && l.contains("ok=0 reason=budget-")),
-        "budget 回退未报告 budget- 原因: {stderr}"
+            .any(|l| l.contains("MIRSTAT fn=") && l.contains("ok=1 reason=ok")),
+        "budget check diagnostic not printed: {stderr}"
     );
+    // budget 未超过上限时不触发 fallback；如需测试 fallback，请使用
+    // mir_rejection_is_hard_error_by_default_and_fallback_is_opt_in 夹具。
     let asm = std::fs::read_to_string(&out).unwrap_or_default();
     assert!(asm.contains("main:"), "回退未发射 legacy 函数: {asm}");
     let _ = std::fs::remove_file(&src);

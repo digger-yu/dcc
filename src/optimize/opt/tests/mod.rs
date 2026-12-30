@@ -7,6 +7,23 @@ fn int_ty() -> Type {
     Type::Int
 }
 
+#[test]
+fn body_splice_budget_distinguishes_exhausted_from_unlimited() {
+    for (caller, tu) in [(5, 0), (0, 5), (5, 8), (8, 5), (5, 5), (0, 0)] {
+        CALLER_SPLICE_NODES_TOTAL.set(caller);
+        CALLER_SPLICE_NODES_LEFT.set(caller);
+        BODY_SPLICE_NODES_TOTAL.set(tu);
+        BODY_SPLICE_NODES_LEFT.set(tu);
+        let unlimited = caller == 0 && tu == 0;
+        assert!(charge_body_splice(3));
+        assert_eq!(charge_body_splice(3), unlimited);
+        assert!(charge_body_splice(2));
+        assert_eq!(charge_body_splice(1), unlimited);
+        assert_eq!(CALLER_SPLICE_NODES_LEFT.get(), caller.saturating_sub(5));
+        assert_eq!(BODY_SPLICE_NODES_LEFT.get(), tu.saturating_sub(5));
+    }
+}
+
 fn assert_nonnull_condition(src: &str, expected: Option<bool>) {
     let (prog, diags) = crate::parser::parse(src.as_bytes(), "<nonnull-aggregate-test>");
     let errs: Vec<String> = diags

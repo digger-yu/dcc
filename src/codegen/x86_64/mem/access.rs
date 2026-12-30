@@ -376,6 +376,40 @@ impl Codegen {
 
         true
     }
+    pub(crate) fn pic_needs_got(&self, name: &str) -> bool {
+        self.relocatable
+            && self.target.pic
+            && !self.target.kernel_code_model
+            && !Self::is_internal_label(name)
+            && !self.pic_local_symbols.contains(name)
+    }
+
+    /// MOV 读取 GOT 槽内的实际地址。返回 disp32 的位置，供数据和函数地址重定位共用。
+    pub(crate) fn emit_got_load(&mut self, dst: u8, name: &str) -> u64 {
+        use crate::codegen::shared::asm_operand::Width;
+        use crate::codegen::x86_64::emit::gas::REG64;
+        self.emit_insn(&Insn::mov_rm_rip(true, Width::B64, dst, 0).with_gas(format!(
+            "mov {}@GOTPCREL(%rip), {}",
+            name,
+            REG64[(dst & 15) as usize]
+        )));
+        self.pos() - 4
+    }
+
+    /// 对需要 GOT 的全局/函数符号取实际地址到 `dst`，并登记对应的
+    /// `R_X86_64_GOTPCREL` 重定位（addend=-4：GOTPCREL 的 P 指向 disp32 字段）。
+    pub(crate) fn emit_got_symbol_addr(&mut self, dst: u8, resolved: &str) -> u64 {
+        let offset = self.emit_got_load(dst, resolved);
+        self.pending_code_rels
+            .push(crate::codegen::x86_64::PendingCodeRel {
+                offset,
+                symbol: resolved.to_string(),
+                rel_type: crate::codegen::shared::elf::R_X86_64_GOTPCREL,
+                addend: -4,
+            });
+        offset
+    }
+
     pub(crate) fn emit_func_addr(&mut self, dst: u8, name: &str) {
         // LEA/MOV dst, [rip+disp32] via typed constructors (encoder 字节与手写等价).
         // 文本必须带符号名：类型化 `Lea{rip_relative}` 的渲染器只知道 disp=0，
@@ -408,7 +442,7 @@ impl Codegen {
             self.emit_insn(&lea_rip(dst, 0));
             let disp32_pos = self.pos() - 4;
             self.label_addr_refs.push((disp32_pos, name.to_string()));
-        } else if self.defined_funcs.contains(name)
+        } else if (self.defined_funcs.contains(name) && !self.pic_needs_got(name))
             || self.nested_funcs.contains_key(name)
             || self.target.kernel_code_model
         {
@@ -417,19 +451,8 @@ impl Codegen {
             let disp32_pos = self.pos() - 4;
             self.pending_func_rels.push((disp32_pos, name.to_string()));
         } else {
-            // 外部/未定义函数 (small model): MOV dst, [RIP+disp32] → GOT 间接
-            // mov dst, [rip+disp32] B64 via typed MovRm rip (字节等价).
-            use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
-            self.emit_insn(
-                &Insn::mov_rm_rip(true, crate::codegen::shared::asm_operand::Width::B64, dst, 0)
-                    .with_gas(format!(
-                        "mov {}@GOTPCREL(%rip), {}",
-                        name,
-                        GAS_REG64[(dst & 15) as usize]
-                    )),
-            );
-            let disp32_pos = self.pos() - 4;
-            // MOV 指令加载 GOT 条目地址 → GOTPCREL
+            // 共享库内即使有函数定义，其地址也可能由加载器重新绑定。
+            let disp32_pos = self.emit_got_load(dst, name);
             self.pending_func_addr_rels
                 .push((disp32_pos, name.to_string(), false));
         }
@@ -496,6 +519,21 @@ impl Codegen {
                 self.emit_tls_x87(opcode, modrm, &resolved, 0);
                 return;
             }
+            if self.pic_needs_got(&resolved) {
+                let width: u8 = match effective_ty {
+                    Type::Float => 4,
+                    Type::LongDouble => 10,
+                    _ => 8,
+                };
+                self.emit_got_symbol_addr(11, &resolved);
+                self.emit_global_seg(&resolved);
+                self.emit_insn(&Insn::x87_mem(
+                    crate::codegen::x86_64::opcode::X87Op::FldMem { width },
+                    11,
+                    0,
+                ));
+                return;
+            }
             self.emit_global_seg(&resolved);
             self.emit_insn(&Insn::raw_bytes(&[opcode, modrm, 0, 0, 0, 0]));
             self.push_global_float_rel(self.pos() - 4, name);
@@ -537,6 +575,19 @@ impl Codegen {
         // TLS（ET_REL）：`movs[sd] %fs:disp32`（binary128 用无前缀 movups）。
         if self.relocatable && self.is_tls_global(&resolved) {
             self.emit_tls_rel_sse(xmm, &resolved, is_float, is_float128, false);
+            return;
+        }
+        if self.pic_needs_got(&resolved) {
+            let sw = if is_float128 {
+                SimdWidth::PS
+            } else if is_float {
+                SimdWidth::SS
+            } else {
+                SimdWidth::SD
+            };
+            self.emit_got_symbol_addr(11, &resolved);
+            self.emit_global_seg(&resolved);
+            self.emit_insn(&Insn::simd_mov_mem_base(false, sw, xmm, 11, 0));
             return;
         }
         self.emit_global_seg(&resolved);
@@ -654,6 +705,21 @@ impl Codegen {
                 self.emit_tls_x87(opcode, modrm, &resolved, 0);
                 return;
             }
+            if self.pic_needs_got(&resolved) {
+                let width: u8 = match effective_ty {
+                    Type::Float => 4,
+                    Type::LongDouble => 10,
+                    _ => 8,
+                };
+                self.emit_got_symbol_addr(11, &resolved);
+                self.emit_global_seg(&resolved);
+                self.emit_insn(&Insn::x87_mem(
+                    crate::codegen::x86_64::opcode::X87Op::FstpMem { width },
+                    11,
+                    0,
+                ));
+                return;
+            }
             self.emit_global_seg(&resolved);
             // 同上：先发射再按 `pos()-4` 取 disp32，不在发射前算绝对位置。
             self.emit_insn(&Insn::raw_bytes(&[opcode, modrm, 0, 0, 0, 0]));
@@ -668,6 +734,19 @@ impl Codegen {
             .unwrap_or((8, false, 0));
         let tls_exec = is_tls && !self.relocatable;
         let is_float = matches!(effective_ty, Type::Float);
+        if self.pic_needs_got(&resolved) {
+            let width = if matches!(effective_ty, Type::Float128) {
+                SimdWidth::PS
+            } else if is_float {
+                SimdWidth::SS
+            } else {
+                SimdWidth::SD
+            };
+            self.emit_got_symbol_addr(11, &resolved);
+            self.emit_global_seg(&resolved);
+            self.emit_insn(&Insn::simd_mov_mem_base(true, width, 0, 11, 0));
+            return;
+        }
         // binary128: 整 16 字节写回，必须无前缀的 movups（simd_mov_rip 仅
         // 支持 SS/SD，对其它 width 返回 None → 不能走那条路）。
         if matches!(effective_ty, Type::Float128) {
@@ -716,6 +795,19 @@ impl Codegen {
         if self.relocatable && self.is_tls_global(&resolved) {
             let is_binary128 = matches!(ty, Type::Float128);
             self.emit_tls_rel_sse(xmm, &resolved, is_float, is_binary128, true);
+            return;
+        }
+        if self.pic_needs_got(&resolved) {
+            let sw = if matches!(ty, Type::Float128) {
+                SimdWidth::PS
+            } else if is_float {
+                SimdWidth::SS
+            } else {
+                SimdWidth::SD
+            };
+            self.emit_got_symbol_addr(11, &resolved);
+            self.emit_global_seg(&resolved);
+            self.emit_insn(&Insn::simd_mov_mem_base(true, sw, xmm, 11, 0));
             return;
         }
         let mut rex = 0u8;
@@ -791,10 +883,25 @@ impl Codegen {
                 self.emit_insn(&Insn::add_rsp_imm(16));
                 return;
             }
-            self.emit_global_seg(&resolved);
-            // 先发射再取 disp32（发射入口可能在本条之前插存出，预算位置会被推前）。
-            self.emit_insn(&Insn::raw_bytes(&[opcode, modrm, 0, 0, 0, 0]));
-            self.push_global_float_rel(self.pos() - 4, name);
+            if self.pic_needs_got(&resolved) {
+                let width: u8 = match effective_ty {
+                    Type::Float => 4,
+                    Type::LongDouble => 10,
+                    _ => 8,
+                };
+                self.emit_got_symbol_addr(11, &resolved);
+                self.emit_global_seg(&resolved);
+                self.emit_insn(&Insn::x87_mem(
+                    crate::codegen::x86_64::opcode::X87Op::FldMem { width },
+                    11,
+                    0,
+                ));
+            } else {
+                self.emit_global_seg(&resolved);
+                // 先发射再取 disp32（发射入口可能在本条之前插存出，预算位置会被推前）。
+                self.emit_insn(&Insn::raw_bytes(&[opcode, modrm, 0, 0, 0, 0]));
+                self.push_global_float_rel(self.pos() - 4, name);
+            }
             self.emit_x87_fstp_at(4, 0, effective_ty); // fstp tbyte [rsp]
             let is_float = matches!(effective_ty, Type::Float);
             let swidth = if is_float {
@@ -848,6 +955,22 @@ impl Codegen {
         let resolved = self.resolve_global_key(name).to_string();
         if self.relocatable && self.tls_global(&resolved) {
             self.emit_tls_x87(opcode, modrm, &resolved, 0);
+            self.emit_insn(&Insn::add_rsp_imm(16));
+            return;
+        }
+        if self.pic_needs_got(&resolved) {
+            let width: u8 = match effective_dst {
+                Type::Float => 4,
+                Type::LongDouble => 10,
+                _ => 8,
+            };
+            self.emit_got_symbol_addr(11, &resolved);
+            self.emit_global_seg(&resolved);
+            self.emit_insn(&Insn::x87_mem(
+                crate::codegen::x86_64::opcode::X87Op::FstpMem { width },
+                11,
+                0,
+            ));
             self.emit_insn(&Insn::add_rsp_imm(16));
             return;
         }
@@ -1088,27 +1211,31 @@ impl Codegen {
         if self.relocatable && self.tls_global(global) {
             self.emit_tls_addr(11, global);
         } else if !hoisted_base {
-            let lea_pos = self.pos();
-            let mut lea_insn = Insn::new(
-                crate::codegen::x86_64::opcode::X86_64Opcode::Lea {
-                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
-                        11,
-                        crate::codegen::shared::asm_operand::Width::B64,
-                    ),
-                    mem: crate::codegen::x86_64::opcode::MemOperand {
-                        disp: 0,
-                        base: None,
-                        index: None,
-                        seg: None,
+            if self.pic_needs_got(global) {
+                self.emit_got_symbol_addr(11, global);
+            } else {
+                let lea_pos = self.pos();
+                let mut lea_insn = Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::Lea {
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            11,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                        mem: crate::codegen::x86_64::opcode::MemOperand {
+                            disp: 0,
+                            base: None,
+                            index: None,
+                            seg: None,
+                        },
+                        rip_relative: true,
                     },
-                    rip_relative: true,
-                },
-                &[],
-            );
-            lea_insn.gas_text = Some(format!("lea {global}(%rip), %r11"));
-            self.emit_insn(&lea_insn);
-            self.pending_data_rels
-                .push((lea_pos + 3, global.to_string()));
+                    &[],
+                );
+                lea_insn.gas_text = Some(format!("lea {global}(%rip), %r11"));
+                self.emit_insn(&lea_insn);
+                self.pending_data_rels
+                    .push((lea_pos + 3, global.to_string()));
+            }
         }
         let is_float = matches!(elem_ty, Type::Float);
         let is_double = matches!(elem_ty, Type::Double | Type::LongDouble);

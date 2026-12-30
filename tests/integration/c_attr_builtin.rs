@@ -3209,6 +3209,35 @@ fn c11_atomic_struct_compile_and_run() {
     assert!(stdout.contains("PASS"), "atomic struct test should print PASS. got: {stdout}");
 }
 
+/// SQLite 的 configure 通过检查外部符号判断是否要链接 libm。
+#[test]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn math_builtin_preserves_incompatible_libm_probes() {
+    let src = r#"
+extern void ceil(void);
+extern double floor(int);
+extern double fmax(double);
+extern int sqrt(double);
+extern double trunc(double);
+int main(void) { ceil(); return 0; }
+double probe(double x) { return floor(1) + fmax(x) + sqrt(x) + trunc(x); }
+"#;
+    for opt in ["-O0", "-O2"] {
+        let (out, obj) = run_compile_object_env(
+            "libm-probe",
+            src,
+            opt,
+            &[("DCC_MIR", "1"), ("DCC_MIR_FALLBACK", "0")],
+        );
+        assert!(out.status.success(), "{opt}: {}", String::from_utf8_lossy(&out.stderr));
+        let undef = elf64_undefined_symbols(&obj);
+        for name in ["ceil", "floor", "fmax", "sqrt"] {
+            assert!(undef.iter().any(|s| s == name), "{opt}: missing {name}: {undef:?}");
+        }
+        assert!(!undef.iter().any(|s| s == "trunc"), "{opt}: {undef:?}");
+    }
+}
+
 /// __builtin_sqrt/sqrtf: inline SSE sqrtsd/sqrtss
 #[test]
 #[cfg(unix)]

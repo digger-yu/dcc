@@ -512,6 +512,8 @@ pub struct Codegen {
     pub patchable_function_entry: Option<(usize, usize)>,
     pub symbols: Vec<ElfSym>,
     pub sym_index: HashMap<String, u32>,
+    /// 发射早于 ELF 符号表的构建。PIC 取址时据此区分本地绑定与可抢占符号。
+    pub pic_local_symbols: Arc<HashSet<String>>,
     pub relocations: Vec<ElfRela>,
     pub pending_func_rels: Vec<(u64, String)>, // (code_offset, func_name) - 延迟到符号表构建后解析
     pub pending_code_rels: Vec<PendingCodeRel>, // asm 数据伪指令/外部跳转：通用 code relocation
@@ -1080,6 +1082,7 @@ pub struct ParallelGlobalSnap {
 
 #[derive(Clone)]
 pub struct ParallelEmitCtx {
+    pub pic_local_symbols: Arc<HashSet<String>>,
     pub target: Target,
     pub relocatable: bool,
     pub function_sections: bool,
@@ -1489,6 +1492,7 @@ impl Codegen {
             patchable_function_entry,
             symbols: vec![],
             sym_index: HashMap::new(),
+            pic_local_symbols: Arc::default(),
             relocations: vec![],
             pending_func_rels: vec![],
             pending_code_rels: vec![],
@@ -1819,6 +1823,22 @@ impl Codegen {
                     self.prescan_nested_names(&body.items, &f.name.name);
                 }
             }
+        }
+        if self.target.pic {
+            self.pic_local_symbols = Arc::new(
+                prog.decls
+                    .iter()
+                    .filter_map(|decl| {
+                        let (name, local, vis) = match decl {
+                            Decl::Var(v) => (&v.name.name, v.is_static, &v.visibility),
+                            Decl::Func(f) => (&f.name.name, f.is_static, &f.visibility),
+                            _ => return None,
+                        };
+                        (local || Self::parse_visibility(vis) != elf::STV_DEFAULT)
+                            .then(|| name.to_string())
+                    })
+                    .collect(),
+            );
         }
         // 预扫描: 收集 GNU asm label 映射 (C 名 → asm("label"))
         // 同时收集 TLS 变量访问模型

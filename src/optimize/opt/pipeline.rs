@@ -864,13 +864,7 @@ pub fn optimize_with_full_target(
         // 门只能用模块级 `any(func.has_loop)`。内核对这条几乎恒真，跳过率
         // 可能接近 0 —— 先上线测量，若 <5% 就保留门但不计收益。
         //
-        // **只对 level < 3 生效**：`-O3` 的 `tile_block` 会把「`if` 的非块 `then_`」
-        // 包进一个块（与循环无关的纯结构改写），因此 `has_loop == false` 并不等于
-        // 「loop_opt 无事可做」；`DCC_GATE_CHECK=1` 的副本指纹断言实测会抓到它。
-        // `-O1/-O2` 只跑 LICM（只搬循环体内的不变声明），门才成立。
-        // loop_opt 现在对所有 -O 档生效：O1/-O2 只跑 LICM 与基础展开，
-        // O3 额外启用全链路展开、分块与向量化。调整门限以接入 O3
-        // 的额外通道（tile/peel/向量化由 level >= 3 内部判断）。
+        // 所有优化档都要求无循环时不改变 AST，包括 -O3 的分块与向量化。
         let loop_gate = !crate::facts::any_func_has_loop(module.source())
             || !crate::pass_probe::gate("loop_opt");
         if gate_skips("loop_opt", loop_gate) {

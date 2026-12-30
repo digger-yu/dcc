@@ -2098,13 +2098,12 @@ impl<'a> Parser<'a> {
     /// 的「兼容类型」(`void *` 只与 `void *` 兼容，见下面那段实测)，不能拿它答
     /// 赋值兼容：实参传递与 `return` 都必须单独认这一格，否则连 dcc 自己的
     /// `dccpp_runtime.c` (`memcpy (char *, char *, n)` / `void *f(){ return char*; }`)
-    /// 都会撞 E1205 / E1207。限定符按赋值方向收，函数指针不在此列。
+    /// 都会撞 E1205 / E1207。限定符按赋值方向收。与 GCC 默认模式一致，
+    /// 接受函数指针与 `void *` 之间的 GNU 扩展转换（如 Tcl 的 ClientData）。
     fn d1024_void_ptr_assignable(param: &QualType, actual: &QualType) -> bool {
         let p_void = matches!(&param.base, Type::Void);
         let a_void = matches!(&actual.base, Type::Void);
-        let neither_fn =
-            !matches!(&param.base, Type::Func(..)) && !matches!(&actual.base, Type::Func(..));
-        (p_void || a_void) && neither_fn && param.quals.contains(actual.quals)
+        (p_void || a_void) && param.quals.contains(actual.quals)
     }
 
     fn types_compatible(a: &Type, b: &Type) -> bool {

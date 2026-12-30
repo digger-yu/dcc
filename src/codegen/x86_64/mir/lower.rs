@@ -11421,7 +11421,18 @@ impl<'a> Lowerer<'a> {
         let mut forwarded_from_builtin = false;
         let mut forwarded_is_libm = false;
         if let Some(name) = direct.as_deref() {
-            if mir_inline_math_call(name) && !self.defined_funcs.contains(name) {
+            // Configure probes may declare e.g. `extern void ceil(void)`.
+            // Keep a real symbol reference unless the call has the libm ABI.
+            if dst.is_some()
+                && crate::libm_builtins::inline_math_signature(name).is_some_and(|(ty, arity)| {
+                    *ret_ty == ty
+                        && args.len() == arity
+                        && self.func_params.get(name).is_none_or(|params| {
+                            params.len() == arity && params.iter().all(|p| *p == ty)
+                        })
+                })
+                && !self.defined_funcs.contains(name)
+            {
                 return self.lower_builtin_call(dst, name, args, ret_ty, ssa_arg_tys, span);
             } else if let Some(fwd) = mir_forward_builtin(name) {
                 forwarded_is_libm = crate::libm_builtins::libm_symbol(name).is_some();
@@ -18312,46 +18323,6 @@ impl<'a> Lowerer<'a> {
     }
 }
 
-/// Cheap AST-level admission shared by the MIR entry point (before building
-/// SSA) and the lowering body.  Returns a stable reason string on rejection.
-fn mir_inline_math_call(name: &str) -> bool {
-    matches!(
-        name,
-        "__builtin_sqrt"
-            | "__builtin_sqrtf"
-            | "sqrt"
-            | "sqrtf"
-            | "__builtin_fabs"
-            | "__builtin_fabsf"
-            | "fabs"
-            | "fabsf"
-            | "__builtin_floor"
-            | "__builtin_floorf"
-            | "floor"
-            | "floorf"
-            | "__builtin_ceil"
-            | "__builtin_ceilf"
-            | "ceil"
-            | "ceilf"
-            | "__builtin_trunc"
-            | "__builtin_truncf"
-            | "trunc"
-            | "truncf"
-            | "__builtin_round"
-            | "__builtin_roundf"
-            | "round"
-            | "roundf"
-            | "__builtin_fmin"
-            | "__builtin_fminf"
-            | "fmin"
-            | "fminf"
-            | "__builtin_fmax"
-            | "__builtin_fmaxf"
-            | "fmax"
-            | "fmaxf"
-    )
-}
-
 fn mir_builtin_supported(name: &str) -> bool {
     matches!(
         name,
@@ -19094,7 +19065,7 @@ pub(crate) fn body_first_reject(b: &crate::ast::Block) -> Option<&'static str> {
                 "nextafter",
                 "nextafterf",
             ];
-            if SPECIAL.contains(&n) && !mir_inline_math_call(n) {
+            if SPECIAL.contains(&n) && crate::libm_builtins::inline_math_signature(n).is_none() {
                 return Some("special-call");
             }
         }

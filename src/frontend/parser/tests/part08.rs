@@ -187,6 +187,48 @@ fn d1001_an_array_parameter_keeps_its_element_const() {
     }
 }
 
+#[test]
+fn d1024_callback_as_void_pointer_keeps_other_pointer_checks() {
+    let src = br#"
+void register_data(void *);
+void register_int(int *);
+void callback(void);
+void install(void) {
+    register_data(callback);
+    register_int(callback);
+}
+"#;
+    let (_, diags) = crate::parser::parse(src, "clientdata.c");
+    let errors: Vec<_> = diags
+        .iter()
+        .filter(|d| d.sev == crate::diagnostics::Severity::Error)
+        .map(|d| (d.span.line, d.code))
+        .collect();
+    assert_eq!(errors, [(7, "E1205")]);
+}
+
+#[test]
+fn d1001_array_of_const_pointers_matches_callback_prototype() {
+    let src = br#"
+typedef struct Obj Obj;
+typedef int Callback(Obj *const *);
+void reg(Callback *);
+int good(Obj *const v[]) { v++; return 0; }
+int bad(Obj *v[]) { return 0; }
+void install(void) {
+    reg(good);
+    reg(bad);
+}
+"#;
+    let (_, diags) = crate::parser::parse(src, "callback.c");
+    let errors: Vec<_> = diags
+        .iter()
+        .filter(|d| d.sev == crate::diagnostics::Severity::Error)
+        .map(|d| (d.span.line, d.code))
+        .collect();
+    assert_eq!(errors, [(9, "E1205")]);
+}
+
 /// 🔴 `D1001` 的反面锚本：宿主**不收**的那几形 —— `V3`「`const char *argv[]`」的 `const` 属于所指不属于元素、
 /// `V9`/`V14` 元素不带 `const`、`V8` 只读不写 ⇒ 一枚不许多问。
 #[test]

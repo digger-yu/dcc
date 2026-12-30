@@ -142,6 +142,14 @@ fn nest_body() -> Block {
         .expect("函数体")
 }
 
+#[test]
+fn tile_preserves_loop_free_branches() {
+    let mut body = body_of_src("int f(int x){if(x) return 1; else if(!x) return 2; return 0;}");
+    let before = format!("{body:?}");
+    tile_block(&mut body, 4, &mut 0);
+    assert_eq!(format!("{body:?}"), before);
+}
+
 /// 分块必须保持**逐个相同的迭代序列** (顺序、集合与重数都不可以变)。
 /// 同时断言分块真的发生了 —— 否则「一致」是空判。
 ///

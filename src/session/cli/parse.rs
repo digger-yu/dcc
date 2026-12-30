@@ -149,7 +149,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut stack_clash_protection = false;
     let mut strict_aliasing = true;
     let mut strict_overflow = true;
-    // -fpic/-fPIC/-fpie/-fPIE: 见 `Config::pic` 的注释（跳表降级的唯一消费者）
+    // -fpic/-fPIC: 见 `Config::pic` 的注释。
     let mut pic = false;
     let mut short_wchar = false;
     let mut no_common = false;
@@ -271,7 +271,6 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             "-shared" => {
                 output_kind = LinkerOutputKind::Shared;
             }
-            // PIC: 只影响稠密 switch 跳表（表项是绝对地址）能不能用，见 `Config::pic`
             "-fpic" | "-fPIC" => pic = true,
             "--pie" => {
                 output_kind = LinkerOutputKind::PIE;
@@ -1286,7 +1285,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                 }
             }
             // Linux 内核编译常用的 GCC flags - 忽略但接受
-            // `-fno-pic` 不在此列：它的语义是「不要用绝对地址表」，归 `pic` 管。
+            // `-fno-pic` 等显式关闭位置无关代码，最后一个选项生效。
             "-fno-pic" | "-fno-PIC" | "-fno-pie" | "-fno-PIE" => pic = false,
             "-fno-delete-null-pointer-checks"
             | "-fno-merge-all-constants"

@@ -4303,6 +4303,10 @@ impl Codegen {
             self.emit_tls_rel_addr(reg, &resolved);
             return;
         }
+        if self.pic_needs_got(&resolved) {
+            self.emit_got_symbol_addr(reg, &resolved);
+            return;
+        }
         // 取址（LEA）**不发**段前缀，即使符号本体带 `__seg_gs`/`__seg_fs` —— 这不是保守，
         // 是硬件事实：LEA 不做内存访问，段重叠前缀对它的结果是空操作（gas 直接警告
         // “segment override on `lea' is ineffectual”；实测 `lea %fs:g(%rip)` 与不带前缀的
@@ -4358,6 +4362,41 @@ impl Codegen {
         // 这里必须提前返回 —— 段前缀与 SIB 形态都和 RIP 相对的不兼容。
         if is_tls && self.relocatable {
             self.emit_tls_rel_load(reg, &resolved, sz, is_signed);
+            return;
+        }
+        // PIC: 可替换全局符号必须经 GOT 取址，不能直接 RIP 相对引用
+        // （否则共享库会带 R_X86_64_PC32 对可抢占符号，连接时报错或绑定到错误副本）。
+        if self.pic_needs_got(&resolved) {
+            self.emit_got_symbol_addr(reg, &resolved);
+            self.emit_global_seg(&resolved);
+            match sz {
+                1 => self.emit_insn(&Insn::mov_ext_mem(
+                    is_signed,
+                    Width::B8,
+                    Width::B32,
+                    reg,
+                    reg,
+                    0,
+                )),
+                2 => self.emit_insn(&Insn::mov_ext_mem(
+                    is_signed,
+                    Width::B16,
+                    Width::B32,
+                    reg,
+                    reg,
+                    0,
+                )),
+                4 if is_signed => self.emit_insn(&Insn::mov_ext_mem(
+                    true,
+                    Width::B32,
+                    Width::B64,
+                    reg,
+                    reg,
+                    0,
+                )),
+                4 => self.emit_insn(&Insn::mov_rm_mem(true, Width::B32, reg, reg, 0)),
+                _ => self.emit_insn(&Insn::mov_rm_mem(true, Width::B64, reg, reg, 0)),
+            };
             return;
         }
         // 段限定与 TLS 是两条独立的轴：下面 `is_tls` 决定的是**重定位种类**
@@ -4480,13 +4519,26 @@ impl Codegen {
             self.emit_tls_rel_store(reg, &resolved, sz);
             return;
         }
-        self.emit_global_seg(&resolved);
         let (sz, is_tls, _off) = self
             .globals_raw
             .get(&resolved)
             .map(|g| (g.size, g.is_tls, g.offset))
             .unwrap_or((8, false, 0));
         let tls_exec = is_tls && !self.relocatable;
+        if self.pic_needs_got(&resolved) {
+            let scratch = if reg == 11 { 10 } else { 11 };
+            self.emit_got_symbol_addr(scratch, &resolved);
+            self.emit_global_seg(&resolved);
+            let ins = match sz {
+                1 => Insn::mov_rm_mem(false, Width::B8, reg, scratch, elem_off),
+                2 => Insn::mov_rm_mem(false, Width::B16, reg, scratch, elem_off),
+                4 => Insn::mov_rm_mem(false, Width::B32, reg, scratch, elem_off),
+                _ => Insn::mov_rm_mem(false, Width::B64, reg, scratch, elem_off),
+            };
+            self.emit_insn(&ins);
+            return;
+        }
+        self.emit_global_seg(&resolved);
         // `D795`：直写与直读同形（`mov %reg, %fs:<sym>@tpoff`）；`elem_off` 进重定位的
         // addend —— disp32 字段会被链接器整格覆写，占位值在这里没有意义。
         if self.relocatable && is_tls {

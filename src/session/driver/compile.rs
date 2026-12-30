@@ -1160,6 +1160,7 @@ fn emit_native_program(
         }
     }
     target.kernel_code_model = cfg.kernel_code_model;
+    target.pic = cfg.pic;
     target.auto_var_init_zero = cfg.auto_var_init_zero;
     target.fp_int_builtin_inexact = cfg.fp_int_builtin_inexact;
     target.set_stack_protector(cfg.stack_protector);

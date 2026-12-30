@@ -1941,13 +1941,9 @@ impl<'a> Parser<'a> {
             // 本解析器的方括号 qualifier 目前只跳过、不记入 `Param.quals`，所以数组那一支恒为 NONE。
             // 旧口径误取 `self.decl_quals`，于是 `const char *const patterns[]` 里的 `patterns++`
             // 被当成「只读形参自增」（E1194），`scripts/mod/modpost.c` 的 `match()` 编不过。
-            // 🔴 `D1001`：说明符那一层的 qual 在数组形参上属于**元素**（真源 `gcc/c/c-decl.cc` 的
-            // `build_param_array`）⇒ 这一枚账要交给下面包裹数组的最内层那一圈。
-            let d1001_elem_quals = if matches!(&ty, Type::Ptr(_)) {
-                crate::ast::QualifierFlags::NONE
-            } else {
-                self.spec_quals
-            };
+            // 数组后缀把当前类型变成元素。保留它的顶层限定符，才能将
+            // `T *const v[]` 调整为 `T *const *v`（如 Tcl_ObjCmdProc）。
+            let d1001_elem_quals = d999_param_quals;
             // 嵌套函数指针参数: char *(*pfn)(const char *)
             // 也处理: ret (__attribute__((...)) *name)(params)
             let mut is_nested_fptr = false;

@@ -60,6 +60,8 @@ pub struct Target {
     pub frame_pointer: bool,
     pub sse: bool,
     pub kernel_code_model: bool,
+    /// -fPIC/-fpic：共享库内默认可见的符号可能由加载器重新绑定。
+    pub pic: bool,
     pub auto_var_init_zero: bool,
     /// ceil/floor/round/trunc 内建是否允许置 FE_INEXACT（C23 要求精确）。
     /// 默认 true（GCC 的 `-ffp-int-builtin-inexact` 默认值）。
@@ -251,6 +253,7 @@ impl Target {
             frame_pointer: false,
             sse: is_x86_64 && !x86_16,
             kernel_code_model: false,
+            pic: false,
             auto_var_init_zero: false,
             fp_int_builtin_inexact: true,
             stack_protector: false,

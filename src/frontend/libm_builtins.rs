@@ -330,6 +330,21 @@ pub fn classify(bare: &str) -> Option<MathBuiltin> {
     })
 }
 
+/// 可直接内联的实数运算：参数类型与返回类型相同。隐式内建改写和
+/// MIR 都要核对原型，否则配置脚本的外部符号探测会被折叠或拒绝。
+pub(crate) fn inline_math_signature(name: &str) -> Option<(Type, usize)> {
+    let name = name.strip_prefix("__builtin_").unwrap_or(name);
+    let (base, ty) = match name.strip_suffix('f') {
+        Some(base) => (base, Type::Float),
+        None => (name, Type::Double),
+    };
+    match base {
+        "sqrt" | "fabs" | "floor" | "ceil" | "trunc" | "round" => Some((ty, 1)),
+        "fmin" | "fmax" => Some((ty, 2)),
+        _ => None,
+    }
+}
+
 /// `__builtin_xxx` 的返回类型；不是已知数学内建时返回 `None`。
 pub fn result_type(prefixed: &str) -> Option<Type> {
     let b = classify(prefixed.strip_prefix("__builtin_")?)?;

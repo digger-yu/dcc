@@ -2962,14 +2962,14 @@ std::thread_local! {
     /// thread-local 就是「按 TU」；入口 [`optimize_with_full_target`] 负责复位。
     static EXPR_SPLICE_NODES_LEFT: std::cell::Cell<usize> =
         const { std::cell::Cell::new(INLINE_EXPR_SPLICE_NODE_BUDGET) };
-    /// 语句位置展开的余额（见 [`INLINE_BODY_SPLICE_NODE_BUDGET`]）；`0` = 不限。
+    /// 语句位置展开的余额；只有总预算为 0 时才不限。
     static BODY_SPLICE_NODES_LEFT: std::cell::Cell<usize> =
         const { std::cell::Cell::new(INLINE_BODY_SPLICE_NODE_BUDGET) };
     /// 本 TU 的语句位置展开总预算（`DCC_INLINE_TRACE` 的 `INLINE|` 行用它算实际用量）。
     static BODY_SPLICE_NODES_TOTAL: std::cell::Cell<usize> =
         const { std::cell::Cell::new(INLINE_BODY_SPLICE_NODE_BUDGET) };
     /// 当前 caller 的语句位置展开余额（见 [`INLINE_CALLER_SPLICE_NODE_BUDGET`]）。
-    /// 每个 caller 进入遍历前复位；`0` = 不限。
+    /// 每个 caller 进入遍历前复位；只有总预算为 0 时才不限。
     static CALLER_SPLICE_NODES_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// 当前 caller 的预算总量（`DCC_INLINE_TRACE` 打印实际用量）。
     static CALLER_SPLICE_NODES_TOTAL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -3115,36 +3115,23 @@ fn charge_expr_splice(nodes: usize) -> bool {
     })
 }
 
-/// 同 [`charge_expr_splice`]，但针对语句位置通道；余额 `0` 表示不限（默认）。
+/// 只有配置的总量为 0 才表示不限。有限预算恰好扣到 0 后仍须拒绝展开。
 fn charge_body_splice(nodes: usize) -> bool {
-    // caller 级预算先扣：巨型 caller 的整块搬运在源头截断，避免它把 AST 撑大后
-    // 再进 SSA（`sqlite3.c:balance` 的 5088 块就是这么来的）。
-    let caller_ok = CALLER_SPLICE_NODES_LEFT.with(|c| {
-        let left = c.get();
-        if left == 0 {
-            true
-        } else if left < nodes {
-            false
-        } else {
-            c.set(left - nodes);
-            true
-        }
-    });
-    if !caller_ok {
+    let caller_limited = CALLER_SPLICE_NODES_TOTAL.get() != 0;
+    let tu_limited = BODY_SPLICE_NODES_TOTAL.get() != 0;
+    let caller_left = CALLER_SPLICE_NODES_LEFT.get();
+    let tu_left = BODY_SPLICE_NODES_LEFT.get();
+    // 两级预算都足够时才扣费，避免被拒的调用点消耗另一侧的余额。
+    if (caller_limited && caller_left < nodes) || (tu_limited && tu_left < nodes) {
         return false;
     }
-    BODY_SPLICE_NODES_LEFT.with(|c| {
-        let left = c.get();
-        if left == 0 {
-            return true;
-        }
-        if left < nodes {
-            false
-        } else {
-            c.set(left - nodes);
-            true
-        }
-    })
+    if caller_limited {
+        CALLER_SPLICE_NODES_LEFT.set(caller_left - nodes);
+    }
+    if tu_limited {
+        BODY_SPLICE_NODES_LEFT.set(tu_left - nodes);
+    }
+    true
 }
 
 /// 表达式位置**非强制**整块展开（`({ … })` 绑定）的单个体上限：与逐表达式替换
@@ -3962,8 +3949,7 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
     {
         return InlineVerdict::Reject("表达式位置展开预算用完（尺寸护栏）");
     }
-    // 语句位置（非强制）同样受本 TU 的节点预算约束；默认余额 0 = 不限，
-    // 只有 `DCC_INLINE_BODY_TU_NODES=<n>` 打开时才可能走到拒绝。
+    // 语句位置（非强制）同时受单个调用方和整个翻译单元的节点预算约束。
     if !forced
         && matches!(req.mech, InlineMech::BodySplice)
         && req.position != InlinePos::Expr

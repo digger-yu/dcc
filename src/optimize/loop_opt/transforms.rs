@@ -1287,64 +1287,36 @@ fn detect_simple_for(
 /// 只递归 Block / If 两个容器 (与旧实现一致: 不下钻到循环体内, 因为分块一次就已
 /// 把内层结构重建完)。
 fn tile_block(block: &mut Block, tile_size: usize, ctr: &mut u32) {
-    let mut out = Vec::new();
-    for item in block.items.drain(..) {
-        if let BlockItem::Stmt(Stmt::For {
-            ref init,
-            ref cond,
-            ref step,
-            ref body,
-            ref span,
-        }) = item
-        {
-            if let Some(tiled) = try_tile_nest(init, cond, step, body, tile_size, ctr, span) {
-                out.push(tiled);
-                continue;
-            }
-        }
-        match item {
-            BlockItem::Stmt(Stmt::Block { mut b, span }) => {
-                tile_block(&mut b, tile_size, ctr);
-                out.push(BlockItem::Stmt(Stmt::Block { b, span }));
-            },
-            BlockItem::Stmt(Stmt::If {
-                cond,
-                then_,
-                else_,
-                span,
-            }) => {
-                let mut then_b = match *then_ {
-                    Stmt::Block { b, .. } => b,
-                    s => Block {
-                        items: vec![BlockItem::Stmt(s)],
-                        span: span.clone(),
-                    },
-                };
-                tile_block(&mut then_b, tile_size, ctr);
-                let else_b = else_.map(|e| -> Box<Stmt> {
-                    match *e {
-                        Stmt::Block { b, span } => {
-                            let mut bb = b;
-                            tile_block(&mut bb, tile_size, ctr);
-                            Box::new(Stmt::Block { b: bb, span })
-                        },
-                        s => Box::new(s),
-                    }
-                });
-                out.push(BlockItem::Stmt(Stmt::If {
-                    cond,
-                    then_: Box::new(Stmt::Block {
-                        b: then_b,
-                        span: span.clone(),
-                    }),
-                    else_: else_b,
-                    span,
-                }));
-            },
-            other => out.push(other),
+    for item in &mut block.items {
+        if let BlockItem::Stmt(stmt) = item {
+            tile_stmt(stmt, tile_size, ctr);
         }
     }
-    block.items = out;
+}
+
+// 原地访问分支，避免把无循环的单条语句包装成新块，使无循环模块保持原样。
+fn tile_stmt(stmt: &mut Stmt, tile_size: usize, ctr: &mut u32) {
+    match stmt {
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            span,
+        } => {
+            if let Some(tiled) = try_tile_nest(init, cond, step, body, tile_size, ctr, span) {
+                *stmt = tiled;
+            }
+        },
+        Stmt::Block { b, .. } => tile_block(b, tile_size, ctr),
+        Stmt::If { then_, else_, .. } => {
+            tile_stmt(then_, tile_size, ctr);
+            if let Some(other) = else_ {
+                tile_stmt(other, tile_size, ctr);
+            }
+        },
+        _ => {},
+    }
 }
 
 /// 检测「可安全分块」的计数 for: `for (int ivar = 0; ivar < 常量; ivar++)`。
@@ -1461,7 +1433,7 @@ fn try_tile_nest(
     tile_size: usize,
     ctr: &mut u32,
     span: &Span,
-) -> Option<BlockItem> {
+) -> Option<Stmt> {
     if tile_size < 2 {
         return None;
     }
@@ -1499,7 +1471,7 @@ fn try_tile_nest(
     if !tile_body_is_safe(inner_body, &[outer.0.name.name.as_str(), inner.0.name.name.as_str()]) {
         return None;
     }
-    Some(BlockItem::Stmt(build_blocked_nest(
+    Some(build_blocked_nest(
         &outer,
         &inner,
         &outer_cond,
@@ -1507,7 +1479,7 @@ fn try_tile_nest(
         tile_size,
         ctr,
         span,
-    )))
+    ))
 }
 
 /// 生成保序分段的三层循环 (外层逐字保留 + 一个块计数器 + 一个子循环, 体逐字保留)。

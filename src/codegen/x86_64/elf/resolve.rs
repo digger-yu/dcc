@@ -634,7 +634,7 @@ impl Codegen {
         }
 
         // 解析全局变量重定位 (使用最终符号表)
-        // 数据符号统一使用 R_X86_64_PC32 (RIP-relative), 不经过 GOT.
+        // 这里处理直接 RIP 相对引用。PIC 的 GOT 取址已由 pending_code_rels 处理。
         // TLS 变量也使用 PC32: 当前指令编码为 RIP-relative,
         // host linker 会正确解析 .tdata/.tbss 节内的 PC-relative 偏移.
         for (disp32_pos, var_name) in std::mem::take(&mut self.pending_data_rels) {

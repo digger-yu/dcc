@@ -458,10 +458,8 @@ fn item_has_unstructured_flow(item: &BlockItem) -> bool {
 
 /// 表达式子树里有没有非结构化流。两类：
 ///   * `Expr::LabelAddr`（`&&label`）：标签地址一旦被取走，跳它的边就不在 CFG 里；
-///     只有这一类才真正阻碍 SSA 重建（其他形态由 stmt 层判据处理）。
-///   * `Expr::StmtExpr`（`({...})`）：语句表达式的块里可以写 `goto` / 标签，
-///     但 SSA 管线已在 `build.rs` 里做了 `Expr::StmtExpr` 的处理，不再在此
-///     处额外拒收，以免漏掉本可进 SSA 的函数。
+///   * `Expr::StmtExpr`（`({...})`）：语句表达式也可能包含跳转和标签，
+///     包括内联带有提前返回的函数时引入的出口。
 ///
 /// 写成对 `Expr` 的**穷尽** `match`（无 `_` 臂）是故意的编译钉子：以后加变体不填
 /// 本函数就编不过，而不是静默少扫一类子树（`Stmt::Switch.prelude` 那一族漏扫就是同一
@@ -471,8 +469,7 @@ fn expr_has_unstructured(e: &Expr) -> bool {
     match e {
         // —— 直接命中 ——
         E::LabelAddr { .. } => true,
-        // 语句表达式：不再在此递归检查，SSA 管线已在 build.rs 中处理过
-        E::StmtExpr { .. } => false,
+        E::StmtExpr { block, .. } => has_unstructured_flow(block),
         // —— 叶子：不携带子表达式 ——
         E::Int { .. }
         | E::Float { .. }
@@ -538,13 +535,9 @@ fn init_item_has_unstructured(it: &InitItem) -> bool {
 
 fn stmt_has_unstructured_flow(s: &Stmt) -> bool {
     match s {
-        // Goto/Label 本身不再 automaticamente 判为 non-structured：
-        // SSA 管线已在 build.rs 中能处理这些语句，只在表达式里出现 &&label
-        // 或特定形态才拦截，避免漏掉本可进 SSA 的函数。
-        Stmt::Goto { .. } | Stmt::GotoIndirect { .. } | Stmt::Label { .. } => {
-            // 仅当表达式里有 &&label 才算非结构化；plain goto/label 由 SSA builder 处理
-            false
-        },
+        // 能建出 CFG 不代表能还原为结构化语句。跳转要由非结构化路径
+        // 判断能否线性重建，保留跨分支的标签和各条边上的 phi 赋值。
+        Stmt::Goto { .. } | Stmt::GotoIndirect { .. } | Stmt::Label { .. } => true,
         // 语句的**表达式槽**也要看：`return &&foo;` / `p = &&foo;` / `if (x) goto *p;`
         // 都不以控制流语句的形状出现，而下面每一项都自带一个表达式槽。
         Stmt::Expr { e, .. } => expr_has_unstructured(e),

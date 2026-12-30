@@ -298,9 +298,9 @@ pub struct Config {
     pub strict_aliasing: bool,
     /// -fno-strict-overflow: 关闭有符号溢出优化假设 (默认 true)
     pub strict_overflow: bool,
-    /// -fpic/-fPIC/-fpie/-fPIE: 位置无关代码模式。
+    /// -fpic/-fPIC: 位置无关代码模式。x86_64 通过 GOT 取得可抢占符号的地址。
     ///
-    /// 唯一的消费者是稠密 switch 的跳表降级（`ssa::structure`）：表项是
+    /// 另一个消费者是稠密 switch 的跳表降级（`ssa::structure`）：表项是
     /// `.quad 标号` 的**绝对** 64 位地址，在 PIC 产物里会发成 R_X86_64_64 ——
     /// EFI stub 明确禁止绝对重定位（`libstub/Makefile` 的 STUBCPY 检查会在
     /// vsprintf.o 上报错），而且 PIC 的本意就是「不绑定地址」。此模式下退回

@@ -1868,6 +1868,13 @@ impl Codegen {
         self.gen_expr(expr, Self::EVAL_BASE);
         self.emit_insn(&Insn::raw(&[0x8E, (seg_code & 7) << 3]));
     }
+    /// 内联 asm 操作数若指向 PIC 下需经 GOT 取址的可替换全局符号，
+    /// 相应的绑定/写回会借 r10/r11 作暂存，调用方需先保存再还原。
+    fn asm_global_needs_got_scratch(&self, name: &str) -> bool {
+        let resolved = self.resolve_global_key(name);
+        self.pic_needs_got(&resolved)
+    }
+
     fn prepare_asm_x87_binding(&mut self, expr: &Expr, st_idx: u8) {
         let _ = st_idx; // 仅作注释, 不影响本函数行为
         if let Expr::Ident { name, ty, .. } = expr {
@@ -1885,10 +1892,31 @@ impl Codegen {
                     Type::LongDouble => (0xDBu8, 0x2Du8),
                     _ => (0xDDu8, 0x05u8),
                 };
-                // 先发射再按 `pos()-4` 取 disp32（发射入口可能在本条之前插字节，
-                // 发射前算的绝对位置会整条失效）。与 `mem/access.rs` 同一口径。
-                self.emit_insn(&Insn::raw(&[opcode, modrm, 0, 0, 0, 0]));
-                self.push_global_float_rel(self.pos() - 4, &name.name);
+                let width: u8 = match effective_ty {
+                    Type::Float => 4,
+                    Type::LongDouble => 10,
+                    _ => 8,
+                };
+                let resolved = self.resolve_global_key(&name.name).to_string();
+                if self.relocatable && self.is_tls_global(&resolved) {
+                    self.emit_tls_rel_x87_load(&resolved, width);
+                } else if self.pic_needs_got(&resolved) {
+                    // r11 可能正被其它 asm 操作数占用：存取期间借出、事后还原。
+                    self.push(11);
+                    self.emit_got_symbol_addr(11, &resolved);
+                    self.emit_global_seg(&resolved);
+                    self.emit_insn(&Insn::x87_mem(
+                        crate::codegen::x86_64::opcode::X87Op::FldMem { width },
+                        11,
+                        0,
+                    ));
+                    self.pop(11);
+                } else {
+                    // 先发射再按 `pos()-4` 取 disp32（发射入口可能在本条之前插字节，
+                    // 发射前算的绝对位置会整条失效）。与 `mem/access.rs` 同一口径。
+                    self.emit_insn(&Insn::raw(&[opcode, modrm, 0, 0, 0, 0]));
+                    self.push_global_float_rel(self.pos() - 4, &name.name);
+                }
             } else {
                 let off = self.var_offset(&name.name);
                 self.emit_x87_fld_at(13, off as i32, &effective_ty);
@@ -1909,7 +1937,14 @@ impl Codegen {
                 // 局部优先: 与全局同名的参数/局部变量 (如 double b 与
                 // static float b[]) 必须走栈槽加载, 不得误入全局 rip 路径
                 if self.is_global_not_local(&name.name) {
+                    let save = self.asm_global_needs_got_scratch(&name.name);
+                    if save {
+                        self.push(11);
+                    }
                     self.emit_global_float_to_xmm_typed(xmm, &name.name, ty);
+                    if save {
+                        self.pop(11);
+                    }
                 } else {
                     let off = self.var_offset(&name.name);
                     let effective_ty = if let Type::Imaginary(ref inner) = ty {
@@ -2171,9 +2206,29 @@ impl Codegen {
                     Type::LongDouble => (0xDBu8, 0x3Du8),
                     _ => (0xDDu8, 0x1Du8),
                 };
-                // 同上：先发射再取 disp32。
-                self.emit_insn(&Insn::raw(&[opcode, modrm, 0, 0, 0, 0]));
-                self.push_global_float_rel(self.pos() - 4, &name.name);
+                let width: u8 = match effective_ty {
+                    Type::Float => 4,
+                    Type::LongDouble => 10,
+                    _ => 8,
+                };
+                let resolved = self.resolve_global_key(&name.name).to_string();
+                if self.relocatable && self.is_tls_global(&resolved) {
+                    self.emit_tls_rel_x87_store(&resolved, width);
+                } else if self.pic_needs_got(&resolved) {
+                    self.push(11);
+                    self.emit_got_symbol_addr(11, &resolved);
+                    self.emit_global_seg(&resolved);
+                    self.emit_insn(&Insn::x87_mem(
+                        crate::codegen::x86_64::opcode::X87Op::FstpMem { width },
+                        11,
+                        0,
+                    ));
+                    self.pop(11);
+                } else {
+                    // 同上：先发射再取 disp32。
+                    self.emit_insn(&Insn::raw(&[opcode, modrm, 0, 0, 0, 0]));
+                    self.push_global_float_rel(self.pos() - 4, &name.name);
+                }
             } else {
                 let off = self.var_offset(&name.name);
                 self.emit_x87_fstp_at(13, off as i32, &effective_ty);
@@ -2282,9 +2337,23 @@ impl Codegen {
                     } else {
                         Type::Double
                     };
+                    let save = self.asm_global_needs_got_scratch(&name.name);
+                    if save {
+                        self.push(11);
+                    }
                     self.emit_xmm_to_global_float_typed(reg, &name.name, &src_ty, &effective_ty);
+                    if save {
+                        self.pop(11);
+                    }
                 } else {
+                    let save = self.asm_global_needs_got_scratch(&name.name);
+                    if save {
+                        self.push(11);
+                    }
                     self.emit_global_float_store_from_xmm(reg, &name.name, &effective_ty);
+                    if save {
+                        self.pop(11);
+                    }
                 }
             } else {
                 let off = self.var_offset(&name.name);
@@ -2309,7 +2378,18 @@ impl Codegen {
         // 全局变量写回：使用 RIP-relative store，不得走 var_offset 栈槽路径
         // (pr98096.c 里 "+r"(i) 全局触发 E1134/E1133)。
         if self.is_global_not_local(&name.name) {
+            // PIC 存储会借 r10/r11 之一作 GOT/地址暂存；内联 asm 的其它输出可能
+            // 仍住在这两个号里，保存/还原后再写回。
+            let save = self.asm_global_needs_got_scratch(&name.name);
+            if save {
+                self.push(10);
+                self.push(11);
+            }
             self.emit_global_store(reg, &name.name);
+            if save {
+                self.pop(11);
+                self.pop(10);
+            }
             return;
         }
         // 变量绑在寄存器里（用户的 `register asm`，或自动分配）时，它的家

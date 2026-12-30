@@ -4297,6 +4297,57 @@ fn shared_library_is_loadable_and_exports_symbols() {
     let _ = fs::remove_file(&host_exe);
 }
 
+/// SQLite 分文件构建会同时取外部常量表、全局变量和本地对象的地址。
+#[test]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn pic_addresses_respect_symbol_binding() {
+    let source = r#"
+extern const unsigned char table[];
+int total = 10;
+static int private_value = 5;
+__attribute__((visibility("hidden"))) int internal_data = 2;
+int *get_private(void) { return &private_value; }
+int *get_internal(void) { return &internal_data; }
+int *get_total(void) { return &total; }
+int accumulate(int index) { total += table[index]; return total; }
+typedef int (*op)(int);
+op callback(void) { return accumulate; }
+"#;
+    let dir = std::env::temp_dir();
+    let src = dir.join(format!("dcc-pic-addr-{}.c", temp_tag()));
+    let obj = src.with_extension("o");
+    fs::write(&src, source).unwrap();
+    for flag in ["-fPIC", "-fpic", "-fno-pic"] {
+        let pic = flag != "-fno-pic";
+        let first = if pic { "-fno-pic" } else { "-fPIC" };
+        let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+            .args(["-O2", first, flag, "-c", "-o"])
+            .arg(&obj)
+            .arg(&src)
+            .env_remove("DCC_MIR_FALLBACK")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flag}: {}", String::from_utf8_lossy(&out.stderr));
+        let rels = readelf_relocations(&obj);
+        for (name, got) in [
+            ("table", pic),
+            ("total", pic),
+            ("accumulate", pic),
+            ("private_value", false),
+            ("internal_data", false),
+        ] {
+            let mut rows = rels
+                .lines()
+                .filter(|l| l.split_whitespace().nth(4) == Some(name))
+                .peekable();
+            assert!(rows.peek().is_some(), "{flag}: missing {name}: {rels}");
+            assert!(rows.all(|l| l.contains("GOTPCREL") == got), "{flag}: {name}: {rels}");
+        }
+    }
+    let _ = fs::remove_file(src);
+    let _ = fs::remove_file(obj);
+}
+
 /// 共享库对**宿主未定义符号**必须放行，留给加载期绑定。
 ///
 /// 这是 Lua C 模块的常态：`luaopen_lib1_sub` 里调 `lua_gettop` 等 12 个 `lua_*`，
@@ -4315,7 +4366,10 @@ fn shared_library_leaves_undefined_symbols_for_runtime_binding() {
     let so = dir.join(format!("lib{stem}.so"));
     fs::write(
         &src,
-        "extern int host_export(void);\nint shared_call_host(void) { return host_export() + 1; }\n",
+        "extern int host_export(void);\n\
+         extern const unsigned char host_table[];\n\
+         int shared_bias = 100;\n\
+         int shared_call_host(void) { return host_export() + host_table[1] + shared_bias; }\n",
     )
     .expect("write fixture");
     let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
@@ -4330,7 +4384,7 @@ fn shared_library_leaves_undefined_symbols_for_runtime_binding() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 宿主定义 `host_export` 并以 `-Wl,-E` 导出（与 lua 主程序的构建同形），
+    // 宿主导出函数和数据，并用自己的 shared_bias 覆盖库内的同名变量。
     // 再按 `-L/-l` 直接链 `.so`；加载期由 RUNPATH 找到模块、由主程序的动态
     // 符号表满足 `host_export`。全链无 `#include`。
     let host_src = dir.join(format!("dcc-shared-undef-host-{tag}.c"));
@@ -4338,7 +4392,9 @@ fn shared_library_leaves_undefined_symbols_for_runtime_binding() {
     fs::write(
         &host_src,
         "extern int shared_call_host(void);\n\
-         int host_export(void) { return 41; }\n\
+         int host_export(void) { return 39; }\n\
+         const unsigned char host_table[] = { 4, 1 };\n\
+         int shared_bias = 2;\n\
          int main(void) { return shared_call_host() == 42 ? 0 : 1; }\n",
     )
     .expect("write host fixture");

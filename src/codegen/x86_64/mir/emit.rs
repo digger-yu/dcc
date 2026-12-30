@@ -4454,7 +4454,12 @@ fn optimize_mir_ssa(
 ) {
     let t = std::time::Instant::now();
     let mut ran = false;
-    if sigs.ssa_pass_funcs.contains(f.name.name.as_str()) {
+    // AST admission cannot predict the CFG size after switch and goto lowering.
+    // Apply the same block budget as the AST round trip before VRP allocates
+    // per-edge range maps (e.g. sqlite3VdbeExec). MIR lowering still runs.
+    if sigs.ssa_pass_funcs.contains(f.name.name.as_str())
+        && (cg.opt_level == 0 || ssa.blocks.len() <= crate::ssa::structure::MAX_SSA_BLOCKS)
+    {
         ssa.fenv_access = sigs.fenv_access;
         // O1 gets the full per-function SSA pipeline in MIR as well; the old
         // contract only ran die/dbe, which left O1 1.3-1.4x slower than gcc.

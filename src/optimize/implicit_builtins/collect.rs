@@ -39,7 +39,15 @@ pub fn rewrite(prog: &mut Program, fast_math: bool) {
                 // （`execute/20030125-1.c` 的 `__attribute__((weak)) floor` 就是
                 // 这个形状：定义体里 abort()，但判据要求编译器折掉/内联调用）。
                 // 强定义仍然保护：TU 里真实的实现优先于内建。
-                if f.body.is_some() && !f.is_weak {
+                // 原型不符时也保留原名，避免常量实参在 MIR 之前就被折叠。
+                let incompatible = crate::libm_builtins::inline_math_signature(&f.name.name)
+                    .is_some_and(|(ty, arity)| {
+                        f.is_variadic
+                            || f.ret_ty != ty
+                            || f.params.len() != arity
+                            || f.params.iter().any(|p| p.ty != ty)
+                    });
+                if (f.body.is_some() && !f.is_weak) || incompatible {
                     globals.insert(f.name.name.to_string());
                 }
             },

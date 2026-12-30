@@ -53,6 +53,7 @@ impl Codegen {
     pub(in crate::codegen::x86_64) fn parallel_emit_ctx(&self) -> ParallelEmitCtx {
         ParallelEmitCtx {
             target: self.target.clone(),
+            pic_local_symbols: self.pic_local_symbols.clone(),
             relocatable: self.relocatable,
             function_sections: self.function_sections,
             emit_asm_text: self.emit_asm_text,
@@ -174,6 +175,7 @@ impl Codegen {
         cg.mir_tu_eligible = ctx.mir_tu_eligible;
         cg.line_map = ctx.line_map.clone();
         cg.globals_raw = ctx.globals_raw.clone();
+        cg.pic_local_symbols = ctx.pic_local_symbols.clone();
         // worker 重建 Codegen 时段表必须同时回位，否则段前缀只在主线程路径上出现
         cg.global_seg = ctx.global_seg.clone();
         cg.static_local_map = ctx.static_local_map.clone();

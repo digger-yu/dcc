@@ -3943,6 +3943,58 @@ int main(void)
     }
 }
 
+/// SQLite 的二分查找：两臂各更新一个边界，经不同长度的空跳转链汇合。
+/// 若穿线时丢掉一条 phi 入边，下一次迭代会重复访问同一个位置。
+#[test]
+#[cfg(unix)]
+fn jump_threading_binary_search_keeps_both_bounds() {
+    let src = r#"
+#include <stdio.h>
+__attribute__((noinline)) int locate(const int *a, int count, int key) {
+    int lo = 0, hi = count - 1, mid = hi >> 1;
+    for (;;) {
+        if (mid < 0 || mid >= count) return -100;
+        int v = a[mid];
+        if (v < key) {
+            lo = mid + 1;
+            if (lo > hi) return -1;
+        } else if (v > key) {
+            hi = mid - 1;
+            if (lo > hi) return -2;
+        } else {
+            return mid;
+        }
+        int next = (lo + hi) >> 1;
+        if (next == mid) return -3;
+        mid = next;
+    }
+}
+int main(void) {
+    int a[] = {2, 4, 6, 8, 10, 12, 14};
+    for (int i = 0; i < 16; ++i) printf("%d ", locate(a, 7, i));
+    return 0;
+}
+"#;
+    for opt in ["-O2", "-O3"] {
+        // Cargo 的测试默认允许 MIR 回退。显式走命令行默认的统一 SSA 路径。
+        let (out, exe) = run_compile_and_run_env(
+            "jt-binary-search",
+            src,
+            &[opt],
+            &[("DCC_UNIFIED_SSA", "1"), ("DCC_MIR_FALLBACK", "0")],
+        );
+        assert!(out.status.success(), "{opt}: {}", String::from_utf8_lossy(&out.stderr));
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{opt}");
+        assert_eq!(
+            String::from_utf8_lossy(&stdout),
+            "-2 -2 0 -1 1 -2 2 -1 3 -2 4 -1 5 -2 6 -1 ",
+            "{opt}"
+        );
+    }
+}
+
 /// `for` 首次条件在编译期恒假、init 为**表达式**：循环体一次都不该执行。
 ///
 /// builder 在循环之后沿用「体内最后那个版本」(`out.2`)，但首次条件
