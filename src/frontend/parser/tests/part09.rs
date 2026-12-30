@@ -1341,8 +1341,9 @@ fn d1024_arguments_gcc_accepts_are_never_asked() {
         ("E3", "void h(int *); int g(void){ h((int) 0); return 0; }"),
         ("E7", "void h(int); int g(void){ h(0); return 0; }"),
         ("F1", "typedef union { void *ptr; int *iptr; } __attribute__((transparent_union)) any_ptr; int take(any_ptr p); int g(void *v){ return take(v); }"),
+        ("G1", "void h(_Bool); int g(int *p){ h(p); return 0; }"),
     ];
-    assert_eq!(cases.len(), 27, "反面锚枚数与尺不符");
+    assert_eq!(cases.len(), 28, "反面锚枚数与尺不符");
     for (tag, s) in cases {
         for c23 in [true, false] {
             assert!(

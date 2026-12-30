@@ -2820,7 +2820,7 @@ impl<'a> Ctx<'a> {
         };
         if let Some(name) = direct.as_deref() {
             match name {
-                "__builtin_va_start" => {
+                "__builtin_va_start" | "__builtin_c23_va_start" => {
                     self.emit_va_start(args, span);
                     return;
                 },

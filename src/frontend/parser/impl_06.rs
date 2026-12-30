@@ -1648,6 +1648,13 @@ impl<'a> Parser<'a> {
             if matches!(actual, Type::Void) || Self::d1003_void_val(arg).is_some() {
                 continue;
             }
+            // 形参是 `_Bool` ⇒ 任意标量（含指针）按 C11 6.3.1.2p2 隐式转真值，宿主一字
+            // 不问。glibc C23 `<assert.h>` 的 `assert(...)` 用
+            // `sizeof(__assert_single_arg(__VA_ARGS__))` 做单表达式校验，指针实参因此会
+            // 落到这一格（sqlite3 3.55 的 `assert(g.pStmt)`）。
+            if matches!(param, Type::Bool) && Self::d1024_is_scalar(&actual) {
+                continue;
+            }
             // 两臂都是**算术**（含枚举、`_Bool`、复数）⇒ 宿主一字不问（实测 `A3`/`A4`/`A19`/`A20`/
             // `A21`/`A22`/`B8`/`B9`/`B11`/`C11` 逐枚 `rc=0` 零句）；这一问只管指针与非指针、
             // 指针与指针、以及非标量那一族。

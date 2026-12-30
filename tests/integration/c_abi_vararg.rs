@@ -1,5 +1,30 @@
 // included from tests/integration/main.rs — not a standalone cargo target
 
+/// C23 `<stdarg.h>` 展开的 `__builtin_c23_va_start` 必须与
+/// `__builtin_va_start` 等价; MIR 曾只认后者, 导致 GNU23 下所有变参函数 E0323.
+#[test]
+fn va_arg_c23_builtin_alias() {
+    let src = VA_LIST_TYPEDEF.to_string()
+        + "int sum_c23(int n, ...) {\n\
+           va_list ap;\n\
+           __builtin_c23_va_start(ap, n);\n\
+           int s = 0;\n\
+           for (int i = 0; i < n; i++) s += __builtin_va_arg(ap, int);\n\
+           __builtin_va_end(ap);\n\
+           return s;\n\
+           }\n\
+           int main(void) { return sum_c23(3, 10, 20, 30) - 60; }\n";
+    let (output, exe) = run_compile_and_run("va-arg-c23-start", &src);
+    assert!(
+        output.status.success(),
+        "compile stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let code = run_exe(&exe);
+    let _ = fs::remove_file(exe);
+    assert_eq!(code, 0, "expected sum_c23(3, 10, 20, 30) == 60");
+}
+
 /// x86_64 va_arg GP 寄存器路径 (1-5 变参全部在 GP 寄存器).
 /// 修复前 overflow 偏移多 8 字节, 5+ 变参会读到错误参数.
 #[test]

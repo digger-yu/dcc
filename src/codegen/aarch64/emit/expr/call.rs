@@ -12,7 +12,7 @@ impl Aarch64Codegen {
         // 调用形式: __builtin_va_start(ap, last) — 2 个参数 (children[1..] = [ap, last])
         //           __builtin_va_end(ap)         — 1 个参数 (children[1..] = [ap])
         let callee = self.callee_name(&expr.children[0]);
-        if callee == "__builtin_va_start" {
+        if callee == "__builtin_va_start" || callee == "__builtin_c23_va_start" {
             if let Some(ap_expr) = expr.children.get(1) {
                 if let ExprKind::Local(ref ap_name) = ap_expr.kind {
                     self.gen_va_start(ap_name);

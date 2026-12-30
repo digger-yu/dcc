@@ -116,7 +116,7 @@ impl ArmCodegen {
                 // (否则链接期报 undefined reference to __builtin_va_start)。
                 if let Expr::Ident { name, .. } = callee.as_ref() {
                     match name.name.as_str() {
-                        "__builtin_va_start" => {
+                        "__builtin_va_start" | "__builtin_c23_va_start" => {
                             if let Some(Expr::Ident { name: ap, .. }) = args.first() {
                                 let ap_off = *self.locals.get(ap.name.as_str()).unwrap_or(&0);
                                 self.gen_va_start(ap_off);

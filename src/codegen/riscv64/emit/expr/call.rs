@@ -15,7 +15,7 @@ impl Riscv64Codegen {
             ExprKind::Local(ref n) => n.clone(),
             _ => "unknown".to_string(),
         };
-        if callee == "__builtin_va_start" {
+        if callee == "__builtin_va_start" || callee == "__builtin_c23_va_start" {
             if let Some(ap_expr) = expr.children.get(1) {
                 if let ExprKind::Local(ref ap_name) = ap_expr.kind {
                     self.gen_va_start(ap_name);

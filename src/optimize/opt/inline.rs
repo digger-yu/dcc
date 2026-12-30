@@ -3152,6 +3152,7 @@ fn splicable_scan_ok(acc: &InlineScan) -> bool {
 /// “内联之后才能算出来”的那一族，扔掉它们等于抹掉 gcc 的整个常量折叠收益。
 const INLINE_SPLICE_BLOCKING_BUILTINS: &[&str] = &[
     "__builtin_va_start",
+    "__builtin_c23_va_start",
     "__builtin_va_end",
     "__builtin_va_copy",
     "__builtin_va_arg",

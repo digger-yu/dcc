@@ -7342,7 +7342,7 @@ impl<'a> Lowerer<'a> {
                 }
                 Some(())
             },
-            "__builtin_va_start" => {
+            "__builtin_va_start" | "__builtin_c23_va_start" => {
                 let ap_addr = self.operand_as_address(args.first()?, span)?;
                 let slot = self.va_reg_save_slot?;
                 let reg_save = self.frame_addr(slot, span);
@@ -18429,6 +18429,7 @@ fn mir_builtin_supported(name: &str) -> bool {
             | "__builtin_huge_valf64x"
             | "__builtin_huge_valf128"
             | "__builtin_va_start"
+            | "__builtin_c23_va_start"
             | "__builtin_va_end"
             | "__builtin_va_copy"
             | "__builtin_prefetch"

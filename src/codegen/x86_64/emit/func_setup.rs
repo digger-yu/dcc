@@ -3846,7 +3846,9 @@ impl Codegen {
                 if let (E::Ident { name: cn, .. }, Some(E::Ident { name: an, ty, .. })) =
                     (&**callee, args.first())
                 {
-                    if cn.name == "__builtin_va_start" && matches!(ty, Type::Array(_, _)) {
+                    if (cn.name == "__builtin_va_start" || cn.name == "__builtin_c23_va_start")
+                        && matches!(ty, Type::Array(_, _))
+                    {
                         need.push_ap(an.name.to_string());
                     }
                 }
