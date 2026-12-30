@@ -1638,7 +1638,10 @@ struct SpecTarget {
 /// are redirected to the clone.  The clone is marked `noinline` so it remains
 /// a stable optimization unit and downstream branch folding rewrites its body.
 pub fn specialize(module: &mut Module, level: u8) -> bool {
-    if level < 2 {
+    // 现在在 -O1 起也运行：常量参数专业化让 downstream fold_constants
+    // 能把 `__builtin_constant_p(非常量实参)` 折成 0，这在 -O1 对链接期
+    // 稳定性很重要。较高档位保留额外的保守判据。
+    if level < 1 {
         return false;
     }
     let prog = module.source_mut();
