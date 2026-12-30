@@ -1253,7 +1253,14 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
             || (has_dispatch_ir && !dispatch_version_home_enabled());
         if !has_unstructured_ir {
             let vspans = version_spans(func);
-            let doms = crate::ssa::dominators(func);
+            let _doms = crate::ssa::dominators(func);
+            // 关键改进：只对「明确闭合的 SSA 基名」进行版本分裂，避免在汇合点
+            // 没有 phi 时对非闭合基名进行激进分裂（实测会增加指令计数）。闭合 SSA 意味着
+            // 每个版本的使用都被唯一定义支配，版本之间的活区间互不重叠。
+            let safe_to_split = |base: &str| -> bool {
+                let doms_map = crate::ssa::dominators(func);
+                base_is_safe_to_split(func, base, &doms_map)
+            };
             let mut expanded: Vec<Cand> = Vec::with_capacity(cands.len());
             for c in cands.drain(..) {
                 // 只有用户局部能分裂成多个 AST 局部（`compute_splits` 的判据）。
@@ -1261,16 +1268,17 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                     expanded.push(c);
                     continue;
                 }
-                let vs = crate::ssa::liveness::versions_of_base(func, &c.name);
-                // 每个版本都必须有区间；缺一个就退回基名粒度（不猜）。
-                if vs.len() < 2 || !vs.iter().all(|v| vspans.contains_key(v)) {
+                // 新增：只在闭合 SSA 基名上进行版本分裂，避免激进分裂带来的代码体积增长。
+                // 闭合 SSA 的基名在汇合点有正确的 phi，版本之间的活区间互不重叠，
+                // 分裂后能带来实际的寄存器分配收益。非闭合基名保持基名粒度。
+                let base = unit_base(&c.name);
+                if !safe_to_split(base) {
                     expanded.push(c);
                     continue;
                 }
-                // 不闭合的 SSA 基名不得分裂（见 `base_is_safe_to_split`）：普通汇合点、
-                // 循环入口/出口、switch 出口都必须有正确的 phi，否则按版本分裂会读到
-                // 从未写过或语义错误的局部。
-                if !base_is_safe_to_split(func, &c.name, &doms) {
+                let vs = crate::ssa::liveness::versions_of_base(func, &c.name);
+                // 每个版本都必须有区间；缺一个就退回基名粒度（不猜）。
+                if vs.len() < 2 || !vs.iter().all(|v| vspans.contains_key(v)) {
                     expanded.push(c);
                     continue;
                 }

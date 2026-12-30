@@ -855,11 +855,13 @@ pub fn compute_bases_filtered(
 /// ∀ 不干涉判定。
 pub fn versions_of_base(func: &Function, base: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    // 先收集形参版本（入口处的定义）
     for p in &func.params {
         if p.base == base {
             out.push(p.name());
         }
     }
+    // 扫描所有块的 phi 和指令 dest
     for bb in func.blocks.values() {
         for phi in &bb.phis {
             if phi.dest.base == base {
@@ -867,6 +869,17 @@ pub fn versions_of_base(func: &Function, base: &str) -> Vec<String> {
             }
         }
         for inst in &bb.insts {
+            if let Some(d) = &inst.dest {
+                if d.base == base {
+                    out.push(d.name());
+                }
+            }
+        }
+    }
+    // 新增：检查入口块的第一条指令，捕获形参版本（它们由调用约定定义，
+    // 可能不出现在任何 phi/inst.dest，确保 spans_call 与 cross_call_bases 一致）
+    if let Some(first_bb) = func.block_order.first().and_then(|n| func.blocks.get(n)) {
+        for inst in &first_bb.insts {
             if let Some(d) = &inst.dest {
                 if d.base == base {
                     out.push(d.name());
