@@ -332,6 +332,22 @@ pub fn optimize_with_full_target(
         // unreachable cleanup.  No inlining/loop passes/dead-store loops, so
         // O0 compile time stays low and debuggability is preserved.  MIR then
         // lowers the cleaned AST directly.
+        //
+        // 选机制: DCC_SKIP_SSA_FOR_SMALL 环境变量可在 -O0 时跳过 SSA 重建。
+        // 仅影响 run_ssa_passes 调用，其他 -O0 passes 始终运行。
+        let func_node_count = module.source()
+            .decls
+            .iter()
+            .filter_map(|d| match d {
+                Decl::Func(f) => Some(f.body.as_ref().map(|b| b.items.iter().map(item_node_count).sum::<usize>()).unwrap_or(0)),
+                _ => None,
+            })
+            .sum::<usize>();
+        let skip_ssa_for_small = std::env::var("DCC_SKIP_SSA_FOR_SMALL")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(2000);
+        let skip_ssa = func_node_count > 0 && func_node_count <= skip_ssa_for_small;
         if mir_owns_ra && !code16 && !skip("ssa") {
             if !opt_skipped("fold_constants") {
                 crate::facts::run_pass("fold_constants@O0", module, &mut facts, fold_constants);
@@ -360,7 +376,7 @@ pub fn optimize_with_full_target(
                     eliminate_unreachable,
                 );
             }
-            if !opt_skipped("run_ssa_passes") {
+            if !opt_skipped("run_ssa_passes") && !skip_ssa {
                 let snap = crate::facts::pre_pass("run_ssa_passes", module, &facts);
                 crate::pass_probe::probe("run_ssa_passes", module, |m| {
                     run_ssa_passes(

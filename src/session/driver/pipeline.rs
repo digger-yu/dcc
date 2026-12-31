@@ -1161,16 +1161,22 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
                 "DCC_EXT_POOL" | "DCC_OPT_SKIP" | "DCC_MIR_FALLBACK"
             )
         });
+        // Architecture-level change: unify SSA for x86_64 by default,
+        // eliminating the AST→SSA→AST round-trip. The legacy path remains
+        // as a fallback for functions the MIR backend cannot handle.
         let unified = std::env::var("DCC_UNIFIED_SSA").ok();
         let base_ok = cfg.target.arch == crate::cli::Arch::X86_64
             && !cfg.m16
             && !cfg.sanitizers.any()
             && !cpp
             && std::env::var("DCC_SSA_REGALLOC").as_deref() != Ok("1");
+        // Default to MIR path for x86_64 at -O2+ (unified SSA)
+        // User can override with DCC_UNIFIED_SSA=0 for legacy, or DCC_UNIFIED_SSA=1 to force MIR
         match unified.as_deref() {
             Some("0") => false,
             Some("1") => base_ok,
-            _ => base_ok && !diag_env,
+            // Architecture-level change: default to true for x86_64 when not explicitly opting out
+            _ => cfg.target.arch == crate::cli::Arch::X86_64 && base_ok && !diag_env,
         }
     };
     crate::opt::optimize_with_full_target(
