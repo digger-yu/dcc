@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod tybox_alias;
 pub mod ast_asm;
 #[cfg(test)]
 pub mod ast_tests;

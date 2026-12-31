@@ -1605,6 +1605,7 @@ fn run_ssa_pass_on_func(
                     home_params: home_param_names(f, home_params_on),
                     escaped_names: escaped_names.clone(),
                     opt_level: level,
+                    regalloc_mode: crate::ssa::regalloc::regalloc_mode_on(),
                 };
                 let plan = {
                     let _s = crate::pass_probe::span("run_ssa_passes#plan_only");
@@ -1713,6 +1714,7 @@ fn run_ssa_pass_on_func(
                 home_params: home_param_names(f, home_params_on),
                 escaped_names: escaped_names.clone(),
                 opt_level: level,
+                regalloc_mode: crate::ssa::regalloc::regalloc_mode_on(),
             };
             let _s = crate::pass_probe::span("run_ssa_passes#regalloc_plan");
             f.body
@@ -1834,6 +1836,7 @@ fn run_ssa_pass_on_func(
                     home_params: home_param_names(f, home_params_on),
                     escaped_names: escaped_names.clone(),
                     opt_level: level,
+                    regalloc_mode: crate::ssa::regalloc::regalloc_mode_on(),
                 };
                 let plan = {
                     let _s = crate::pass_probe::span("run_ssa_passes#plan_only_cond_home");

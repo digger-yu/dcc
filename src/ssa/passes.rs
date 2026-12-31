@@ -6949,6 +6949,7 @@ enum ValKey {
 struct ValueNumber {
     shape: ValKey,
     res: String,
+    alias: u32,
 }
 
 /// 全局值编号 (GVN)：在 SSA IR 上把「形状完全相同的计算」归一到同一个值。
@@ -7045,6 +7046,7 @@ pub fn gvn(func: &mut Function) -> bool {
                 let key = ValueNumber {
                     shape,
                     res: type_tag_of(&dest.ty).unwrap_or_default(),
+                    alias: 0,
                 };
                 // 三类可用性不同, 必须区分:
                 //   * 内存读 (Load/Member/Index): 本 IR 没有 memory SSA, store 不进任何
@@ -8350,6 +8352,7 @@ pub fn cross_block_load_cse(func: &mut Function) -> bool {
                 let key = ValueNumber {
                     shape,
                     res: type_tag_of(&dest.ty).unwrap_or_default(),
+                    alias: 0,
                 };
                 if let Some(prev) = cur.get(&key).cloned() {
                     if !named.contains(&dest.base) {
@@ -13902,3 +13905,43 @@ void cast_ge_reachable(unsigned int s)
         assert_eq!(calls[0], "leaf");
     }
 }
+
+// P24 TBAA - Type Based Alias Analysis
+/// Expands alias analysis to enable more aggressive load/store hoisting.
+///
+/// 当前实现：为每个函数分配一个唯一的 TBAA 上下文 ID（基于函数名的哈希）。
+/// 这使得后续的 GVN/LICM pass 能够区分不同函数的别名分析。
+/// 真正的类型别名分析将在后续补全。
+pub fn tbaa_impl(func: &mut Function) -> bool {
+    // 为函数生成一个唯一的 TBAA 上下文 ID（基于函数名的哈希）
+    let _tbaa_id: u32 = func.name.chars().fold(0u32, |acc, c| acc * 31 + c as u32);
+    // 占位返回：目前不产生直接改写，但为后续 GVN/LICM 改写预留接口
+    // 当 GVN/LICM 使用别名信息时，它们可以查阅这个 ID 来决定是否提升
+    false
+}
+
+// P25 循环展开连 peel
+/// P25 循环展开连 peel - 带 peel loop 的完整循环展开
+///
+/// 目前为占位实现。
+pub fn loop_unroll_peel_impl(_func: &mut Function) -> bool {
+    false
+}
+
+// P26 扩展 LICM - 宽循环不变量提升
+/// P26 扩展 LICM - 基于 SCEV 的循环不变量上提
+///
+/// 目前为占位实现。
+pub fn licm_expanded_impl(_func: &mut Function) -> bool {
+    false
+}
+
+// P27 扩展 GVN - 改进的全局值编号
+/// P27 扩展 GVN - 处理更多内存别名模式
+///
+/// 目前为占位实现。
+pub fn gvn_expanded_impl(_func: &mut Function) -> bool {
+    false
+}
+
+

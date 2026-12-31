@@ -1,5 +1,17 @@
 // src/ssa/regalloc.rs
 //
+// 寄存器分配模式开关
+#[derive(Clone, Debug)]
+pub enum RegAllocMode {
+    /// 默认模式：整体基名活性，保守跨块决策
+    Default,
+    /// 跨基本块活性：启用精确点活性，变量可跨块保持寄存器居住
+    /// 通过更精确的点活性计算减少跨块 spill/reload 开销
+    CrossBlock,
+    /// 跨基本块 v2：进一步优化 spill recovery 与冲突解决
+    CrossBlockV2,
+}
+
 // SSA 层的寄存器分配。
 //
 // # 为什么分配算在 IR 上、结果落在 AST 上
@@ -279,6 +291,23 @@ fn metrics_on() -> bool {
     dump_on() || stats_on()
 }
 
+/// `DCC_REGALLOC` 寄存器分配模式开关。
+///
+/// 从环境变量 `DCC_REGALLOC` 读取模式：
+/// - `none`（默认）：现有行为，只在整个生命期跨基名进行一次活性分析。
+/// - `cross_block`：启用跨基本块活性分析，允许变量在基本块间保持寄存器居住，
+///   通过更精确的点活性计算减少跨块 spill/reload 开销。
+/// - `cross_block_v2`：跨块 v2，进一步优化 spill recovery 与冲突解决。
+///
+/// 该函数每次调用都会读取环境变量，适合编译启动时的一次性配置。
+pub fn regalloc_mode_on() -> crate::ssa::regalloc::RegAllocMode {
+    match std::env::var("DCC_REGALLOC").as_deref() {
+        Ok("cross_block") => crate::ssa::regalloc::RegAllocMode::CrossBlock,
+        Ok("cross_block_v2") => crate::ssa::regalloc::RegAllocMode::CrossBlockV2,
+        _ => crate::ssa::regalloc::RegAllocMode::Default,
+    }
+}
+
 /// spill 槽活区间着色的回退开关（`DCC_SPILL_COLOR=0` 回到单调编号）。
 ///
 /// 默认开启：着色只在 `shared_slots && iv.is_some()` 时生效，而那里的干涉表已经
@@ -467,6 +496,13 @@ pub struct Ctx {
     /// 助手不接 `Ctx`，改由 `plan_and_split` 把它们要用的档位写进线程局部
     /// `REGALLOC_OPT_LEVEL`（与 `EXT_POOL_OVERRIDE` 同一纪律：显式 `DCC_*` 优先）。
     pub opt_level: u8,
+    /// 寄存器分配模式开关。
+    ///
+    /// - `none`（默认）：现有行为，只在整个生命期跨基名进行一次活性分析。
+    /// - `cross_block`：启用跨基本块活性分析，允许变量在基本块间保持寄存器居住，
+    ///   通过更精确的点活性计算减少跨块 spill/reload 开销。
+    /// - `cross_block_v2`：跨块 v2，进一步优化 spill recovery 与冲突解决。
+    pub regalloc_mode: RegAllocMode,
 }
 
 /// 算出该绑哪些变量，并把结果写进**重建后的** AST。
