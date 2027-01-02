@@ -45,6 +45,7 @@
 | 文件 | 内容 |
 |------|------|
 | [`docs/design/alloc-arena-interning-plan.md`](design/alloc-arena-interning-plan.md) | 分配策略重构：arena + interning |
+| [`docs/design/DCC_RUNTIME_PERF_ARCHITECTURE_PLAN.md`](design/DCC_RUNTIME_PERF_ARCHITECTURE_PLAN.md) | DCC vs GCC 运行时性能差距的 P1-P6 架构级重构计划 |
 | [`docs/design/arch-perf-refactor-plan.md`](design/arch-perf-refactor-plan.md) | 架构级性能重构方案 |
 | [`docs/design/compile-perf-ssa-ast-mir-plan.md`](design/compile-perf-ssa-ast-mir-plan.md) | SSA→AST→MIR 编译性能路线与实施记录 |
 | [`docs/design/cross-block-regalloc-plan.md`](design/cross-block-regalloc-plan.md) | 跨块寄存器分配器 |
