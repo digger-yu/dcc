@@ -308,7 +308,7 @@ fn estimate_inline_cost(f: &FuncDecl, body: &Block, args: &[Expr]) -> usize {
     //   • is_cold →  multiply by 5  (cold functions should not be inlined)
     //   • otherwise →  no change (preserves backward compatibility for existing tests)
     if f.is_hot {
-        total_cost = total_cost.saturating_div(2.max(1));
+        total_cost = total_cost.saturating_div(2);
     } else if f.is_cold {
         total_cost = total_cost.saturating_mul(5);
     }

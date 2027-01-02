@@ -809,12 +809,8 @@ fn emit_sym_mem_insn(
         cg.pending_asm_abs32_rels
             .push((disp_pos, resolved, disp as i32));
     } else {
-        cg.pending_sym_rip_rels.push((
-            disp_pos,
-            resolved,
-            disp as i32,
-            trailing_after_disp as u8,
-        ));
+        cg.pending_sym_rip_rels
+            .push((disp_pos, resolved, disp as i32, trailing_after_disp as u8));
     }
 }
 
@@ -996,7 +992,9 @@ fn emit_store_sym(
         emit_sym_mem_insn(cg, sym, &out, trailing, disp, idx_n);
         return;
     }
-    let Some(src_n) = src.reg().and_then(gp_of) else { return };
+    let Some(src_n) = src.reg().and_then(gp_of) else {
+        return;
+    };
     let mut out = Vec::new();
     match width {
         1 => {
@@ -1024,7 +1022,13 @@ fn emit_store_sym(
     emit_sym_mem_insn(cg, sym, &out, 0, disp, idx_n);
 }
 
-fn push_mem_modrm(out: &mut Vec<u8>, reg_field: u8, base: u8, idx: Option<(u8, u8)>, mem: &MemOperand) {
+fn push_mem_modrm(
+    out: &mut Vec<u8>,
+    reg_field: u8,
+    base: u8,
+    idx: Option<(u8, u8)>,
+    mem: &MemOperand,
+) {
     if mem.sym.is_some() {
         push_sym_modrm(out, reg_field, idx, mem.disp);
     } else {
@@ -2954,8 +2958,9 @@ fn emit_function_body(
                         && {
                             static TEST_FLAGS: std::sync::OnceLock<bool> =
                                 std::sync::OnceLock::new();
-                            *TEST_FLAGS
-                                .get_or_init(|| std::env::var("DCC_MIR_TEST_FLAGS").as_deref() == Ok("1"))
+                            *TEST_FLAGS.get_or_init(|| {
+                                std::env::var("DCC_MIR_TEST_FLAGS").as_deref() == Ok("1")
+                            })
                         }
                         && matches!(
                             bb.insts[inst_len - 1].kind,
@@ -3134,7 +3139,11 @@ fn emit_function_body(
                 match mem {
                     // A folded dispatch keeps the speculation barrier shape by
                     // materialising the target and jumping through the thunk.
-                    Some(m) if gp_of(*target).and_then(|n| cg.indirect_thunk_sym(n)).is_some() => {
+                    Some(m)
+                        if gp_of(*target)
+                            .and_then(|n| cg.indirect_thunk_sym(n))
+                            .is_some() =>
+                    {
                         emit_load_mem(cg, *target, m);
                         emit_indirect_jmp(cg, *target);
                     },
@@ -5054,8 +5063,13 @@ pub(crate) fn try_emit_function(
                 // not a codepath switch to legacy.  Report and continue with
                 // unified SSA/MIR path so performance numbers are comparable.
                 if std::env::var_os("DCC_MIR_DIAG").is_some() {
-                    eprintln!("MIRBUDGET fn={} stage={} us={} budget={}",
-                        f.name.name, $stage, t_start.elapsed().as_micros(), budget_us);
+                    eprintln!(
+                        "MIRBUDGET fn={} stage={} us={} budget={}",
+                        f.name.name,
+                        $stage,
+                        t_start.elapsed().as_micros(),
+                        budget_us
+                    );
                 }
                 // Do NOT call mir_bail! / report_mir_reject here; that would
                 // silently fall back to legacy and mask the real cost problem.
@@ -5197,9 +5211,7 @@ pub(crate) fn try_emit_function(
     let Some(layout) = frame::prepare(&mut mir, &alloc, cg.target.frame_pointer) else {
         mir_bail!("frame");
     };
-    if std::env::var_os("DCC_MIR_GLOBAL_ADDR_FOLD")
-        .map_or(true, |v| v != "0")
-    {
+    if std::env::var_os("DCC_MIR_GLOBAL_ADDR_FOLD").is_none_or(|v| v != "0") {
         let allow = |sym: &str, is_func: bool| -> bool {
             if is_func {
                 return false;
@@ -5230,7 +5242,7 @@ pub(crate) fn try_emit_function(
         };
         frame::fold_single_use_global_addrs(&mut mir, &allow);
     }
-    if std::env::var_os("DCC_MIR_IJMP_FOLD").map_or(true, |v| v != "0") {
+    if std::env::var_os("DCC_MIR_IJMP_FOLD").is_none_or(|v| v != "0") {
         frame::fold_indirect_jump_loads(&mut mir, &layout.restore_blocks);
     }
     if mir_check(&mir, effective_name, "frame").is_err() {

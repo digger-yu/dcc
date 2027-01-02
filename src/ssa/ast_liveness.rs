@@ -98,12 +98,12 @@ pub fn collides(a: &LocalLive, b: &LocalLive) -> bool {
             // 到写点位置，导致 x 的有效区间从写点开始而不是读点开始
             x.spans
                 .iter()
-                .any(|&(start, _)| y.writes.iter().any(|&w| w == start))
+                .any(|&(start, _)| y.writes.contains(&start))
                 ||
             // 新增判据：x 的写点正好落在 y 的存活段起点（双向检查）
             y.spans
                 .iter()
-                .any(|&(start, _)| x.writes.iter().any(|&w| w == start))
+                .any(|&(start, _)| x.writes.contains(&start))
     };
     hits(a, b) || hits(b, a)
 }

@@ -35,6 +35,8 @@
 | [`docs/reference/roadmap.md`](reference/roadmap.md) | 路线图与里程碑历史 |
 | [`docs/reference/test_coverage.md`](reference/test_coverage.md) | 特性 → 夹具 → 用例索引（由 `scripts/fixtures/coverage_index.sh` 生成维护） |
 | [`docs/reference/cpp_native_gcc_ledger_local.md`](reference/cpp_native_gcc_ledger_local.md) | C++ Native 后端对齐 GCC 的支持/不支持清单 |
+| [`docs/reference/performance_comparison.md`](reference/performance_comparison.md) | 与 GCC 的性能对比实测记录 |
+| [`docs/reference/sqlite355_testlog.md`](reference/sqlite355_testlog.md) | SQLite 3.55 编译/运行实测日志 |
 
 ## `design/` — 设计方案（历史快照）
 

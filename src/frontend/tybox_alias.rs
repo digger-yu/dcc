@@ -3,7 +3,6 @@
 
 use crate::ast::{TyBox, Type};
 
-
 /// Alias set tag derived from TyBox type information.
 /// Types with the same structural layout and qualifiers share an alias set.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -19,7 +18,7 @@ pub struct AliasSet {
 impl AliasSet {
     /// Create an alias set tag from a TyBox
     pub fn from_tybox(ty: &TyBox) -> Self {
-        let qual_ty = &**ty;  // Deref to &QualType
+        let qual_ty = &**ty; // Deref to &QualType
         let base_name = match &qual_ty.base {
             Type::Int => "int",
             Type::SChar => "schar",
@@ -58,10 +57,10 @@ impl AliasSet {
             Type::Enum(_, _, _) => "enum",
             Type::Vector(_, _) => "vector",
         };
-        let tag = format!("{}", base_name);
+        let tag = base_name.to_string();
         let is_pointer = qual_ty.is_ptr();
         let is_struct_union = matches!(qual_ty.base, Type::Struct(..) | Type::Union(..));
-        
+
         AliasSet {
             tag,
             is_pointer,
@@ -102,6 +101,10 @@ pub fn compute_alias_from_tybox(_ty: &Type) -> u32 {
 
 /// Compute TBAA-based alias result for a memory access expression
 /// Returns a u32 alias set number (0 = conservative)
-pub fn compute_mem_alias(_graph: &mut AliasSet, _kind: &crate::ssa::ir::InstKind, _ty: &Type) -> u32 {
+pub fn compute_mem_alias(
+    _graph: &mut AliasSet,
+    _kind: &crate::ssa::ir::InstKind,
+    _ty: &Type,
+) -> u32 {
     0
 }

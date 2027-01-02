@@ -3117,8 +3117,7 @@ fn fuse_memory_ops_lookahead(mir: &mut MirFunction) -> bool {
                             let narrow = narrow_opt.is_some();
                             let fuse_signed = narrow_opt.unwrap_or(*signed);
                             let fuse_width = if narrow { lw } else { *width };
-                            let ok_width =
-                                (matches!(lw, 1 | 2 | 4 | 8) && *width == lw) || narrow;
+                            let ok_width = (matches!(lw, 1 | 2 | 4 | 8) && *width == lw) || narrow;
                             let imm_fits = |v: &Value| match v {
                                 Value::Imm(x) => {
                                     if narrow {
@@ -3276,12 +3275,8 @@ fn fuse_narrow_load_cmp_copies(mir: &mut MirFunction) -> bool {
                 | MirInstKind::SpillStore { .. }
         )
     };
-    let inst_reads_reg = |inst: &MirInst, r: Reg| {
-        super::regalloc::inst_uses_defs_raw(inst)
-            .0
-            .iter()
-            .any(|u| *u == r)
-    };
+    let inst_reads_reg =
+        |inst: &MirInst, r: Reg| super::regalloc::inst_uses_defs_raw(inst).0.contains(&r);
     let mut changed = false;
     for bb in &mut mir.blocks {
         let mut remove: HashSet<usize> = HashSet::default();
@@ -3449,8 +3444,8 @@ fn fuse_narrow_load_cmp_copies(mir: &mut MirFunction) -> bool {
                                         },
                                     )
                                 });
-                            }
-                            _ => {}
+                            },
+                            _ => {},
                         }
                         break;
                     },

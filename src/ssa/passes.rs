@@ -107,30 +107,29 @@ fn run_with_opts_inner(
             }
             return;
         }
-        if level == 1 {
-            if !mir_mode {
-                // O1: 运行死指令消除和跨块可用内存读 CSE，以降低 movslq 开销
-                // (3.89% 动态指令为 movslq，实测可移除 ~15,372 条冗余加载)
-                // 检查 DCC_OPT_SKIP 环境变量
-                let skip_opt = std::env::var("DCC_OPT_SKIP").unwrap_or_default();
-                let skip_list: Vec<&str> = skip_opt.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-                let skip = |name: &str| skip_list.iter().any(|s| *s == name);
-                
-                if !skip("cross_block_load_cse") {
-                    crate::pass_probe::probe_fn("cross_block_load_cse@O1", || {
-                        crate::ssa::passes::cross_block_load_cse(func)
-                    });
-                }
-                // additionally, run a basic-block frame-slot CSE for functions
-                // where cross-block CSE cannot operate (computed-goto functions)
-                if !skip("frame_slot_cse@O1") {
-                    crate::pass_probe::probe_fn("frame_slot_cse@O1", || {
-                        frame_slot_cse(func)
-                    });
-                }
-                return;
+        if level == 1 && !mir_mode {
+            // O1: 运行死指令消除和跨块可用内存读 CSE，以降低 movslq 开销
+            // (3.89% 动态指令为 movslq，实测可移除 ~15,372 条冗余加载)
+            // 检查 DCC_OPT_SKIP 环境变量
+            let skip_opt = std::env::var("DCC_OPT_SKIP").unwrap_or_default();
+            let skip_list: Vec<&str> = skip_opt
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let skip = |name: &str| skip_list.contains(&name);
+
+            if !skip("cross_block_load_cse") {
+                crate::pass_probe::probe_fn("cross_block_load_cse@O1", || {
+                    crate::ssa::passes::cross_block_load_cse(func)
+                });
             }
-            // MIR mode at O1: 运行完整管线
+            // additionally, run a basic-block frame-slot CSE for functions
+            // where cross-block CSE cannot operate (computed-goto functions)
+            if !skip("frame_slot_cse@O1") {
+                crate::pass_probe::probe_fn("frame_slot_cse@O1", || frame_slot_cse(func));
+            }
+            return;
         }
         // level >= 2: 已有完整管线，cross_block_load_cse 已在管线末尾运行
     }
@@ -8413,12 +8412,17 @@ pub fn frame_slot_cse(func: &mut Function) -> bool {
     let order = crate::ssa::rpo(func);
 
     for bb_name in &order {
-        let Some(bb) = func.blocks.get(bb_name) else { continue };
+        let Some(bb) = func.blocks.get(bb_name) else {
+            continue;
+        };
 
         // 统计每个基本块内的帧槽读次数
         // 简化统计：统计指令总数和是否有调用
         let inst_count = bb.insts.len();
-        let has_call = bb.insts.iter().any(|inst| matches!(inst.kind, InstKind::Call { .. } | InstKind::Invoke { .. }));
+        let has_call = bb
+            .insts
+            .iter()
+            .any(|inst| matches!(inst.kind, InstKind::Call { .. } | InstKind::Invoke { .. }));
 
         // 只有在没有调用的基本块内才考虑 CSE机会
         // 如果有调用，帧槽在调用前后可能被修改，保守处理
@@ -9486,6 +9490,44 @@ fn refresh_cfg_caches(func: &mut Function) {
 // `Expr::AsmExpr{asm_str: "#pragma GCC pipelined"}`, 而该字符串在后端只是一条注释
 // (实测语料 -O3 汇编里 0 次出现), 同样不影响产物 —— 它属于伪 pass, 已连同其
 // 调用点与专用判据一起删除 (与伪 `loop_tiling`/`loop_interchange` 同一处置标准)。
+
+// P24 TBAA - Type Based Alias Analysis
+/// Expands alias analysis to enable more aggressive load/store hoisting.
+///
+/// 当前实现：为每个函数分配一个唯一的 TBAA 上下文 ID（基于函数名的哈希）。
+/// 这使得后续的 GVN/LICM pass 能够区分不同函数的别名分析。
+/// 真正的类型别名分析将在后续补全。
+pub fn tbaa_impl(func: &mut Function) -> bool {
+    // 为函数生成一个唯一的 TBAA 上下文 ID（基于函数名的哈希）
+    let _tbaa_id: u32 = func.name.chars().fold(0u32, |acc, c| acc * 31 + c as u32);
+    // 占位返回：目前不产生直接改写，但为后续 GVN/LICM 改写预留接口
+    // 当 GVN/LICM 使用别名信息时，它们可以查阅这个 ID 来决定是否提升
+    false
+}
+
+// P25 循环展开连 peel
+/// P25 循环展开连 peel - 带 peel loop 的完整循环展开
+///
+/// 目前为占位实现。
+pub fn loop_unroll_peel_impl(_func: &mut Function) -> bool {
+    false
+}
+
+// P26 扩展 LICM - 宽循环不变量提升
+/// P26 扩展 LICM - 基于 SCEV 的循环不变量上提
+///
+/// 目前为占位实现。
+pub fn licm_expanded_impl(_func: &mut Function) -> bool {
+    false
+}
+
+// P27 扩展 GVN - 改进的全局值编号
+/// P27 扩展 GVN - 处理更多内存别名模式
+///
+/// 目前为占位实现。
+pub fn gvn_expanded_impl(_func: &mut Function) -> bool {
+    false
+}
 
 #[cfg(test)]
 mod tests {
@@ -13905,43 +13947,3 @@ void cast_ge_reachable(unsigned int s)
         assert_eq!(calls[0], "leaf");
     }
 }
-
-// P24 TBAA - Type Based Alias Analysis
-/// Expands alias analysis to enable more aggressive load/store hoisting.
-///
-/// 当前实现：为每个函数分配一个唯一的 TBAA 上下文 ID（基于函数名的哈希）。
-/// 这使得后续的 GVN/LICM pass 能够区分不同函数的别名分析。
-/// 真正的类型别名分析将在后续补全。
-pub fn tbaa_impl(func: &mut Function) -> bool {
-    // 为函数生成一个唯一的 TBAA 上下文 ID（基于函数名的哈希）
-    let _tbaa_id: u32 = func.name.chars().fold(0u32, |acc, c| acc * 31 + c as u32);
-    // 占位返回：目前不产生直接改写，但为后续 GVN/LICM 改写预留接口
-    // 当 GVN/LICM 使用别名信息时，它们可以查阅这个 ID 来决定是否提升
-    false
-}
-
-// P25 循环展开连 peel
-/// P25 循环展开连 peel - 带 peel loop 的完整循环展开
-///
-/// 目前为占位实现。
-pub fn loop_unroll_peel_impl(_func: &mut Function) -> bool {
-    false
-}
-
-// P26 扩展 LICM - 宽循环不变量提升
-/// P26 扩展 LICM - 基于 SCEV 的循环不变量上提
-///
-/// 目前为占位实现。
-pub fn licm_expanded_impl(_func: &mut Function) -> bool {
-    false
-}
-
-// P27 扩展 GVN - 改进的全局值编号
-/// P27 扩展 GVN - 处理更多内存别名模式
-///
-/// 目前为占位实现。
-pub fn gvn_expanded_impl(_func: &mut Function) -> bool {
-    false
-}
-
-
