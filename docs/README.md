@@ -52,10 +52,7 @@
 | [`docs/design/mir-backend-next-plan.md`](design/mir-backend-next-plan.md) | MIR 后端设计与下一步优化方案 |
 | [`docs/design/MIR_OPTIMIZATION_PLAN.md`](design/MIR_OPTIMIZATION_PLAN.md) | MIR 模块优化与性能改进方案 |
 | [`docs/design/mir-permanent-exceptions.md`](design/mir-permanent-exceptions.md) | MIR 永久例外清单与覆盖率门禁 |
-| [`docs/design/OPTIMIZATION_COMPLETE.md`](design/OPTIMIZATION_COMPLETE.md) | SQL 数值聚合向量化与寄存器复用优化总结 |
-| [`docs/design/OPTIMIZATION_RESULTS_SUMMARY.md`](design/OPTIMIZATION_RESULTS_SUMMARY.md) | SQL 优化实测结果汇总 |
-| [`docs/design/OPTIMIZATION_SUMMARY.md`](design/OPTIMIZATION_SUMMARY.md) | SQL 优化方案简要说明 |
-| [`docs/design/PERFORMANCE_OPTIMIZATION_PLAN.md`](design/PERFORMANCE_OPTIMIZATION_PLAN.md) | SQL 性能优化计划 |
+| [`docs/design/PERFORMANCE_OPTIMIZATION_PLAN.md`](design/PERFORMANCE_OPTIMIZATION_PLAN.md) | SQL 运行时性能优化计划（合并原四份 SQL 优化笔记） |
 | [`docs/design/perf-next-steps-plan.md`](design/perf-next-steps-plan.md) | 下一步性能优化方案 |
 | [`docs/design/phase5-codegen-quality-plan.md`](design/phase5-codegen-quality-plan.md) | Phase 5 代码生成质量优化方案 |
 | [`docs/design/riscv-backend-completion-plan.md`](design/riscv-backend-completion-plan.md) | RISC-V 后端补齐方案 |
