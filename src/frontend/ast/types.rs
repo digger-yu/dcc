@@ -289,6 +289,15 @@ pub struct Param {
     pub ty: Type,
     pub name: Option<Ident>,
     pub span: Span,
+    /// 🔴 `D1027`：这枚形参写下的**函数类型参数表**是空括号 `()`（未原型化）。
+    /// C11 6.7.6.3p15：`()` 不规定参数 ⇒ `int bar(int (*)(), …)` 的第一枚形参与
+    /// `int (*)(struct s)` 一类**同返回值**的原型函数指针相容（GCC 实测 rc=0；
+    /// torture compile/nested-1.c、execute/20001017-2.c/980617-1.c）。
+    /// `Type::Func` 的空参数表分不出 `()` 与 `(void)`，扁平枚举没有第三位可带 ⇒
+    /// 只能在**形参这一位**把写下的形状记成旗（`parse_params` 归途的
+    /// `d896_params_unspecified` 在类型成形那一位仍然在手）；读取面按
+    /// 「被调名子 → 枚位」的账（`d1027_decl_unproto`）在实参座放开。
+    pub unproto_params: bool,
     /// ISO C 限定符 (const/volatile/restrict) 附着在该参数上
     pub quals: QualifierFlags,
     /// 数组参数退化时丢弃的最外层 VLA 维度表达式。

@@ -89,6 +89,9 @@ impl<'a> Parser<'a> {
             d1017_mute: false,
             d1017_asm_stmt: false,
             d1034_transparent_unions: std::collections::HashSet::new(),
+            d1027_decl_unproto: HashMap::new(),
+            d1027_new_unproto: Vec::new(),
+            d1027_last_unproto: false,
             d1007_group_paren: false,
             d869_dim_written: Vec::new(),
             d869_spec_written_unsized: false,
@@ -538,6 +541,33 @@ impl<'a> Parser<'a> {
             },
             other => other,
         }
+    }
+
+    /// 🔴 `D1027` 写手：把「这一枚函数声明/定义的逐枚形参 `()` 旗」记进名册。
+    /// 与 `d1024_params`（伴句落点账）同一位写 —— 名子键不随类型克隆漂移。
+    fn d1027_note_decl(&mut self, name: &str, params: &[crate::ast::Param]) {
+        self.d1027_decl_unproto
+            .insert(name.to_string(), params.iter().map(|p| p.unproto_params).collect());
+    }
+
+    /// 🔴 `D1027` 读者：被调名子 `name` 的第 `i` 枚形参写下的参数表是 `()`、且**这一枚**
+    /// 类型是参数表为空的函数（`() == (void)` 在 `Type::Func` 里同形）⇒ 与带参原型
+    /// 相容（C11 6.7.6.3p15）。写明 `(void)` 的那枚旗为 false ⇒ 照旧硬问
+    /// （`int (*p)(void); int (*p)(int);` GCC 也拒，part04 的 E0007 锚本）。
+    fn d1027_decl_param_unproto(&self, name: &str, i: usize, param: &Type) -> bool {
+        let Some(flags) = self.d1027_decl_unproto.get(name) else {
+            return false;
+        };
+        flags.get(i).copied().unwrap_or(false)
+            && matches!(param, Type::Func(_, ps) if ps.is_empty())
+    }
+
+    /// 🔴 `D1027` 的返回值面：两枚函数类型只比**返回类型**相容（参数面由 `()` 旗放行）。
+    fn types_compatible_func_ret(a: &Type, b: &Type) -> bool {
+        let (Type::Func(ra, _), Type::Func(rb, _)) = (a, b) else {
+            return false;
+        };
+        Self::types_compatible(&ra.base, &rb.base)
     }
 
     fn register_typedef(&mut self, name: &Ident, ty: Type) -> bool {

@@ -471,6 +471,8 @@ impl<'a> Parser<'a> {
                         TyBox::new(spec.clone().into()),
                         params.iter().map(|p| p.ty.clone().into()).collect(),
                     );
+                    // 🔴 `D1027`：这一臂的返回值位是函数指针，`()` 归途旗记到本枚。
+                    self.d1027_last_unproto = params.is_empty() && self.d896_params_unspecified;
                     for _ in 0..ptr_depth {
                         new_ret = Type::Ptr(TyBox::new(new_ret.into()));
                     }
@@ -480,6 +482,7 @@ impl<'a> Parser<'a> {
                     } else {
                         // 结构不认识（如多层嵌套后 spec 不在返回位置）⇒ 保持旧构造，
                         // 宁可维持既有行为也不吞掉类型。
+                        self.d1027_last_unproto = params.is_empty() && self.d896_params_unspecified;
                         let func_ty = Type::Func(
                             TyBox::new(inner_ty.clone().into()),
                             params.iter().map(|p| p.ty.clone().into()).collect(),
@@ -596,6 +599,8 @@ impl<'a> Parser<'a> {
                 if self.cur.kind == TokKind::RParen {
                     self.advance();
                 }
+                // 🔴 `D1027`：`()` 归途旗记到本枚（抽象声明符 `T(*)()`）。
+                self.d1027_last_unproto = params.is_empty() && self.d896_params_unspecified;
                 let func_ty = Type::Func(
                     TyBox::new(spec.into()),
                     params.iter().map(|p| p.ty.clone().into()).collect(),
@@ -696,6 +701,8 @@ impl<'a> Parser<'a> {
                             self.advance();
                         }
                         // 外层函数返回值就是内层函数指针 (inner_ty)
+                        // 🔴 `D1027`：`()` 归途旗记到本枚。
+                        self.d1027_last_unproto = params.is_empty() && self.d896_params_unspecified;
                         let func_ty = Type::Func(
                             TyBox::new(inner_ty.into()),
                             params.iter().map(|p| p.ty.clone().into()).collect(),
@@ -723,6 +730,8 @@ impl<'a> Parser<'a> {
                     if self.cur.kind == TokKind::RParen {
                         self.advance();
                     }
+                    // 🔴 `D1027`：`()` 归途旗记到本枚。
+                    self.d1027_last_unproto = params.is_empty() && self.d896_params_unspecified;
                     let func_ty = Type::Func(
                         TyBox::new(ty.into()),
                         params.iter().map(|p| p.ty.clone().into()).collect(),
@@ -859,6 +868,8 @@ impl<'a> Parser<'a> {
                 if let Some(sp) = name_sp {
                     self.field_fn_declarator = Some((nm.to_string(), sp));
                 }
+                // 🔴 `D1027`：`()` 归途旗记到本枚（字段里的函数指针声明符）。
+                self.d1027_last_unproto = params.is_empty() && self.d896_params_unspecified;
                 let func_ty = Type::Func(
                     TyBox::new(ty.into()),
                     params.iter().map(|p| p.ty.clone().into()).collect(),
@@ -1762,6 +1773,8 @@ impl<'a> Parser<'a> {
                 if !self.expect(TokKind::RParen, "')'") {
                     return None;
                 }
+                // 🔴 `D1027`：`()` 归途旗记到本枚。
+                self.d1027_last_unproto = params.is_empty() && self.d896_params_unspecified;
                 let func_ty = Type::Func(
                     TyBox::new(cur_ty.into()),
                     params.iter().map(|p| p.ty.clone().into()).collect(),
@@ -1866,6 +1879,7 @@ impl<'a> Parser<'a> {
                     vla_dim: None,
                     quals: QualifierFlags::NONE,
                     home: None,
+                    unproto_params: false,
                 });
             }
             // 🔴 `D845`：这一臂若不在「可能带体」的函数 declarator 头上，就只能是指针 declarator、
@@ -2053,6 +2067,9 @@ impl<'a> Parser<'a> {
                     if !self.expect(TokKind::RParen, "')'") {
                         return None;
                     }
+                    // 🔴 `D1027`：形参位置嵌套函数指针 `(*name)()` 的 `()` 归途旗记到本枚。
+                    self.d1027_last_unproto =
+                        inner_params.is_empty() && self.d896_params_unspecified;
                     let func_ty = Type::Func(
                         TyBox::new(ty.into()),
                         inner_params.iter().map(|p| p.ty.clone().into()).collect(),
@@ -2072,6 +2089,9 @@ impl<'a> Parser<'a> {
                     if !self.expect(TokKind::RParen, "')'") {
                         return None;
                     }
+                    // 🔴 `D1027`：形参位置嵌套函数指针 `int (*)()` 的 `()` 归途旗记到本枚。
+                    self.d1027_last_unproto =
+                        inner_params.is_empty() && self.d896_params_unspecified;
                     let func_ty = Type::Func(
                         TyBox::new(ty.into()),
                         inner_params.iter().map(|p| p.ty.clone().into()).collect(),
@@ -2131,6 +2151,8 @@ impl<'a> Parser<'a> {
                     vla_dim: None,
                     quals: QualifierFlags::NONE,
                     home: None,
+                    // 🔴 `D1027`：本枚类型成形点写下的 `()` 旗（`parse_type` 归途置位）。
+                    unproto_params: std::mem::take(&mut self.d1027_last_unproto),
                 });
                 if self.cur.kind == TokKind::Comma {
                     self.advance();
@@ -2179,6 +2201,7 @@ impl<'a> Parser<'a> {
                     vla_dim: None,
                     quals: QualifierFlags::NONE,
                     home: None,
+                    unproto_params: false,
                 });
                 if self.cur.kind == TokKind::Comma {
                     self.advance();
@@ -2213,6 +2236,7 @@ impl<'a> Parser<'a> {
                         vla_dim: None,
                         quals: QualifierFlags::NONE,
                         home: None,
+                        unproto_params: std::mem::take(&mut self.d1027_last_unproto),
                     });
                     if self.cur.kind == TokKind::Comma {
                         self.advance();
@@ -2433,6 +2457,8 @@ impl<'a> Parser<'a> {
                 },
                 vla_dim: outermost_vla_dim.take(),
                 home: None,
+                // 🔴 `D1027`：本枚类型成形点写下的 `()` 旗（`parse_type` 归途置位）。
+                unproto_params: std::mem::take(&mut self.d1027_last_unproto),
             });
             if self.cur.kind == TokKind::Comma {
                 self.advance();

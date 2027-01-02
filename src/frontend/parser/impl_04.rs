@@ -2078,6 +2078,8 @@ impl<'a> Parser<'a> {
         if self.cur.kind == TokKind::RParen {
             self.advance();
         }
+        // 🔴 `D1027`：抽象形参 `T (*)()` 的 `()` 归途旗记到本枚。
+        self.d1027_last_unproto = params.is_empty() && self.d896_params_unspecified;
         let func_ty =
             Type::Func(TyBox::new(ty.into()), params.iter().map(|p| p.ty.clone().into()).collect());
         ty = Type::Ptr(TyBox::new(func_ty.into()));

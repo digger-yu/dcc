@@ -364,6 +364,7 @@ fn extern_func_skips_prologue() {
                 span: Span::point("t.c", 1, 1),
                 vla_dim: None,
                 home: None,
+                unproto_params: false,
             }],
             body: None,
             span: Span::point("t.c", 1, 1),

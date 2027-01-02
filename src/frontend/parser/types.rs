@@ -881,6 +881,20 @@ pub struct Parser<'a> {
     /// `Arc` 的地址（一枚声明一枚，随类型一路克隆不换键）。实测 `T9`：同成员表的两枚 union 一枚
     /// 有属性一枚没有，宿主按类型分辨 ⇒ 名册不许按成员表内容建。
     d1034_transparent_unions: std::collections::HashSet<usize>,
+    /// 🔴 `D1027`：名子 → 逐枚形参「写下的函数类型参数表是 `()`」的旗（与
+    /// `d1024_params` 同一格的伴账：枚位对齐）。写手在 `Decl::Func` 的两个登记位
+    /// （声明臂 + 定义臂），读手在 `D1024` 的实参座 —— 名字键不随类型克隆漂移
+    /// （`lookup_ident_type` 的 `resolve_type_latest_deep` 每次重建 `TyBox`，
+    /// `Arc` 地址键在表达式类型面必然丢失，D1034 的键法在这里行不通）。
+    d1027_decl_unproto: HashMap<String, Vec<bool>>,
+    /// 🔴 `D1027`：本枚（正在问声明合并的这枚 `Decl::Func`）写下的逐枚 `()` 旗。
+    /// `d896_ask_conflicting` 读它当 new 侧的旗（账上那本是 prev 的）。
+    d1027_new_unproto: Vec<bool>,
+    /// 🔴 `D1027` 的「本枚」旗：类型成形点（抽象函数指针/嵌套函数指针 declarator）在
+    /// `parse_type` 归途把它置位，`parse_params_inner_body` 推 `Param` 时取走
+    /// （`std::mem::take`，下一枚形参从 false 起跑）。类型层不带 `()` 与 `(void)`
+    /// 的区分位，旗只能走这一条侧道。
+    d1027_last_unproto: bool,
 
     /// 🔴 `D869`：本枚声明符**逐圈**记下「这一圈的 `[` 之后紧跟 `]`」（按写下的顺序压，折叠那一步取走）。
     /// 🟢 `D693`/🟢 `D861` 在册的那道坎是「`[]` 与 GNU 的 `[0]` 在语法层同形（`ArraySize::Const(0)`）」，

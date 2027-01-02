@@ -17514,6 +17514,7 @@ fn build_func_decl(
             quals: ast::QualifierFlags::NONE,
             vla_dim: None,
             home: None,
+            unproto_params: false,
         });
     }
 
@@ -19191,6 +19192,7 @@ fn build_extern_func_decl(name: &str, symbols: &[CxxSymbol]) -> ast::Decl {
             quals: ast::QualifierFlags::NONE,
             vla_dim: None,
             home: None,
+            unproto_params: false,
         })
         .collect();
     let func_decl = ast::FuncDecl {

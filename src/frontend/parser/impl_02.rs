@@ -585,6 +585,8 @@ impl<'a> Parser<'a> {
                         if !self.expect(TokKind::RParen, "')'") {
                             return None;
                         }
+                        // 🔴 `D1027`：`()` 归途旗记到本枚（函数指针 typedef）。
+                        self.d1027_last_unproto = params.is_empty() && self.d896_params_unspecified;
                         let func_ty = Type::Func(
                             TyBox::new(ty.into()),
                             params.iter().map(|p| p.ty.clone().into()).collect(),
@@ -793,6 +795,8 @@ impl<'a> Parser<'a> {
                     if !self.expect(TokKind::RParen, "')'") {
                         return None;
                     }
+                    // 🔴 `D1027`：`()` 归途旗记到本枚（函数指针 typedef）。
+                    self.d1027_last_unproto = params.is_empty() && self.d896_params_unspecified;
                     let func_ty = Type::Func(
                         TyBox::new(ty.into()),
                         params.iter().map(|p| p.ty.clone().into()).collect(),
@@ -2017,6 +2021,9 @@ impl<'a> Parser<'a> {
                             self.advance();
                             let fparams = self.parse_params().unwrap_or_default();
                             self.expect(TokKind::RParen, "')'");
+                            // 🔴 `D1027`：`()` 归途旗记到本枚（K&R 臂里的函数形）。
+                            self.d1027_last_unproto =
+                                fparams.is_empty() && self.d896_params_unspecified;
                             decl_ty = Type::Func(
                                 TyBox::new(decl_ty.into()),
                                 fparams.iter().map(|p| p.ty.clone().into()).collect(),
@@ -2143,6 +2150,9 @@ impl<'a> Parser<'a> {
                 TyBox::new(ty.clone().into()),
                 params.iter().map(|p| p.ty.clone().into()).collect(),
             );
+            // 🔴 `D1027`：定义臂**不在此记账** —— 定义也走 `parse_decl` 出口的 `Decl::Func`
+            // 臂，那里在 `d896_ask_conflicting` **之后**统一写手（账上要留 prev 的旗，
+            // 提前写会把上一枚的旗覆盖成本枚的，ask 就读不到 prev 了）。
             // 🔴 `D1020` 读者①（名字直接带参数表那一臂）：后面**又跟一枚参数表** ⇒ 建出来的
             // 返回值位是一枚函数。实测 `int h(void)(int);` 宿主 1:5 点名字、`rc=1` 不落产物。
             if self.cur.kind == TokKind::LParen {
@@ -3412,8 +3422,11 @@ impl<'a> Parser<'a> {
 
         let layer_count = star_stack.len();
         let mut layer_params: Vec<Option<Vec<Type>>> = Vec::with_capacity(layer_count);
+        // 🔴 `D1027`：逐层记「这一层的参数表是 `()` 归途」（构造 Func/Ptr 后按层补册）。
+        let mut layer_unproto: Vec<bool> = Vec::with_capacity(layer_count);
         for i in 0..layer_count {
             let mut got: Option<Vec<Type>> = None;
+            let mut layer_mark = false;
             if self.cur.kind == TokKind::LParen {
                 self.advance();
                 let params = self.parse_params()?;
@@ -3423,8 +3436,10 @@ impl<'a> Parser<'a> {
                     }
                     return None;
                 }
+                layer_mark = params.is_empty() && self.d896_params_unspecified;
                 got = Some(params.iter().map(|p| p.ty.clone()).collect());
             }
+            layer_unproto.push(layer_mark);
             layer_params.push(got);
             if i + 1 < layer_count && self.cur.kind == TokKind::RParen {
                 self.advance();
@@ -3438,6 +3453,7 @@ impl<'a> Parser<'a> {
         if self.cur.kind == TokKind::RParen {
             self.advance();
         }
+        let mut outer_unproto = false;
         let mut outer_params: Option<Vec<Type>> = None;
         if self.cur.kind == TokKind::LParen {
             self.advance();
@@ -3445,6 +3461,7 @@ impl<'a> Parser<'a> {
             if !self.expect(TokKind::RParen, "')'") {
                 return None;
             }
+            outer_unproto = params.is_empty() && self.d896_params_unspecified;
             outer_params = Some(params.iter().map(|p| p.ty.clone()).collect());
         }
 
@@ -3463,6 +3480,8 @@ impl<'a> Parser<'a> {
             }
             final_ty = Type::Ptr(TyBox::new(final_ty.into()));
         }
+        // 🔴 `D1027`：最外层（或仅有的一层）Ptr(Func) 的 `()` 归途旗记到本枚。
+        self.d1027_last_unproto = outer_unproto || layer_unproto.last().copied().unwrap_or(false);
 
         if let Some(ps) = d1007_group_params.as_ref() {
             if self.cur.kind == TokKind::LBrace {

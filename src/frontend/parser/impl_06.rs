@@ -1133,6 +1133,10 @@ impl<'a> Parser<'a> {
             if Self::d1024_void_ptr_assignable(rq, aq) {
                 return;
             }
+            // 🔴 `D1027`：指内同宽只差符号性 ⇒ `-Wpointer-sign`（默认关）不问。
+            if Self::d1027_sign_only_pair(&rq.base, &aq.base) {
+                return;
+            }
             if Self::types_compatible(&rq.base, &aq.base) {
                 return;
             }
@@ -1271,6 +1275,10 @@ impl<'a> Parser<'a> {
         }
         if let (Type::Ptr(rq), Type::Ptr(aq)) = (to, &actual) {
             if Self::d1024_void_ptr_assignable(rq, aq) {
+                return;
+            }
+            // 🔴 `D1027`：指内同宽只差符号性 ⇒ `-Wpointer-sign`（默认关）不问。
+            if Self::d1027_sign_only_pair(&rq.base, &aq.base) {
                 return;
             }
             // 指针↔指针：见函数头，暂不开户。
@@ -1666,6 +1674,21 @@ impl<'a> Parser<'a> {
             if let (Type::Ptr(pq), Type::Ptr(aq)) = (&param, &actual) {
                 // C11 6.5.16.1/1 的 `void *` 一格 (与 return 分支共用同一判据)。
                 if Self::d1024_void_ptr_assignable(pq, aq) {
+                    continue;
+                }
+                // 🔴 `D1027`：形参写下的是 `()`（未原型化函数类型）⇒ 与实参那一枚
+                // **同返回值**的函数指针相容（C11 6.7.6.3p15；GCC 实测
+                // `int bar(int (*)(),…)` 收 `int (*)(struct s)`，compile/nested-1.c）。
+                if self.d1027_decl_param_unproto(&name, i, &pq.base)
+                    && matches!(aq.base, Type::Func(..))
+                    && Self::types_compatible_func_ret(&pq.base, &aq.base)
+                {
+                    continue;
+                }
+                // 🔴 `D1027`：指内**同宽只差符号性** ⇒ 宿主只交默认关闭的 `-Wpointer-sign`
+                // （split-path-3.c 的 `int *` vs `unsigned int *`、20001017-2.c 的
+                // `long *` vs `unsigned long *`、980617-1.c 反向；四形实测 rc=0）。
+                if Self::d1027_sign_only_pair(&pq.base, &aq.base) {
                     continue;
                 }
                 if Self::types_compatible(&pq.base, &aq.base) {

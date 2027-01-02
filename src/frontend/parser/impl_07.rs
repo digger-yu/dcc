@@ -2106,6 +2106,35 @@ impl<'a> Parser<'a> {
         (p_void || a_void) && param.quals.contains(actual.quals)
     }
 
+    /// 🔴 `D1027` 的符号性那一格：两臂指内是**同宽**的整数、只差**符号性**
+    /// ⇒ GCC 只交默认关闭的 `-Wpointer-sign`（`-Wall` 不开、rc=0 落产物），
+    /// 实参/return/赋值三面都**不问**。实测（gcc 15.3.0）：
+    ///   `int *` vs `unsigned int *`、`long *` vs `unsigned long *` ⇒ 零句；
+    ///   `int *` vs `unsigned long *`（跨族）⇒ `-Wincompatible-pointer-types` 硬错；
+    ///   `long *` vs `unsigned long long *`（LP64 同宽 64、跨族）⇒ 硬错 ——
+    ///   放行判据因此**不是**「同宽只差符号」，而是「同一整数类型的符号变体」
+    ///   一一配对（`-Wpointer-sign` 的原话 "same signedness" 按族算）。
+    ///   `int *` vs `unsigned short *` 同上硬错。
+    /// `char`/`signed char`/`unsigned char` 三型互异那格已有专判（在上游），不进本格。
+    /// `enum`/`_BitInt`/`_Bool` 不是纯整数族：enum 的相容格（pr71598）与 _Bool 目标格
+    /// 都在上游先判；本格只收纯标量整数，避免把 C23 的枚举底层型规则越界吞掉。
+    fn d1027_sign_only_pair(param_base: &Type, actual_base: &Type) -> bool {
+        // 同一族的符号变体配对：有符号那一枚与它的无符号镜像。
+        matches!(
+            (param_base, actual_base),
+            (Type::Int, Type::UInt)
+                | (Type::UInt, Type::Int)
+                | (Type::Long, Type::ULong)
+                | (Type::ULong, Type::Long)
+                | (Type::LongLong, Type::ULongLong)
+                | (Type::ULongLong, Type::LongLong)
+                | (Type::Short, Type::UShort)
+                | (Type::UShort, Type::Short)
+                | (Type::Int128, Type::UInt128)
+                | (Type::UInt128, Type::Int128)
+        )
+    }
+
     fn types_compatible(a: &Type, b: &Type) -> bool {
         let a = match a {
             Type::Atomic(inner) => &inner.base,

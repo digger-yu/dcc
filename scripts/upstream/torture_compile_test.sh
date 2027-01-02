@@ -147,9 +147,23 @@ trap 'rm -rf "$TMPDIR_TORTURE"' EXIT
 # 只有装了对应多架构 libc 才有这个文件；本机没装交叉 sysroot 时这一条 include
 # guard 会把整例打成 E0206。桩里是空文件（真实 stubs-32.h 也只是 __stub_* 宏，
 # 不声明任何东西），不代替任何 libc 声明 —— <stdio.h> 等仍来自系统搜索路径。
+#
+# <bits/floatn.h> 桩：交叉轮吃的是**宿主** x86_64 glibc 头，而 dcc 同时定义
+# __GNUC__=13 与 __clang__=1 ⇒ glibc 的 clang 档 `__glibc_clang_prereq(3,9)` 成立，
+# `typedef __float128 _Float128` 无条件进入 —— 但 __float128 在 dcc 的目标支持表里
+# 只在 x86_64 在位（D981 实测口径），mips/arm 交叉轮于是全部 E0009。桩里关掉
+# __HAVE_FLOAT128 再 include_next 真头：非 f128 接口原样保留，_Float128 面只剩
+# 交叉目标本就不支持的位（gcc 交叉的 sysroot 头同样按目标关这一格，语义一致）。
 CROSS_SHIM="$TMPDIR_TORTURE/cross-shim"
-mkdir -p "$CROSS_SHIM/gnu"
+mkdir -p "$CROSS_SHIM/gnu" "$CROSS_SHIM/bits"
 : > "$CROSS_SHIM/gnu/stubs-32.h"
+cat > "$CROSS_SHIM/bits/floatn.h" <<'SHIM'
+#ifndef _BITS_FLOATN_H
+#define _BITS_FLOATN_H
+#define __HAVE_FLOAT128 0
+#include_next <bits/floatn.h>
+#endif
+SHIM
 
 # 提取 GCC dg-options 指令 (仅保留 dcc 支持的选项)
 extract_dg_options() {

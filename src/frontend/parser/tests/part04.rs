@@ -3141,8 +3141,9 @@ fn d896_one_seat_one_have_clause_and_two_readers() {
     assert_eq!(code_only.matches("fn d896_conflicting(").count(), 1, "D896: 相容判据只一座");
     assert_eq!(
             code_only.matches("self.d896_conflicting(").count(),
-            6,
-            "D896: 判据的自问位共六处（数组元素 + 函数返回 + 函数参数逐位 + 形参指针钻入 + 透明联合首成员两向），\
+            9,
+            "D896: 判据的自问位共九处（数组元素 + 函数返回 + 函数参数逐位 + 形参指针钻入 + 透明联合首成员两向 + \
+                 `d896_ask_conflicting` 的入口一枚 + 🔴 `D1027` 放行格三枚：旗枚剥指针比返回、非旗枚逐位、外层返回），\
                  `types_compatible` 那一座不参与"
         );
     assert_eq!(

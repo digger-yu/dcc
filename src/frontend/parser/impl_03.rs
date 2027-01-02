@@ -138,6 +138,8 @@ impl<'a> Parser<'a> {
                 let params = self.parse_params()?;
                 d1007_outer_params = Some(params.clone());
                 self.expect(TokKind::RParen, "')'");
+                // 🔴 `D1027`：`()` 归途旗记到本枚（组内函数指针对象 `(*name)(params)`）。
+                self.d1027_last_unproto = params.is_empty() && self.d896_params_unspecified;
                 let func_ty = Type::Func(
                     TyBox::new(decl_ty.clone().into()),
                     params.iter().map(|p| p.ty.clone().into()).collect(),
@@ -631,6 +633,8 @@ impl<'a> Parser<'a> {
                 params.iter().map(|p| p.ty.clone().into()).collect(),
             );
             let mut ptr_ty = Type::Ptr(TyBox::new(func_ty.into()));
+            // 🔴 `D1027`：`()` 归途旗记到本枚（函数指针数组参数）。
+            self.d1027_last_unproto = params.is_empty() && self.d896_params_unspecified;
             let d869_flags = self.d869_take_dim_flags(array_sizes.len());
             self.d869_note_unsized_element(&ptr_ty, &array_sizes, &d869_flags, true);
             for sz in array_sizes.into_iter().rev() {
@@ -3144,6 +3148,53 @@ impl<'a> Parser<'a> {
             return false;
         }
         let mut conflicting = self.d896_conflicting(&prev.5, new);
+        // 🔴 `D1027`：形参里写下的函数指针参数表是 `()` ⇒ 那一枚**不规定参数**，
+        // 与任何同返回值的函数指针相容（C11 6.7.6.3p15；gcc 15.3.0 实测：
+        //   `void bar(int (*)()); void bar(int (*)(int));`          rc=0
+        //   `void bar(int (*)(int)); void bar(int (*)());`          rc=0
+        //   `void bar(int (*)()); void bar(int (*)(int, char *));`  rc=0（个数不看）
+        //   `void bar(int (*)()); void bar(char *(*)(int));`        E0007（返回不同）
+        //   `void bar(int (*)()); void bar(int (*)(void));`         rc=0
+        //）。账上此刻是 **prev** 那一枚写下的旗（写手 `d1027_note_decl` 在 ask 之后才
+        // 覆盖）；new 那一枚的旗直接读它自己的 `Param.unproto_params`——类型层不带
+        // `()` 与 `(void)` 的区分位，旗只能这样对齐枚位。
+        if conflicting && matches!(kind, D895Kind::Func) {
+            if let (Type::Func(r1, p1), Type::Func(r2, p2)) = (&prev.5, new) {
+                let prev_flags = self
+                    .d1027_decl_unproto
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_default();
+                let new_flags = self.d1027_new_unproto.clone();
+                let unproto = |i: usize, v: &[bool]| v.get(i).copied().unwrap_or(false);
+                fn fn_ret_of(q: &QualType) -> &Type {
+                    match &q.base {
+                        Type::Ptr(inner) => match &inner.base {
+                            Type::Func(r, _) => &r.base,
+                            other => other,
+                        },
+                        other => other,
+                    }
+                }
+                let pair_ok = p1.iter().zip(p2).enumerate().all(|(i, (a, b))| {
+                    // 旗枚：`()` 不规定参数 ⇒ 这一枚与**任何**同返回值的函数指针相容；
+                    // 比的是剥掉指针层之后那枚函数类型的返回（`Ptr(Func)` 一层；间接
+                    // 多层的先只管一层 —— torture 语料就是一层）。非旗枚：照比。
+                    if unproto(i, &prev_flags) || unproto(i, &new_flags) {
+                        !self.d896_conflicting(fn_ret_of(a), fn_ret_of(b))
+                    } else {
+                        !self.d896_conflicting(&a.base, &b.base)
+                    }
+                });
+                // 数量不齐时：有旗的那一侧让路（`()` 不规定个数）。
+                let count_ok = p1.len() == p2.len()
+                    || prev_flags.iter().any(|f| *f)
+                    || new_flags.iter().any(|f| *f);
+                if pair_ok && count_ok && !self.d896_conflicting(&r1.base, &r2.base) {
+                    conflicting = false;
+                }
+            }
+        }
         // 🔴 `D905`：上面那一枚「任一侧 `Const(0)` 即算合」的短路是为不完整的 `[]` 立的；
         // 写下的 `[0]` 是一枚完整类型 ⇒ 两枚都完整而尺寸不等时要把这一格按宿主问回来。
         if !conflicting {
@@ -3279,6 +3330,12 @@ impl<'a> Parser<'a> {
                     TyBox::new(f.ret_ty.clone().into()),
                     f.params.iter().map(|p| p.ty.clone().into()).collect(),
                 );
+                // 🔴 `D1027`：本枚写下的逐枚 `()` 旗暂存，`d896_ask_conflicting` 读它当
+                // new 侧的旗（账上那本此刻是 prev 的；ask 之后才把本枚写进账）。
+                self.d1027_new_unproto = f.params.iter().map(|p| p.unproto_params).collect();
+                // 🔴 `D1027` 写手：`parse_decl` 出口这一臂也过一遍（`Decl::Func` 从这里
+                // 进 `d896_ask_conflicting`，本账与 `d1024_params` 同位换新）—— 记在
+                // ask **之后**：账上要留的是 prev 那一枚写下的旗，先记就把 prev 覆盖掉。
                 let asked = self.d896_ask_conflicting(
                     &f.name.name,
                     D895Kind::Func,
@@ -3316,6 +3373,8 @@ impl<'a> Parser<'a> {
                         })
                         .collect(),
                 );
+                // 🔴 `D1027` 写手：ask 之后才记账（账上留的是 prev 那一枚的旗）。
+                self.d1027_note_decl(f.name.name.as_str(), &f.params);
                 asked
             },
             _ => false,

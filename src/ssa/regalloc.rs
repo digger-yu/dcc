@@ -4780,6 +4780,7 @@ mod tests {
             quals: crate::ast::QualifierFlags::NONE,
             vla_dim: None,
             home: None,
+            unproto_params: false,
         };
         let mut params = vec![param("n"), param("m")];
         apply_bindings(&mut body, &mut plan, &Splits::default(), params.as_mut_slice());

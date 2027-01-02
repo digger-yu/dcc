@@ -3373,7 +3373,7 @@ fn d905_one_roster_one_question_one_delegating_speller() {
         ("self.d905_written_zero.contains(", 2),
         ("fn d895_type_spelling(", 1),
         ("fn d896_conflicting(", 1),
-        ("self.d896_conflicting(", 6),
+        ("self.d896_conflicting(", 9),
     ] {
         assert_eq!(code_only.matches(seat).count(), want, "D905 的形状: {seat} 应当是 {want} 处");
     }

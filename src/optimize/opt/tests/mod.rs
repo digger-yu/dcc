@@ -1542,6 +1542,7 @@ fn o1_inlines_always_inline_with_params() {
             span: span.clone(),
             vla_dim: None,
             home: None,
+            unproto_params: false,
         }],
         body: Some(Block {
             items: vec![BlockItem::Stmt(Stmt::Return {
@@ -2399,6 +2400,7 @@ fn profile_guided_inline_hot_caller_relaxed_threshold() {
                 span: sp.clone(),
                 vla_dim: None,
                 home: None,
+                unproto_params: false,
             },
             crate::ast::Param {
                 quals: crate::ast::QualifierFlags::NONE,
@@ -2410,6 +2412,7 @@ fn profile_guided_inline_hot_caller_relaxed_threshold() {
                 span: sp.clone(),
                 vla_dim: None,
                 home: None,
+                unproto_params: false,
             },
         ],
         body: Some(Block {
