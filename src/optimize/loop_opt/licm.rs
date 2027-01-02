@@ -56,7 +56,11 @@ pub fn run_with_target(
                 let pgo_hot = pgo_hot_enabled() && level >= 1 && f.is_hot;
                 if level >= 1 || pgo_hot {
                     let max_trip: usize = if f.is_hot {
-                        if level >= 3 { 16 } else { 4 }
+                        if level >= 3 {
+                            16
+                        } else {
+                            4
+                        }
                     } else if pgo_hot_enabled() && f.is_cold {
                         2
                     } else if level >= 3 {

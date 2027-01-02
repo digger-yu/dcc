@@ -335,11 +335,17 @@ pub fn optimize_with_full_target(
         //
         // 选机制: DCC_SKIP_SSA_FOR_SMALL 环境变量可在 -O0 时跳过 SSA 重建。
         // 仅影响 run_ssa_passes 调用，其他 -O0 passes 始终运行。
-        let func_node_count = module.source()
+        let func_node_count = module
+            .source()
             .decls
             .iter()
             .filter_map(|d| match d {
-                Decl::Func(f) => Some(f.body.as_ref().map(|b| b.items.iter().map(item_node_count).sum::<usize>()).unwrap_or(0)),
+                Decl::Func(f) => Some(
+                    f.body
+                        .as_ref()
+                        .map(|b| b.items.iter().map(item_node_count).sum::<usize>())
+                        .unwrap_or(0),
+                ),
                 _ => None,
             })
             .sum::<usize>();

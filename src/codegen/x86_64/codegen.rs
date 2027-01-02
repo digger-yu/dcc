@@ -540,10 +540,10 @@ pub struct Codegen {
     /// 路径与之同形：比绝对 SIB 短 1 字节（省掉 SIB 字节），且保持 `-c` 产物可被
     /// PIE 链接（绝对 32S 对 `-pie` 会被 ld 拒绝）。
     pub pending_sym_rip_rels: Vec<(u64, String, i32, u8)>,
-    pub data_section: Vec<u8>,                     // .data 节 (已初始化全局变量)
-    pub bss_size: u64,                             // .bss 大小
-    pub tdata_section: Vec<u8>,                    // .tdata (TLS 初始化)
-    pub tbss_size: u64,                            // .tbss (TLS 未初始化)
+    pub data_section: Vec<u8>,  // .data 节 (已初始化全局变量)
+    pub bss_size: u64,          // .bss 大小
+    pub tdata_section: Vec<u8>, // .tdata (TLS 初始化)
+    pub tbss_size: u64,         // .tbss (TLS 未初始化)
     pub tdata_align: u64,
     pub tbss_align: u64,
     pub exec_text_size: u64, // ET_EXEC 模式下 .text 大小
@@ -3952,7 +3952,9 @@ impl Codegen {
                     rel_type: crate::codegen::shared::elf::R_X86_64_32S,
                     addend: user_addend as i64,
                 });
-            } else if Self::is_internal_label(&sym) || self.pushsection_label_offsets.contains_key(&sym) {
+            } else if Self::is_internal_label(&sym)
+                || self.pushsection_label_offsets.contains_key(&sym)
+            {
                 let target: Option<(u16, u64)> = self
                     .pushsection_label_offsets
                     .get(&sym)

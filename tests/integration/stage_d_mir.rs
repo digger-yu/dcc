@@ -224,13 +224,15 @@ int main(void) { return budget_probe(4) == 13 ? 0 : 1; }
         // 实际超过上限时会打印 ok=0 reason=...（触发 bail）。
         // 下面验证守卫日志被正确打印。
         assert!(
-            stderr.contains("MIRSTAT fn=budget_probe ok=0 reason=") ||
-            stderr.contains("MIRSTAT fn=budget_probe ok=1 reason=ok"),
+            stderr.contains("MIRSTAT fn=budget_probe ok=0 reason=")
+                || stderr.contains("MIRSTAT fn=budget_probe ok=1 reason=ok"),
             "{tag} guardrail status not as expected: {stderr}"
         );
         // 至少有一条日志记录（无论 ok=0 还是 ok=1），说明守卫已运行。
         assert!(
-            stderr.lines().any(|l| l.contains("MIRSTAT fn=budget_probe")),
+            stderr
+                .lines()
+                .any(|l| l.contains("MIRSTAT fn=budget_probe")),
             "{tag} guardrail MIRSTAT line not found: {stderr}"
         );
         let asm = std::fs::read_to_string(&out).unwrap_or_default();

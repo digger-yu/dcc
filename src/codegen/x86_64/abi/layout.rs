@@ -208,7 +208,11 @@ fn legacy_var_first_slot() -> bool {
 /// 实测 SQLite -O2 上平均每函数 -0.3% 指令数）并改善缓存命中率，
 /// 因为变量区起始处的空槽会阻碍寄存器-内存转发与带内索引计算。
 fn var_first_slot_needed(p: &FramePlan) -> bool {
-    p.var_bytes > 0 || p.late_slots > 0 || p.spill_slots > 0 || p.sret_need > 0 || legacy_var_first_slot()
+    p.var_bytes > 0
+        || p.late_slots > 0
+        || p.spill_slots > 0
+        || p.sret_need > 0
+        || legacy_var_first_slot()
 }
 
 /// 解算的输入：全部来自**发射之前**已有的静态扫描。

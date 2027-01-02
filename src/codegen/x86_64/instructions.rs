@@ -3265,20 +3265,17 @@ impl Codegen {
         use crate::codegen::shared::asm_operand::Width;
 
         // --- 帧槽 CSE 开始：当 base == 13（%r13）且有符号整负载，检查缓冲 ---
-        if base == 13 && matches!(size, 4 | 8) && !matches!(ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
+        if base == 13
+            && matches!(size, 4 | 8)
+            && !matches!(ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128)
+        {
             if let Some(&cached_dst) = self.frame_slot_cache.get(&disp) {
                 if cached_dst == dst {
                     // 缓存命中且寄存器相同，直接复用，不发指令
                     return true;
                 }
                 // 寄存器不同，发一条 `mov dst, cached_dst` 复制值
-                self.emit_insn(&Insn::mov_rm_mem(
-                    true,
-                    Width::B64,
-                    dst,
-                    cached_dst,
-                    0,
-                ));
+                self.emit_insn(&Insn::mov_rm_mem(true, Width::B64, dst, cached_dst, 0));
                 // 更新缓存：记录目标寄存器为本偏移的新缓存
                 self.frame_slot_cache.insert(disp, dst);
                 // 复制完成后直接返回，不再发原负载指令
@@ -4387,14 +4384,9 @@ impl Codegen {
                     reg,
                     0,
                 )),
-                4 if is_signed => self.emit_insn(&Insn::mov_ext_mem(
-                    true,
-                    Width::B32,
-                    Width::B64,
-                    reg,
-                    reg,
-                    0,
-                )),
+                4 if is_signed => {
+                    self.emit_insn(&Insn::mov_ext_mem(true, Width::B32, Width::B64, reg, reg, 0))
+                },
                 4 => self.emit_insn(&Insn::mov_rm_mem(true, Width::B32, reg, reg, 0)),
                 _ => self.emit_insn(&Insn::mov_rm_mem(true, Width::B64, reg, reg, 0)),
             };

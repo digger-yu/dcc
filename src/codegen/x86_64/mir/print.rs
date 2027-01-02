@@ -568,12 +568,12 @@ fn fmt_term(t: &MirTerm, locs: Option<&[AllocLoc]>) -> String {
             target: _,
             mem: Some(m),
             targets,
-        } => format!(
-            "ijmp *[{}]({:?})",
-            mem(m.base, m.index, m.disp, locs),
-            targets
-        ),
-        MirTerm::IndirectJump { target, mem: None, targets } => {
+        } => format!("ijmp *[{}]({:?})", mem(m.base, m.index, m.disp, locs), targets),
+        MirTerm::IndirectJump {
+            target,
+            mem: None,
+            targets,
+        } => {
             format!("ijmp {}({:?})", reg(*target, locs), targets)
         },
     }

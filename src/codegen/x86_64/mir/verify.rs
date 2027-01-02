@@ -49,9 +49,7 @@ fn check_mem(mir: &MirFunction, m: &MemOperand, after_ra: bool) -> Result<(), St
     if m.sym.is_none() && mir.vreg_class(m.base) != RegClass::Gp {
         return Err("memory operand base is not a GP register".to_string());
     }
-    if m.sym.is_some()
-        && (m.disp < i32::MIN as i64 || m.disp > i32::MAX as i64)
-    {
+    if m.sym.is_some() && (m.disp < i32::MIN as i64 || m.disp > i32::MAX as i64) {
         return Err("symbol memory displacement does not fit i32".to_string());
     }
     if let Some((idx, scale)) = m.index {

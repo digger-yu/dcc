@@ -1,5 +1,4 @@
 pub mod ast;
-pub mod tybox_alias;
 pub mod ast_asm;
 #[cfg(test)]
 pub mod ast_tests;
@@ -16,3 +15,4 @@ pub mod parser;
 pub mod preproc;
 pub mod semantics;
 pub mod tokens;
+pub mod tybox_alias;

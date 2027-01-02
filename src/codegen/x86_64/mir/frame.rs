@@ -2683,8 +2683,7 @@ fn fold_use_of_global_addr(inst: &mut MirInst, p: PhysReg, sym: &str) -> bool {
             width,
             signed,
             volatile,
-        } if *base == prev && index.is_none() && fits(*disp) =>
-        {
+        } if *base == prev && index.is_none() && fits(*disp) => {
             let kind = MirInstKind::LoadSym {
                 dst: *dst,
                 sym: sym.to_string(),
@@ -2703,11 +2702,7 @@ fn fold_use_of_global_addr(inst: &mut MirInst, p: PhysReg, sym: &str) -> bool {
             index,
             disp,
             width,
-        } if *base == prev
-            && index.is_none()
-            && fits(*disp)
-            && matches!(*width, 4 | 8) =>
-        {
+        } if *base == prev && index.is_none() && fits(*disp) && matches!(*width, 4 | 8) => {
             let kind = MirInstKind::LeaSym {
                 dst: *dst,
                 sym: sym.to_string(),
@@ -2725,8 +2720,7 @@ fn fold_use_of_global_addr(inst: &mut MirInst, p: PhysReg, sym: &str) -> bool {
             src,
             width,
             volatile,
-        } if *base == prev && index.is_none() && fits(*disp) =>
-        {
+        } if *base == prev && index.is_none() && fits(*disp) => {
             let kind = MirInstKind::StoreSym {
                 sym: sym.to_string(),
                 index: *index,
@@ -2847,8 +2841,7 @@ pub(crate) fn fold_single_use_global_addrs(
                 let id = id_map[bid][idx];
                 if id != 0 {
                     if let MirInstKind::AddrOf {
-                        dst: Reg::Phys(p),
-                        ..
+                        dst: Reg::Phys(p), ..
                     } = &inst.kind
                     {
                         st[p.num as usize] = id;
@@ -2909,8 +2902,7 @@ pub(crate) fn fold_single_use_global_addrs(
             let inst = &mir.blocks[bid].insts[idx];
             if id != 0 {
                 if let MirInstKind::AddrOf {
-                    dst: Reg::Phys(p),
-                    ..
+                    dst: Reg::Phys(p), ..
                 } = &inst.kind
                 {
                     st[p.num as usize] = id;
@@ -2986,8 +2978,7 @@ pub(crate) fn fold_single_use_global_addrs(
         }
     }
     let mut del_by_block: Vec<Vec<usize>> = vec![Vec::new(); nblocks];
-    let mut deleted_ids: std::collections::HashSet<u32> =
-        std::collections::HashSet::new();
+    let mut deleted_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for bid in 0..nblocks {
         let len = mir.blocks[bid].insts.len();
         let mut live = live_out[bid] | term_mask[bid];
@@ -2997,8 +2988,7 @@ pub(crate) fn fold_single_use_global_addrs(
             let id = id_map[bid][i];
             if id != 0 {
                 if let MirInstKind::AddrOf {
-                    dst: Reg::Phys(p),
-                    ..
+                    dst: Reg::Phys(p), ..
                 } = &inst.kind
                 {
                     if let Some(bit) = phys_reg_bit(Reg::Phys(*p)) {
@@ -3095,10 +3085,7 @@ pub(crate) fn fold_single_use_global_addrs(
 /// * no call sits earlier in the block, because a call can adjust the frame and
 ///   a stack-relative table access must stay on the frame it was computed on;
 /// * `%rsp` is not the destination and not the SIB index (not encodable).
-pub(crate) fn fold_indirect_jump_loads(
-    mir: &mut MirFunction,
-    restore_blocks: &HashSet<u32>,
-) {
+pub(crate) fn fold_indirect_jump_loads(mir: &mut MirFunction, restore_blocks: &HashSet<u32>) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("DCC_MIR_IJMP_FOLD").as_deref() != Ok("0")) {
         return;
@@ -3242,10 +3229,7 @@ pub(crate) fn fold_indirect_jump_loads(
     }
 }
 
-fn indirect_jump_load_candidate(
-    mir: &MirFunction,
-    bid: u32,
-) -> Option<(usize, (Reg, MemOperand))> {
+fn indirect_jump_load_candidate(mir: &MirFunction, bid: u32) -> Option<(usize, (Reg, MemOperand))> {
     let bb = &mir.blocks[bid as usize];
     if !matches!(bb.term, MirTerm::IndirectJump { .. }) || bb.insts.is_empty() {
         return None;

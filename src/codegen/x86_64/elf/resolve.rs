@@ -273,11 +273,7 @@ impl Codegen {
                 if g.is_tls {
                     continue;
                 }
-                let base = if g.in_data_section {
-                    data_start
-                } else {
-                    rodata_start
-                };
+                let base = if g.in_data_section { data_start } else { rodata_start };
                 Some(base as i64 + g.offset as i64 + disp as i64)
             } else {
                 self.labels

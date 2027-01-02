@@ -12,8 +12,8 @@
 // nodes and physical clobber definitions as ordinary interference edges.
 
 use crate::ast::Type;
-use crate::symbol::Sym;
 use crate::diagnostics::Span;
+use crate::symbol::Sym;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RegClass {
@@ -1517,7 +1517,8 @@ impl MirInstKind {
                 | Unary { .. }
                 | Imul { .. }
                 | Shift { .. }
-                | CmpSet { .. }                | CmpSetMem { .. }
+                | CmpSet { .. }
+                | CmpSetMem { .. }
                 | CmovMem { .. }
                 | FloatAlu { .. }
                 | FloatNeg { .. }
@@ -1573,22 +1574,21 @@ impl MirInstKind {
                 | InlineAsm(..)
                 | GsMem { .. }
         );
-        let memory_barrier =
-            matches!(
-                self,
-                CallRaw { .. }
-                    | Call { .. }
-                    | Fence
-                    | AtomicRmw { .. }
-                    | AtomicCas { .. }
-                    | InlineAsm(..)
-            ) || matches!(
-                self,
-                Load { volatile: true, .. }
-                    | LoadSym { volatile: true, .. }
-                    | Store { volatile: true, .. }
-                    | StoreSym { volatile: true, .. }
-            );
+        let memory_barrier = matches!(
+            self,
+            CallRaw { .. }
+                | Call { .. }
+                | Fence
+                | AtomicRmw { .. }
+                | AtomicCas { .. }
+                | InlineAsm(..)
+        ) || matches!(
+            self,
+            Load { volatile: true, .. }
+                | LoadSym { volatile: true, .. }
+                | Store { volatile: true, .. }
+                | StoreSym { volatile: true, .. }
+        );
         FlagEffect {
             reads_eflags: matches!(self, Select { .. } | Cmov { .. } | CmovMem { .. }),
             writes_eflags,
@@ -1984,10 +1984,7 @@ pub(crate) fn map_use_regs_in_kind(
             }
         },
         StoreSym {
-            index,
-            src,
-            width,
-            ..
+            index, src, width, ..
         } => {
             if max_width >= 8 {
                 if let Some((i, _)) = index.as_mut() {

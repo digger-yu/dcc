@@ -1156,10 +1156,7 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
             // Only these explicit env vars may request legacy home allocator
             // for diagnostics/A-B testing.  All DCC_MIR/DCC_SSA/DCC_REGALLOC
             // /DCC_HOME tuning vars MUST NOT switch the unified path.
-            matches!(
-                k.as_ref(),
-                "DCC_EXT_POOL" | "DCC_OPT_SKIP" | "DCC_MIR_FALLBACK"
-            )
+            matches!(k.as_ref(), "DCC_EXT_POOL" | "DCC_OPT_SKIP" | "DCC_MIR_FALLBACK")
         });
         // Architecture-level change: unify SSA for x86_64 by default,
         // eliminating the AST→SSA→AST round-trip. The legacy path remains

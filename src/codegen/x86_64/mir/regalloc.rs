@@ -1647,7 +1647,11 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         let mut ld = HashMap::default();
         // 简单启发：判断是否为循环回头块/ latch
         for (bid, _) in mir.blocks.iter().enumerate() {
-            let bb_name = mir.blocks.get(bid).map(|b| b.name.clone()).unwrap_or_default();
+            let bb_name = mir
+                .blocks
+                .get(bid)
+                .map(|b| b.name.clone())
+                .unwrap_or_default();
             let is_loop = bb_name.contains("backheader")
                 || bb_name.contains("latch")
                 || bb_name.contains(".L");
@@ -1656,11 +1660,16 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         ld
     };
     // 动态热度：块权重 × 循环惯性系数
-    let dyn_hotness: HashMap<u32, f64> = mir.blocks.iter().enumerate().map(|(bid, _bb)| {
-        let static_w = block_weights.get(bid).copied().unwrap_or(1.0);
-        let ld = loop_depth.get(&(bid as u32)).copied().unwrap_or(1);
-        (bid as u32, static_w * (ld as f64))
-    }).collect();
+    let dyn_hotness: HashMap<u32, f64> = mir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(bid, _bb)| {
+            let static_w = block_weights.get(bid).copied().unwrap_or(1.0);
+            let ld = loop_depth.get(&(bid as u32)).copied().unwrap_or(1);
+            (bid as u32, static_w * (ld as f64))
+        })
+        .collect();
     let dyn_hot_avg: f64 = dyn_hotness.values().sum::<f64>() / dyn_hotness.len().max(1) as f64;
 
     let spill_score = |r: Reg, deg: usize| {

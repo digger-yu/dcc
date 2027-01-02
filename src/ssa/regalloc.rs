@@ -869,7 +869,11 @@ fn ast_live_conflict_bases(plan: &Plan, body: &Block, splits: &Splits) -> BTreeS
                     b
                 } else {
                     // 存活段长度也相同，回退到名字靠后者（确定序）
-                    if a > b { a } else { b }
+                    if a > b {
+                        a
+                    } else {
+                        b
+                    }
                 };
                 revoked.insert(local_home[victim].0.clone());
             }
