@@ -3084,8 +3084,21 @@ impl<'a> CppParser<'a> {
         if name.is_empty() || self.fn_body_depth > 0 {
             return;
         }
+        // [dcl.typedef]/1: 重声明 (`typedef unsigned int uint32_t;` 之后再来
+        // `typedef __uint32_t uint32_t;`, 两个目标指**同一个底层类型**) 不是歧义。
+        // 旧判据直接比 `MangleType` 拼写: 拼写不等就记 `None` (歧义), 于是
+        // `enum E { X = ((uint32_t)1 << 30) }` 的 cast 臂折不出宽度/符号性, 枚举量
+        // 走"下一个值"的宽松路径 (g++ `dumpfile.h:204` 的 `TDF_ERROR` = 0x40000000,
+        // 静默错值成 1<<31)。比较前两侧都先沿登记表折到底层 —— 同一类型的两次
+        // 书写折叠后相等, 就保持既有目标; 只有折叠后仍不等的重声明 (真歧义) 才记 `None`。
+        let target_folded = self.resolve_typedef_cast_target_at(target, 0);
         match self.typedef_targets.get(name) {
-            Some(Some(prev)) if prev == target => {},
+            Some(Some(prev)) => {
+                let prev_folded = self.resolve_typedef_cast_target_at(prev, 0);
+                if prev_folded != target_folded {
+                    self.typedef_targets.insert(name.to_string(), None);
+                }
+            },
             Some(_) => {
                 self.typedef_targets.insert(name.to_string(), None);
             },
