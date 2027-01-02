@@ -35,7 +35,7 @@ API；在源码树一致的条件下，GCC 15.3.0 可正常编译 `sqlite3.c`/`s
    - `speedtest1.c` 中 `assert(g.pStmt)`（`sqlite3_stmt *`）触发
      `E1205: passing argument 1 of ‘__assert_single_arg’ makes integer from
      pointer without a cast`。
-   - 修复：`d1024_ask_arg_types()`（`src/frontend/parser/impl_06.rs`）在
+   - 修复：`d1024_ask_arg_types()`（`src/frontend/parser/expr_diags.rs`）在
      形参为 `_Bool` 时接受任意标量实参（含指针），符合 C11 6.3.1.2p2 与
      GCC 行为。
 

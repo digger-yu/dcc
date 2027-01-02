@@ -153,7 +153,7 @@ compiler bugs (not missing SQLite APIs):
    - Passing a pointer, e.g. `assert(g.pStmt)` in `speedtest1.c`, triggered
      `E1205 ... makes integer from pointer without a cast` because the call
      argument checker did not apply the C scalar-to-`_Bool` conversion rule.
-   - Fix: in `d1024_ask_arg_types()` (`src/frontend/parser/impl_06.rs`), accept
+   - Fix: in `d1024_ask_arg_types()` (`src/frontend/parser/expr_diags.rs`), accept
      any scalar actual argument (including pointers) when the parameter type
      is `_Bool`, matching C11 6.3.1.2p2 and GCC.
 
