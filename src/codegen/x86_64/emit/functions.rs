@@ -73,6 +73,41 @@ impl Codegen {
                 }
             })
             .collect();
+        // GNU89 `extern __inline__` 副本：同一 TU 里若该名字还有**另一枚**声明
+        // （典型：extern inline 原型在前、外部定义在后 —— torture `20000120-2`/
+        // `20050215-*`/`20021120-2` 的形状），则 extern inline 那一枚只是内联
+        // 材料，**不发射任何体**（gcc 实测 `nm`：外部定义那份是唯一符号；两枚都
+        // 发会在并行发射合并时以同名 `.L` 标号撞车，E1101）。单枚出现（g1 形）
+        // 时保住现有发射 —— -O0 不内联时它是唯一的可用体。
+        // 判据按「同 TU 内该名字存在**非 inline** 的带体定义」走，不读 gnu89 档位
+        // 旗：C99 的 `inline 定义 + extern 定义`（`20021120-2`）与 gnu89 的
+        // `extern __inline__ 定义 + 外部定义`（`20000120-2`/`20050215-*`）是同一
+        // 格 —— gcc 在两种档下都只发射**非 inline** 那一枚。同名全部是 inline
+        // （无外部定义）时不跳过（`g1` 形，-O0 不内联时它是唯一的可用体）。
+        let mut gnu89_extern_inline_shadowed: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        {
+            let mut has_non_inline_body: std::collections::HashMap<&str, bool> =
+                std::collections::HashMap::new();
+            for d in &prog.decls {
+                if let Decl::Func(f) = d {
+                    if f.body.is_some() && !f.is_inline {
+                        has_non_inline_body.insert(f.name.name.as_str(), true);
+                    }
+                }
+            }
+            for d in &prog.decls {
+                if let Decl::Func(f) = d {
+                    if f.body.is_some()
+                        && f.is_inline
+                        && !f.is_static
+                        && has_non_inline_body.get(f.name.name.as_str()).copied() == Some(true)
+                    {
+                        gnu89_extern_inline_shadowed.insert(f.name.name.to_string());
+                    }
+                }
+            }
+        }
         let top_funcs: Vec<&FuncDecl> = prog
             .decls
             .iter()
@@ -85,6 +120,15 @@ impl Codegen {
                     // Same name as an earlier copy-attribute decl: treat
                     // this decl as an alias and skip its body.
                     if copy_fn_names.contains(f.name.name.as_str()) {
+                        return None;
+                    }
+                    // GNU89 extern inline 副本被同 TU 的另一枚同名额（外部定义）
+                    // 遮蔽 ⇒ 这一枚不发射。发射哪一枚的取舍：后写的（外部定义）
+                    // 保留 —— 它是非 inline 定义，先写的 extern inline 跳过。
+                    if gnu89_extern_inline_shadowed.contains(f.name.name.as_str())
+                        && f.is_inline
+                        && !f.is_static
+                    {
                         return None;
                     }
                     // __attribute__((error("..."))): compile-time assertion

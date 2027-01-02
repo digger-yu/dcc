@@ -50,11 +50,19 @@ pub(crate) fn par_for_decls_with(decls: &mut [Decl], workers: usize, f: impl Fn(
     let fref = &f;
     std::thread::scope(|scope| {
         for chunk in decls.chunks_mut(chunk) {
-            scope.spawn(move || {
-                for d in chunk {
-                    fref(d);
-                }
-            });
+            // 显式给 worker 64 MiB 栈: 逐函数 AST pass 在深嵌套语句/声明上递归
+            // (torture -O2 的 pr110940/112303/51069/80422 与 execute 的
+            // pr49712/57860/62151/68321/69320-2 都是 2 MiB 默认栈溢出,
+            // `<unknown> has overflowed its stack`), 而 spawn 出的线程不吃
+            // shell `ulimit -s`, 与 pipeline/codegen worker 的 64 MiB 同款。
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn_scoped(scope, move || {
+                    for d in chunk {
+                        fref(d);
+                    }
+                })
+                .expect("failed to spawn opt worker thread");
         }
     });
 }
