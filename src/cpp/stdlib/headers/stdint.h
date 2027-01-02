@@ -4,11 +4,11 @@
 /* Standard integer types from C99 stdint.h */
 /* 8-bit types */
 typedef signed char int8_t;
-typedef unsigned int uint8_t;
+typedef unsigned char uint8_t;
 
 /* 16-bit types */
 typedef short int int16_t;
-typedef unsigned int uint16_t;
+typedef unsigned short int uint16_t;
 
 /* 32-bit types */
 typedef int int32_t;
@@ -18,33 +18,33 @@ typedef unsigned int uint32_t;
 typedef long int int64_t;
 typedef unsigned long int uint64_t;
 
-/* Pointer-sized types */
+/* Pointer-sized types (LP64, 与 <stddef.h> 同一数据模型) */
 typedef long int intptr_t;
-typedef unsigned int uintptr_t;
+typedef long unsigned int uintptr_t;
 
-/* Fast types */
-typedef int int_fast8_t;
-typedef int int_fast16_t;
-typedef int int_fast32_t;
+/* Fast types (LP64: glibc 的 fast16/fast32/fast64 都是 long, fast8 是 signed char) */
+typedef signed char int_fast8_t;
+typedef long int int_fast16_t;
+typedef long int int_fast32_t;
 typedef long int int_fast64_t;
-typedef unsigned int uint_fast8_t;
-typedef unsigned int uint_fast16_t;
-typedef unsigned int uint_fast32_t;
-typedef unsigned long int uint_fast64_t;
+typedef unsigned char uint_fast8_t;
+typedef long unsigned int uint_fast16_t;
+typedef long unsigned int uint_fast32_t;
+typedef long unsigned int uint_fast64_t;
 
-/* Least fast types */
-typedef int int_least8_t;
-typedef long int int_least16_t;
-typedef long int int_least32_t;
+/* Least fast types ([cstdint] 的 leastNN 族按"至少 NN 位的最小整型") */
+typedef signed char int_least8_t;
+typedef short int int_least16_t;
+typedef int int_least32_t;
 typedef long int int_least64_t;
-typedef unsigned int uint_least8_t;
-typedef unsigned long int uint_least16_t;
-typedef unsigned long int uint_least32_t;
-typedef unsigned long int uint_least64_t;
+typedef unsigned char uint_least8_t;
+typedef unsigned short int uint_least16_t;
+typedef unsigned int uint_least32_t;
+typedef long unsigned int uint_least64_t;
 
-/* Size types */
-typedef unsigned int size_t;
-typedef int ptrdiff_t;
+/* Size types (LP64, 与 <stddef.h> 同一数据模型) */
+typedef long unsigned int size_t;
+typedef long int ptrdiff_t;
 
 /* Integer limits */
 #define INT8_MIN (-128)
