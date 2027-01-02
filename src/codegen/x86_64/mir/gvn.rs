@@ -863,6 +863,22 @@ fn rename_uses_in_kind(kind: &mut MirInstKind, map: &mut dyn FnMut(&mut Reg)) {
             addr_core(base, index, map);
             v(src, map);
         },
+        LoadSym { index, .. } => {
+            if let Some((i, _)) = index.as_mut() {
+                r(i, map);
+            }
+        },
+        StoreSym { index, src, .. } => {
+            if let Some((i, _)) = index.as_mut() {
+                r(i, map);
+            }
+            v(src, map);
+        },
+        LeaSym { index, .. } => {
+            if let Some((i, _)) = index.as_mut() {
+                r(i, map);
+            }
+        },
         AluMem { mem, .. } => {
             addr_core(&mut mem.base, &mut mem.index, map);
         },
@@ -893,6 +909,7 @@ fn rename_uses_in_kind(kind: &mut MirInstKind, map: &mut dyn FnMut(&mut Reg)) {
         | SpillLoad { .. } => {},
         Shift { count, .. } => v(count, map),
         Div { divisor, .. } => r(divisor, map),
+        MulWide { b } => r(b, map),
         OverflowOp { lhs, rhs, .. } => {
             v(lhs, map);
             v(rhs, map);

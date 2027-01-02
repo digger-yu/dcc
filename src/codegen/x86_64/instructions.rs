@@ -239,6 +239,7 @@ impl Codegen {
         self.pending_data_rels.len()
             + self.pending_data_rels_with_off.len()
             + self.pending_sib_data_rels.len()
+            + self.pending_sym_rip_rels.len()
             + self.pending_func_rels.len()
             + self.pending_func_addr_rels.len()
             + self.pending_code_rels.len()

@@ -1202,6 +1202,24 @@ fn rewrite_spills(
                     }
                     *src = remap_value(src, &alloc.locs, &use_scratch);
                 },
+                LoadSym { dst, index, .. } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                    if let Some((i, _)) = index {
+                        *i = remap_reg(*i, &alloc.locs, &use_scratch);
+                    }
+                },
+                StoreSym { index, src, .. } => {
+                    if let Some((i, _)) = index {
+                        *i = remap_reg(*i, &alloc.locs, &use_scratch);
+                    }
+                    *src = remap_value(src, &alloc.locs, &use_scratch);
+                },
+                LeaSym { dst, index, .. } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                    if let Some((i, _)) = index {
+                        *i = remap_reg(*i, &alloc.locs, &use_scratch);
+                    }
+                },
                 Alu { dst, src, .. } | Imul { dst, src, .. } => {
                     *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
                     *src = remap_value(src, &alloc.locs, &use_scratch);
@@ -1265,6 +1283,9 @@ fn rewrite_spills(
                 },
                 Div { divisor, .. } => {
                     *divisor = remap_reg(*divisor, &alloc.locs, &use_scratch);
+                },
+                MulWide { b } => {
+                    *b = remap_reg(*b, &alloc.locs, &use_scratch);
                 },
                 SetRdxSign { .. } => {},
                 CmpSet { dst, lhs, rhs, .. } => {
@@ -1495,8 +1516,15 @@ fn rewrite_spills(
                 val: val.map(|v| remap_value(&v, &alloc.locs, &scratch)),
                 ret_ty,
             },
-            MirTerm::IndirectJump { target, targets } => MirTerm::IndirectJump {
+            // `mem` is only ever set by the post-RA indirect-jump fold, which
+            // already works in physical registers.
+            MirTerm::IndirectJump {
+                target,
+                mem: _,
+                targets,
+            } => MirTerm::IndirectJump {
                 target: remap_reg(target, &alloc.locs, &scratch),
+                mem: None,
                 targets,
             },
             other => other,
@@ -2641,6 +2669,635 @@ fn fold_single_use_frame_addrs(mir: &mut MirFunction, slot_offsets: &[i64], fram
             .insts
             .retain(|inst| !matches!(inst.kind, MirInstKind::Nop));
     }
+}
+
+fn fold_use_of_global_addr(inst: &mut MirInst, p: PhysReg, sym: &str) -> bool {
+    let prev = Reg::Phys(p);
+    let fits = |d: i64| d >= i32::MIN as i64 && d <= i32::MAX as i64;
+    match &mut inst.kind {
+        MirInstKind::Load {
+            dst,
+            base,
+            index,
+            disp,
+            width,
+            signed,
+            volatile,
+        } if *base == prev && index.is_none() && fits(*disp) =>
+        {
+            let kind = MirInstKind::LoadSym {
+                dst: *dst,
+                sym: sym.to_string(),
+                index: *index,
+                disp: *disp,
+                width: *width,
+                signed: *signed,
+                volatile: *volatile,
+            };
+            *inst = MirInst::new(kind, inst.span.clone());
+            true
+        },
+        MirInstKind::Lea {
+            dst,
+            base,
+            index,
+            disp,
+            width,
+        } if *base == prev
+            && index.is_none()
+            && fits(*disp)
+            && matches!(*width, 4 | 8) =>
+        {
+            let kind = MirInstKind::LeaSym {
+                dst: *dst,
+                sym: sym.to_string(),
+                index: *index,
+                disp: *disp,
+                width: *width,
+            };
+            *inst = MirInst::new(kind, inst.span.clone());
+            true
+        },
+        MirInstKind::Store {
+            base,
+            index,
+            disp,
+            src,
+            width,
+            volatile,
+        } if *base == prev && index.is_none() && fits(*disp) =>
+        {
+            let kind = MirInstKind::StoreSym {
+                sym: sym.to_string(),
+                index: *index,
+                disp: *disp,
+                src: src.clone(),
+                width: *width,
+                volatile: *volatile,
+            };
+            *inst = MirInst::new(kind, inst.span.clone());
+            true
+        },
+        MirInstKind::AluMem { mem, .. }
+        | MirInstKind::MemAlu { mem, .. }
+        | MirInstKind::CmpSetMem { mem, .. }
+        | MirInstKind::CmovMem { mem, .. }
+            if mem.sym.is_none() && mem.base == prev && mem.index.is_none() && fits(mem.disp) =>
+        {
+            mem.sym = Some(crate::symbol::Sym::intern(sym));
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Fold a single-use `AddrOf` (RIP-relative symbol address) into the
+/// consuming load/store memory operand: `lea sym(%rip),%r; mov (%r),%e`
+/// becomes `mov sym(%rip),%e`.
+///
+/// The operand is restricted to **no index**: x86-64 has no
+/// `sym(%rip,%index,scale)` encoding (`mod=00 rm=101` has no SIB, so base and
+/// index can never coexist), and the only other 1-instruction form is the
+/// absolute SIB `sym(,%index,scale)` which needs `R_X86_64_32S` and is
+/// rejected by the linker for PIE/shared outputs (gcc emits that form only
+/// under `-fno-pie`).  Indexed accesses stay `lea` + `(%base,%index,scale)`.
+/// For the non-indexed case the folded form emits `sym+disp(%rip)` with
+/// `R_X86_64_PC32`, which is both 1 byte shorter than the absolute SIB and
+/// linkable into PIE objects.  Physical-register liveness keeps the rewrite
+/// safe across blocks and register reuse.
+pub(crate) fn fold_single_use_global_addrs(
+    mir: &mut MirFunction,
+    allow: &dyn Fn(&str, bool) -> bool,
+) {
+    const TOP: u32 = u32::MAX;
+    let nblocks = mir.blocks.len();
+    if nblocks == 0 {
+        return;
+    }
+    // Assign an id to every foldable AddrOf definition.  Values flowing
+    // through physical registers are then tracked by a must-dataflow over
+    // the whole CFG, so an address defined in one block can still be folded
+    // into uses in dominated successor blocks.
+    let mut id_map: Vec<Vec<u32>> = mir
+        .blocks
+        .iter()
+        .map(|b| vec![0u32; b.insts.len()])
+        .collect();
+    let mut id_sym: Vec<String> = vec![String::new()];
+    for bid in 0..nblocks {
+        for idx in 0..mir.blocks[bid].insts.len() {
+            if let MirInstKind::AddrOf {
+                dst: Reg::Phys(p),
+                sym,
+                is_func,
+            } = &mir.blocks[bid].insts[idx].kind
+            {
+                if p.class == RegClass::Gp
+                    && p.num < 16
+                    && p.num != 4
+                    && p.num != 13
+                    && allow(sym, *is_func)
+                {
+                    id_sym.push(sym.clone());
+                    id_map[bid][idx] = (id_sym.len() - 1) as u32;
+                }
+            }
+        }
+    }
+    if id_sym.len() == 1 {
+        return;
+    }
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); nblocks];
+    for b in 0..nblocks {
+        for s in mir.succs(b as u32) {
+            if (s as usize) < nblocks {
+                preds[s as usize].push(b as u32);
+            }
+        }
+    }
+    let mut in_st = vec![[TOP; 16]; nblocks];
+    let mut out_st = vec![[TOP; 16]; nblocks];
+    let entry = (mir.entry as usize).min(nblocks - 1);
+    in_st[entry] = [0; 16];
+    // Greatest fixed point of the forward must-analysis: TOP means "not
+    // analysed yet" at joins, 0 means "no unique symbol address", and a
+    // non-zero id names the defining AddrOf instruction.
+    let max_iters = nblocks.saturating_mul(4).max(16);
+    for _ in 0..max_iters {
+        let mut changed = false;
+        for bid in 0..nblocks {
+            let new_in = if bid == entry || preds[bid].is_empty() {
+                [0u32; 16]
+            } else {
+                let mut st = [TOP; 16];
+                for &p in &preds[bid] {
+                    let po = &out_st[p as usize];
+                    for r in 0..16 {
+                        if st[r] == TOP {
+                            st[r] = po[r];
+                        } else if st[r] != po[r] {
+                            st[r] = 0;
+                        }
+                    }
+                }
+                st
+            };
+            let mut st = new_in;
+            for (idx, inst) in mir.blocks[bid].insts.iter().enumerate() {
+                let id = id_map[bid][idx];
+                if id != 0 {
+                    if let MirInstKind::AddrOf {
+                        dst: Reg::Phys(p),
+                        ..
+                    } = &inst.kind
+                    {
+                        st[p.num as usize] = id;
+                    }
+                } else {
+                    let (_, defs) = super::regalloc::inst_uses_defs_raw(inst);
+                    for r in defs.as_slice() {
+                        if let Reg::Phys(p) = r {
+                            if p.class == RegClass::Gp && p.num < 16 {
+                                st[p.num as usize] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+            if new_in != in_st[bid] || st != out_st[bid] {
+                in_st[bid] = new_in;
+                out_st[bid] = st;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Rewrite foldable uses under the converged must facts.
+    let mut applied: Vec<(usize, usize, u32, MirInst)> = Vec::new();
+    for bid in 0..nblocks {
+        let mut st = in_st[bid];
+        for idx in 0..mir.blocks[bid].insts.len() {
+            let id = id_map[bid][idx];
+            if id == 0 {
+                let inst = mir.blocks[bid].insts[idx].clone();
+                let (uses, _) = super::regalloc::inst_uses_defs_raw(&inst);
+                let mut chosen: Option<(PhysReg, u32, String)> = None;
+                for r in uses.as_slice() {
+                    if let Reg::Phys(p) = *r {
+                        if p.class == RegClass::Gp && p.num < 16 {
+                            let cur = st[p.num as usize];
+                            if cur != 0 && cur != TOP {
+                                chosen = Some((p, cur, id_sym[cur as usize].clone()));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some((p, id_used, sym)) = chosen {
+                    let mut cand = inst.clone();
+                    if fold_use_of_global_addr(&mut cand, p, &sym) {
+                        let (uses2, _) = super::regalloc::inst_uses_defs_raw(&cand);
+                        if !uses2.contains(&Reg::Phys(p)) {
+                            mir.blocks[bid].insts[idx] = cand;
+                            applied.push((bid, idx, id_used, inst.clone()));
+                        }
+                    }
+                }
+            }
+            let inst = &mir.blocks[bid].insts[idx];
+            if id != 0 {
+                if let MirInstKind::AddrOf {
+                    dst: Reg::Phys(p),
+                    ..
+                } = &inst.kind
+                {
+                    st[p.num as usize] = id;
+                }
+            } else {
+                let (_, defs) = super::regalloc::inst_uses_defs_raw(inst);
+                for r in defs.as_slice() {
+                    if let Reg::Phys(p) = r {
+                        if p.class == RegClass::Gp && p.num < 16 {
+                            st[p.num as usize] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Delete AddrOf definitions whose destination is dead after all uses
+    // have been folded.  Liveness is recomputed on the rewritten CFG.
+    let mut use_mask = vec![0u64; nblocks];
+    let mut def_mask = vec![0u64; nblocks];
+    let mut term_mask = vec![0u64; nblocks];
+    for bid in 0..nblocks {
+        let mut used = 0u64;
+        let mut defined = 0u64;
+        for inst in &mir.blocks[bid].insts {
+            let (u, d) = super::regalloc::inst_uses_defs_raw(inst);
+            for r in u.as_slice() {
+                if let Some(bit) = phys_reg_bit(*r) {
+                    if defined & bit == 0 {
+                        used |= bit;
+                    }
+                }
+            }
+            for r in d.as_slice() {
+                if let Some(bit) = phys_reg_bit(*r) {
+                    defined |= bit;
+                }
+            }
+        }
+        let mut tu = Vec::new();
+        super::regalloc::term_uses(&mir.blocks[bid].term, &mut tu);
+        for r in tu {
+            if let Some(bit) = phys_reg_bit(r) {
+                if defined & bit == 0 {
+                    used |= bit;
+                }
+                term_mask[bid] |= bit;
+            }
+        }
+        use_mask[bid] = used;
+        def_mask[bid] = defined;
+    }
+    let mut live_in = vec![0u64; nblocks];
+    let mut live_out = vec![0u64; nblocks];
+    loop {
+        let mut changed = false;
+        for bid in (0..nblocks).rev() {
+            let mut out = 0u64;
+            for s in mir.succs(bid as u32) {
+                if let Some(&lin) = live_in.get(s as usize) {
+                    out |= lin;
+                }
+            }
+            let lin = use_mask[bid] | (out & !def_mask[bid]);
+            if out != live_out[bid] || lin != live_in[bid] {
+                live_out[bid] = out;
+                live_in[bid] = lin;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut del_by_block: Vec<Vec<usize>> = vec![Vec::new(); nblocks];
+    let mut deleted_ids: std::collections::HashSet<u32> =
+        std::collections::HashSet::new();
+    for bid in 0..nblocks {
+        let len = mir.blocks[bid].insts.len();
+        let mut live = live_out[bid] | term_mask[bid];
+        let mut del: Vec<usize> = Vec::new();
+        for i in (0..len).rev() {
+            let inst = &mir.blocks[bid].insts[i];
+            let id = id_map[bid][i];
+            if id != 0 {
+                if let MirInstKind::AddrOf {
+                    dst: Reg::Phys(p),
+                    ..
+                } = &inst.kind
+                {
+                    if let Some(bit) = phys_reg_bit(Reg::Phys(*p)) {
+                        if live & bit == 0 {
+                            del.push(i);
+                            deleted_ids.insert(id);
+                        }
+                    }
+                }
+            }
+            let (u, d) = super::regalloc::inst_uses_defs_raw(inst);
+            let mut um = 0u64;
+            let mut dm = 0u64;
+            for r in u.as_slice() {
+                if let Some(bit) = phys_reg_bit(*r) {
+                    um |= bit;
+                }
+            }
+            for r in d.as_slice() {
+                if let Some(bit) = phys_reg_bit(*r) {
+                    dm |= bit;
+                }
+            }
+            live = (live & !dm) | um;
+        }
+        del_by_block[bid] = del;
+    }
+    // If an AddrOf survives (its address is also needed for a call argument,
+    // a terminator, or a non-foldable consumer), revert the rewrites tied to
+    // that definition: keeping the LEA avoids enlarging the memory encodings
+    // for no instruction-count gain.
+    for (bid, idx, id_used, orig) in applied {
+        if !deleted_ids.contains(&id_used) {
+            mir.blocks[bid].insts[idx] = orig;
+        }
+    }
+    for bid in 0..nblocks {
+        let mut del = std::mem::take(&mut del_by_block[bid]);
+        if !del.is_empty() {
+            del.sort_unstable();
+            let mut pos = 0usize;
+            let mut di = 0usize;
+            mir.blocks[bid].insts.retain(|_| {
+                let remove = di < del.len() && del[di] == pos;
+                if remove {
+                    di += 1;
+                }
+                pos += 1;
+                !remove
+            });
+        }
+    }
+}
+
+/// Fold a block-final jump-table load into its indirect jump:
+/// `dst = [base + index*scale + disp] ; jmp *dst` becomes `jmp *[...]`.
+///
+/// A computed-goto switch lowers to exactly this pair, and gcc emits the
+/// memory-form `jmp [tbl(,index,8)]`: one instruction, and no integer register
+/// tied up holding the dispatch address.  In the VDBE the dispatch block runs
+/// once per bytecode instruction, so the saved `mov` is tens of millions of
+/// dynamic instructions.
+///
+/// The fold is only applied when the loaded value has no other consumer:
+///
+/// * the load must be the last instruction of the block (nothing can clobber
+///   the memory or the address registers between the load and the branch);
+/// * the destination must be a GP physical register that is dead at the
+///   terminator, i.e. not live into any successor and not used by the
+///   terminator itself.  `%rsp` is excluded as a destination, and `%rsp` is
+///   excluded as a SIB index for the same reasons as every other memory form.
+///
+/// Because the destination is dead, removing the load frees the register and
+/// cannot change any other block's code.
+/// Fold a block-final jump-table load into its indirect jump:
+/// `dst = [base + index*scale + disp] ; jmp *dst` becomes `jmp *[...]`.
+///
+/// A computed-goto switch lowers to exactly this pair and gcc emits the
+/// memory form `jmp [tbl(,index,8)]`: one instruction and no integer register
+/// reserved for the dispatch address.  The VDBE dispatch block runs once per
+/// bytecode instruction, so the removed `mov` is tens of millions of dynamic
+/// instructions.
+///
+/// Conditions (all of them required):
+///
+/// * the load is the block's *last* instruction, so nothing between the load
+///   and the branch can rewrite the table or the address registers, and no
+///   epilogue runs in between (restore blocks are excluded: their frame
+///   adjustment would move the stack before the relocated access);
+/// * the load is 8-byte, zero-extending, and its destination is a GP physical
+///   register that is dead at the terminator — the jump is its only consumer.
+///   Liveness is recomputed from the current MIR (the fold runs after the other
+///   post-RA rewrites, so the allocator's snapshot no longer matches the code);
+/// * no call sits earlier in the block, because a call can adjust the frame and
+///   a stack-relative table access must stay on the frame it was computed on;
+/// * `%rsp` is not the destination and not the SIB index (not encodable).
+pub(crate) fn fold_indirect_jump_loads(
+    mir: &mut MirFunction,
+    restore_blocks: &HashSet<u32>,
+) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DCC_MIR_IJMP_FOLD").as_deref() != Ok("0")) {
+        return;
+    }
+    let nblocks = mir.blocks.len();
+    let phys_bit = |r: Reg| -> Option<u64> {
+        match r {
+            Reg::Phys(p) if p.class == RegClass::Gp && p.num < 16 => Some(1u64 << p.num),
+            _ => None,
+        }
+    };
+    let masks = |kind: &MirInstKind| -> (u64, u64) {
+        let (u, d) = super::regalloc::inst_uses_defs_kind(kind);
+        let mut um = 0u64;
+        let mut dm = 0u64;
+        for r in u.as_slice() {
+            if let Some(b) = phys_bit(*r) {
+                um |= b;
+            }
+        }
+        for r in d.as_slice() {
+            if let Some(b) = phys_bit(*r) {
+                dm |= b;
+            }
+        }
+        (um, dm)
+    };
+    // Registers the terminator itself reads: the target register of a
+    // register-form dispatch, or the address registers of an already folded
+    // memory dispatch.
+    let term_read = |bb: &MirBlock| -> u64 {
+        let MirTerm::IndirectJump { target, mem, .. } = &bb.term else {
+            return 0;
+        };
+        let mut mask = 0u64;
+        match mem {
+            Some(m) => {
+                if m.sym.is_none() {
+                    if let Some(b) = phys_bit(m.base) {
+                        mask |= b;
+                    }
+                }
+                if let Some((r, _)) = m.index {
+                    if let Some(b) = phys_bit(r) {
+                        mask |= b;
+                    }
+                }
+            },
+            None => {
+                if let Some(b) = phys_bit(*target) {
+                    mask |= b;
+                }
+            },
+        }
+        mask
+    };
+    // Instruction-accurate backward transfer.  Summarising a block by a pair of
+    // (use, def) masks would make every scratch register look live at every
+    // dispatch edge — a register used *after* its own definition inside the
+    // block is not live-in — and that would reject every candidate.
+    let inst_masks: Vec<Vec<(u64, u64)>> = mir
+        .blocks
+        .iter()
+        .map(|bb| bb.insts.iter().map(|i| masks(&i.kind)).collect())
+        .collect();
+    let mut live_in = vec![0u64; nblocks];
+    loop {
+        let mut changed = false;
+        for bid in 0..nblocks {
+            let mut live = term_read(&mir.blocks[bid]);
+            for s in mir.succs(bid as u32) {
+                if let Some(&lin) = live_in.get(s as usize) {
+                    live |= lin;
+                }
+            }
+            for (um, dm) in inst_masks[bid].iter().rev() {
+                live = (live & !dm) | um;
+            }
+            if live != live_in[bid] {
+                live_in[bid] = live;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for bid in 0..nblocks {
+        if restore_blocks.contains(&(bid as u32)) {
+            continue;
+        }
+        let Some((idx, (dst, mem))) = indirect_jump_load_candidate(mir, bid as u32) else {
+            continue;
+        };
+        if mir.blocks[bid].insts[..idx]
+            .iter()
+            .any(|i| matches!(i.kind, MirInstKind::Call { .. } | MirInstKind::StoreOutgoing { .. }))
+        {
+            continue;
+        }
+        let Some(bit) = phys_bit(dst) else { continue };
+        // Is `dst` read after the load?  The load is the block's final
+        // instruction, so the candidates are the successors' live-in plus the
+        // terminator — minus the dispatch target itself, which is exactly the
+        // consumer this fold removes.
+        let mut live = term_read(&mir.blocks[bid]) & !bit;
+        for s in mir.succs(bid as u32) {
+            if let Some(&lin) = live_in.get(s as usize) {
+                live |= lin;
+            }
+        }
+        for (um, dm) in inst_masks[bid][idx + 1..].iter().rev() {
+            live = (live & !dm) | um;
+        }
+        if live & bit != 0 {
+            if std::env::var_os("DCC_MIR_IJMP_DEBUG").is_some() {
+                let succs: Vec<u32> = mir.succs(bid as u32);
+                let bad: Vec<u32> = succs
+                    .iter()
+                    .copied()
+                    .filter(|&s| live_in.get(s as usize).copied().unwrap_or(0) & bit != 0)
+                    .collect();
+                eprintln!(
+                    "IJMPFOLD fn={} bb={} idx={} dst={:?} rejected: live=0x{:x} bad_succs={:?}",
+                    mir.name, bid, idx, dst, live, bad
+                );
+            }
+            continue;
+        }
+        let MirTerm::IndirectJump { targets, .. } =
+            std::mem::replace(&mut mir.blocks[bid].term, MirTerm::Unreachable)
+        else {
+            unreachable!()
+        };
+        mir.blocks[bid].insts.remove(idx);
+        mir.blocks[bid].term = MirTerm::IndirectJump {
+            target: dst,
+            mem: Some(mem),
+            targets,
+        };
+    }
+}
+
+fn indirect_jump_load_candidate(
+    mir: &MirFunction,
+    bid: u32,
+) -> Option<(usize, (Reg, MemOperand))> {
+    let bb = &mir.blocks[bid as usize];
+    if !matches!(bb.term, MirTerm::IndirectJump { .. }) || bb.insts.is_empty() {
+        return None;
+    }
+    let idx = bb.insts.len() - 1;
+    // Both the register-addressed form and the absolute-symbol form produced by
+    // `fold_single_use_global_addrs` are candidates: a computed goto's table is
+    // usually the latter.
+    let (dst, mem) = match &bb.insts[idx].kind {
+        MirInstKind::Load {
+            dst,
+            base,
+            index,
+            disp,
+            width,
+            signed,
+            volatile: false,
+        } if *width == 8 && !*signed => {
+            let Reg::Phys(b) = *base else { return None };
+            if b.class != RegClass::Gp {
+                return None;
+            }
+            (*dst, MemOperand::new(*base, *index, *disp, 8, false))
+        },
+        MirInstKind::LoadSym {
+            dst,
+            sym,
+            index,
+            disp,
+            width,
+            signed,
+            volatile: false,
+        } if *width == 8 && !*signed => {
+            let mut m = MemOperand::new(Reg::Phys(PhysReg::gp(0)), *index, *disp, 8, false);
+            m.sym = Some(crate::symbol::Sym::intern(sym));
+            (*dst, m)
+        },
+        _ => return None,
+    };
+    let Reg::Phys(p) = dst else { return None };
+    // `%rsp` as a jump target would be a category error, and as a SIB index it
+    // is not encodable (the same rule `check_mem` applies to every memory form).
+    if p.class != RegClass::Gp || p.num == 4 {
+        return None;
+    }
+    if let Some((r, scale)) = mem.index {
+        let Reg::Phys(ip) = r else { return None };
+        if ip.class != RegClass::Gp || ip.num == 4 || !matches!(scale, 1 | 2 | 4 | 8) {
+            return None;
+        }
+    }
+    Some((idx, (dst, mem)))
 }
 
 /// Number of GP physical registers tracked by [`CopyMap`].

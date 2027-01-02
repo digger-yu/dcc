@@ -1253,6 +1253,9 @@ pub(crate) fn select(mir: &mut MirFunction, _frame_pointer: bool, preserve_debug
     // still the preceding copy destination; collapse the now-redundant copy.
     fold_mov_lea_pairs(mir);
     timed_pass!("fuse_memory_lookahead", fuse_memory_ops_lookahead(mir));
+    if timed_pass!("fuse_narrow_cmp", fuse_narrow_load_cmp_copies(mir)) {
+        timed_pass!("cleanup_post_narrow_cmp", cleanup_machine(mir));
+    }
     timed_pass!("if_convert_returns", if_convert_returns(mir));
     timed_pass!("mark_nonnegative_loop_iv", mark_nonnegative_loop_iv(mir));
     timed_pass!("narrow_sext_loads", narrow_sign_extend_loads(mir));
@@ -2833,8 +2836,24 @@ fn fuse_memory_ops(mir: &mut MirFunction) {
                             cc,
                         },
                     ) => {
-                        let ok = *lw == *cw
-                            && matches!(*lw, 1 | 2 | 4 | 8)
+                        // A load of `lw` bytes with `signed=false` provably holds
+                        // a value in `[0, 2^lw - 1]`; a signed load holds the
+                        // signed range.  A compare at width `lw` against an
+                        // immediate inside that range is the exact ordering of
+                        // the two mathematical values (a same-width CPU compare
+                        // is exact for values representable at that width),
+                        // which is what the original wider compare produced.
+                        // The loaded value never has to be materialised: this is
+                        // the byte-dispatch shape `if (p[0] >= 0x80)`, where C
+                        // integer promotion made the MIR compare 64-bit signed
+                        // although the value is an unsigned byte.
+                        let same_width = *lw == *cw && matches!(*lw, 1 | 2 | 4 | 8);
+                        let fuse_signed_opt = narrow_compare_form(*lw, *signed, *cw, *csigned);
+                        let narrow_ok = fuse_signed_opt.is_some();
+                        let fuse_signed = fuse_signed_opt.unwrap_or(*csigned);
+                        let fuse_width = if narrow_ok { *lw } else { *cw };
+                        let ok = (same_width || narrow_ok)
+                            && cc_is_ordering(*cc)
                             && uses.get(tmp).copied().unwrap_or(0) == 1
                             && defs.get(tmp).copied().unwrap_or(0) == 1
                             && bb.insts[i].call_group.is_none()
@@ -2844,31 +2863,44 @@ fn fuse_memory_ops(mir: &mut MirFunction) {
                         let imm_fits = |v: &Value| -> bool {
                             match v {
                                 Value::Imm(x) => {
-                                    *cw < 8 || (*x >= i32::MIN as i64 && *x <= i32::MAX as i64)
+                                    if narrow_ok {
+                                        imm_in_narrow_range(*x, *lw, *signed)
+                                    } else if *cw < 8 {
+                                        true
+                                    } else {
+                                        *x >= i32::MIN as i64 && *x <= i32::MAX as i64
+                                    }
                                 },
                                 _ => false,
                             }
                         };
+                        // A register operand is only safe when both sides
+                        // already had the same width: nothing proves the other
+                        // register's value fits the loaded width.
                         if !ok {
                             None
                         } else if *lhs == Value::Reg(*tmp) {
                             let mem = MemOperand::new(*base, *index, *disp, *lw, *signed);
                             if let Value::Reg(r) = rhs {
-                                swap_cc(*cc).map(|sc| MirInstKind::CmpSetMem {
-                                    dst: *dst,
-                                    lhs: Value::Reg(*r),
-                                    mem,
-                                    width: *cw,
-                                    signed: *csigned,
-                                    cc: sc,
-                                })
+                                if narrow_ok {
+                                    None
+                                } else {
+                                    swap_cc(*cc).map(|sc| MirInstKind::CmpSetMem {
+                                        dst: *dst,
+                                        lhs: Value::Reg(*r),
+                                        mem,
+                                        width: fuse_width,
+                                        signed: fuse_signed,
+                                        cc: sc,
+                                    })
+                                }
                             } else if imm_fits(rhs) {
                                 Some(MirInstKind::CmpSetMem {
                                     dst: *dst,
                                     lhs: rhs.clone(),
                                     mem,
-                                    width: *cw,
-                                    signed: *csigned,
+                                    width: fuse_width,
+                                    signed: fuse_signed,
                                     cc: *cc,
                                 })
                             } else {
@@ -2877,21 +2909,25 @@ fn fuse_memory_ops(mir: &mut MirFunction) {
                         } else if *rhs == Value::Reg(*tmp) {
                             let mem = MemOperand::new(*base, *index, *disp, *lw, *signed);
                             if let Value::Reg(r) = lhs {
-                                Some(MirInstKind::CmpSetMem {
-                                    dst: *dst,
-                                    lhs: Value::Reg(*r),
-                                    mem,
-                                    width: *cw,
-                                    signed: *csigned,
-                                    cc: *cc,
-                                })
+                                if narrow_ok {
+                                    None
+                                } else {
+                                    Some(MirInstKind::CmpSetMem {
+                                        dst: *dst,
+                                        lhs: Value::Reg(*r),
+                                        mem,
+                                        width: fuse_width,
+                                        signed: fuse_signed,
+                                        cc: *cc,
+                                    })
+                                }
                             } else if imm_fits(lhs) {
                                 swap_cc(*cc).map(|sc| MirInstKind::CmpSetMem {
                                     dst: *dst,
                                     lhs: lhs.clone(),
                                     mem,
-                                    width: *cw,
-                                    signed: *csigned,
+                                    width: fuse_width,
+                                    signed: fuse_signed,
                                     cc: sc,
                                 })
                             } else {
@@ -3070,30 +3106,54 @@ fn fuse_memory_ops_lookahead(mir: &mut MirFunction) -> bool {
                                 cc,
                             },
                             lw,
-                        ) if *width == lw && matches!(lw, 1 | 2 | 4 | 8) => {
+                        ) => {
+                            // Same value-range argument as `fuse_memory_ops`:
+                            // a narrow load whose range contains the immediate
+                            // can be compared at the loaded width.
+                            // Same value-range argument as `fuse_memory_ops`:
+                            // a narrow load whose range contains the immediate
+                            // can be compared at the loaded width.
+                            let narrow_opt = narrow_compare_form(lw, mem.signed, *width, *signed);
+                            let narrow = narrow_opt.is_some();
+                            let fuse_signed = narrow_opt.unwrap_or(*signed);
+                            let fuse_width = if narrow { lw } else { *width };
+                            let ok_width =
+                                (matches!(lw, 1 | 2 | 4 | 8) && *width == lw) || narrow;
                             let imm_fits = |v: &Value| match v {
                                 Value::Imm(x) => {
-                                    *width < 8 || (*x >= i32::MIN as i64 && *x <= i32::MAX as i64)
+                                    if narrow {
+                                        imm_in_narrow_range(*x, lw, mem.signed)
+                                    } else if *width < 8 {
+                                        true
+                                    } else {
+                                        *x >= i32::MIN as i64 && *x <= i32::MAX as i64
+                                    }
                                 },
                                 _ => false,
                             };
-                            if matches!(lhs, Value::Reg(r) if *r == tmp) {
+                            if !ok_width || !cc_is_ordering(*cc) {
+                                None
+                            } else if matches!(lhs, Value::Reg(r) if *r == tmp) {
                                 if matches!(rhs, Value::Reg(_)) {
-                                    swap_cc(*cc).map(|sc| MirInstKind::CmpSetMem {
-                                        dst: *dst,
-                                        lhs: rhs.clone(),
-                                        mem,
-                                        width: *width,
-                                        signed: *signed,
-                                        cc: sc,
-                                    })
+                                    if narrow {
+                                        None
+                                    } else {
+                                        swap_cc(*cc).map(|sc| MirInstKind::CmpSetMem {
+                                            dst: *dst,
+                                            lhs: rhs.clone(),
+                                            mem,
+                                            width: fuse_width,
+                                            signed: fuse_signed,
+                                            cc: sc,
+                                        })
+                                    }
                                 } else if imm_fits(rhs) {
                                     Some(MirInstKind::CmpSetMem {
                                         dst: *dst,
                                         lhs: rhs.clone(),
                                         mem,
-                                        width: *width,
-                                        signed: *signed,
+                                        width: fuse_width,
+                                        signed: fuse_signed,
                                         cc: *cc,
                                     })
                                 } else {
@@ -3101,21 +3161,25 @@ fn fuse_memory_ops_lookahead(mir: &mut MirFunction) -> bool {
                                 }
                             } else if matches!(rhs, Value::Reg(r) if *r == tmp) {
                                 if matches!(lhs, Value::Reg(_)) {
-                                    Some(MirInstKind::CmpSetMem {
-                                        dst: *dst,
-                                        lhs: lhs.clone(),
-                                        mem,
-                                        width: *width,
-                                        signed: *signed,
-                                        cc: *cc,
-                                    })
+                                    if narrow {
+                                        None
+                                    } else {
+                                        Some(MirInstKind::CmpSetMem {
+                                            dst: *dst,
+                                            lhs: lhs.clone(),
+                                            mem,
+                                            width: fuse_width,
+                                            signed: fuse_signed,
+                                            cc: *cc,
+                                        })
+                                    }
                                 } else if imm_fits(lhs) {
                                     swap_cc(*cc).map(|sc| MirInstKind::CmpSetMem {
                                         dst: *dst,
                                         lhs: lhs.clone(),
                                         mem,
-                                        width: *width,
-                                        signed: *signed,
+                                        width: fuse_width,
+                                        signed: fuse_signed,
                                         cc: sc,
                                     })
                                 } else {
@@ -3173,6 +3237,251 @@ fn fuse_memory_ops_lookahead(mir: &mut MirFunction) -> bool {
     changed
 }
 
+/// Fuse `d = [mem]` (narrow) + `t = d` (widened copy) + `cmp t, imm` into a
+/// single memory-source compare.
+///
+/// The lowering of a promoted C comparison (`if (p[0] >= 0x80)` on a `u8`)
+/// materialises the byte, widens it with a `mov32`, and compares at the wide
+/// width; the byte-dispatch loops of the btree layer are full of this shape.
+/// `fuse_memory_ops` cannot reach it because the loaded value has another use
+/// (e.g. the varint payload accumulation), so the single-use requirement fails.
+/// Here only the *copy* must be single-use: the load itself stays for its other
+/// users, and the compare re-reads the same address.  No store or call sits
+/// between them (the pattern is adjacent), so the second access sees the same
+/// value.  Equivalence rests on the same range argument as
+/// [`narrow_compare_form`].
+fn fuse_narrow_load_cmp_copies(mir: &mut MirFunction) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DCC_MIR_NARROW_CMP").as_deref() != Ok("0")) {
+        return false;
+    }
+    let (uses, defs) = reg_use_def_counts(mir);
+    let mut gp_regs: HashSet<Reg> = HashSet::default();
+    for (i, info) in mir.vregs.iter().enumerate() {
+        if info.class == RegClass::Gp {
+            gp_regs.insert(Reg::Virt(i as u32));
+        }
+    }
+    for n in 0..16u8 {
+        if n != 4 {
+            gp_regs.insert(Reg::Phys(PhysReg::gp(n)));
+        }
+    }
+    let is_write = |inst: &MirInst| {
+        matches!(
+            inst.kind,
+            MirInstKind::Store { .. }
+                | MirInstKind::StoreSym { .. }
+                | MirInstKind::StoreOutgoing { .. }
+                | MirInstKind::SpillStore { .. }
+        )
+    };
+    let inst_reads_reg = |inst: &MirInst, r: Reg| {
+        super::regalloc::inst_uses_defs_raw(inst)
+            .0
+            .iter()
+            .any(|u| *u == r)
+    };
+    let mut changed = false;
+    for bb in &mut mir.blocks {
+        let mut remove: HashSet<usize> = HashSet::default();
+        let len = bb.insts.len();
+        for i in 0..len {
+            if remove.contains(&i) {
+                continue;
+            }
+            if bb.insts[i].call_group.is_some() {
+                continue;
+            }
+            let (ldst, base, index, disp, lw, lsigned) = match &bb.insts[i].kind {
+                MirInstKind::Load {
+                    dst,
+                    base,
+                    index,
+                    disp,
+                    width,
+                    signed,
+                    volatile: false,
+                } if matches!(dst, Reg::Virt(_))
+                    && matches!(*width, 1 | 2 | 4)
+                    && defs.get(dst).copied().unwrap_or(0) == 1 =>
+                {
+                    (*dst, *base, *index, *disp, *width, *signed)
+                },
+                _ => continue,
+            };
+            if !gp_regs.contains(&base) || index.is_some_and(|(r, _)| !gp_regs.contains(&r)) {
+                continue;
+            }
+            let addr_regs: [Option<Reg>; 2] = [Some(base), index.map(|(r, _)| r)];
+            // Relocating the compare down the block is only sound while nothing
+            // redefines the address registers: the folded access must hit the
+            // same address the load did.  `upto` is exclusive.
+            let addr_stable = |upto: usize| -> bool {
+                for m in (i + 1)..upto {
+                    if remove.contains(&m) {
+                        continue;
+                    }
+                    let (_, d) = super::regalloc::inst_uses_defs_raw(&bb.insts[m]);
+                    for a in addr_regs.iter().flatten() {
+                        if d.iter().any(|x| x == a) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            };
+            // Locate the widened copy of the loaded value.  Two-address
+            // lowering and register allocation interleave unrelated `mov`s, so
+            // the copy need not be adjacent — but nothing that can change the
+            // loaded memory (a call or a store) may sit between them.
+            let mut copy = None;
+            for j in (i + 1)..len {
+                if remove.contains(&j) {
+                    continue;
+                }
+                if bb.insts[j].call_group.is_some() || is_write(&bb.insts[j]) {
+                    break;
+                }
+                if !addr_stable(j) {
+                    break;
+                }
+                // Two-address lowering often copies the loaded byte several
+                // times (once per promoted use).  Take the copy whose result is
+                // consumed exactly once, and keep looking at the others.
+                let cand = match &bb.insts[j].kind {
+                    MirInstKind::Mov {
+                        dst,
+                        src: Value::Reg(s),
+                        width: mw,
+                    } if *s == ldst && matches!(*mw, 4 | 8) => Some(*dst),
+                    MirInstKind::Convert {
+                        dst,
+                        src: Value::Reg(s),
+                        from,
+                        to,
+                    } if *s == ldst
+                        && from.width == lw
+                        && from.signed == lsigned
+                        && !from.is_float
+                        && !to.is_float
+                        && to.width > lw
+                        && matches!(to.width, 4 | 8) =>
+                    {
+                        Some(*dst)
+                    },
+                    _ => None,
+                };
+                if let Some(dst) = cand {
+                    if uses.get(&dst).copied().unwrap_or(0) == 1
+                        && defs.get(&dst).copied().unwrap_or(0) == 1
+                    {
+                        copy = Some((j, dst));
+                        break;
+                    }
+                }
+            }
+            let (cj, copy_dst) = match copy {
+                Some(c) => c,
+                None => continue,
+            };
+            if !addr_stable(cj + 1) {
+                continue;
+            }
+            // The copy has exactly one use in the function: find it, staying in
+            // this block and not past anything that could rewrite the loaded
+            // memory.
+            let mut cmp = None;
+            for k in (cj + 1)..len {
+                if remove.contains(&k) {
+                    continue;
+                }
+                if bb.insts[k].call_group.is_some() || is_write(&bb.insts[k]) {
+                    break;
+                }
+                if !addr_stable(k) {
+                    break;
+                }
+                if !inst_reads_reg(&bb.insts[k], copy_dst) {
+                    continue;
+                }
+                match &bb.insts[k].kind {
+                    MirInstKind::CmpSet {
+                        dst,
+                        lhs,
+                        rhs,
+                        width: cw,
+                        signed: csigned,
+                        is_float: false,
+                        cc,
+                    } if cc_is_ordering(*cc) => {
+                        // `swap` records that the loaded value was the rhs
+                        // operand of the original compare: the memory-source
+                        // form always computes `flags(mem - imm)`, so the
+                        // condition must be reversed when the original computed
+                        // `flags(imm - copy)`.
+                        let imm_side = if *lhs == Value::Reg(copy_dst) {
+                            match rhs {
+                                Value::Imm(x) => Some((*x, false)),
+                                _ => None,
+                            }
+                        } else if *rhs == Value::Reg(copy_dst) {
+                            match lhs {
+                                Value::Imm(x) => Some((*x, true)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        match (narrow_compare_form(lw, lsigned, *cw, *csigned), imm_side) {
+                            (Some(fs), Some((x, swap))) if imm_in_narrow_range(x, lw, lsigned) => {
+                                let cc_out = if swap { swap_cc(*cc) } else { Some(*cc) };
+                                cmp = cc_out.map(|c| {
+                                    (
+                                        k,
+                                        MirInstKind::CmpSetMem {
+                                            dst: *dst,
+                                            lhs: Value::Imm(x),
+                                            mem: MemOperand::new(base, index, disp, lw, lsigned),
+                                            width: lw,
+                                            signed: fs,
+                                            cc: c,
+                                        },
+                                    )
+                                });
+                            }
+                            _ => {}
+                        }
+                        break;
+                    },
+                    _ => break,
+                }
+            }
+            if let Some((ck, kind)) = cmp {
+                let mut n = bb.insts[ck].clone();
+                n.kind = kind;
+                n.remat = None;
+                bb.insts[ck] = n;
+                remove.insert(cj);
+                // The load is only worth keeping while something else still
+                // consumes the loaded value.
+                if uses.get(&ldst).copied().unwrap_or(0) == 1 {
+                    remove.insert(i);
+                }
+                changed = true;
+            }
+        }
+        if !remove.is_empty() {
+            for i in remove.clone() {
+                bb.insts[i].kind = MirInstKind::Nop;
+                bb.insts[i].remat = None;
+            }
+            bb.insts.retain(|i| !matches!(i.kind, MirInstKind::Nop));
+        }
+    }
+    changed
+}
+
 fn invert_cc(cc: Cc) -> Cc {
     match cc {
         Cc::E => Cc::Ne,
@@ -3192,6 +3501,61 @@ fn invert_cc(cc: Cc) -> Cc {
         Cc::P => Cc::Np,
         Cc::Np => Cc::P,
     }
+}
+
+/// Fuse a *narrow* load into a comparison that consumes it.
+///
+/// A load of `lw` bytes establishes a provable value range: an unsigned load
+/// holds `[0, 2^lw - 1]`, a signed load `[-2^(lw-1), 2^(lw-1) - 1]`.  If the
+/// other compared operand (an immediate) lies inside that range, then the
+/// comparison at width `lw` yields exactly the same ordering result as the
+/// original wider compare — provided the flags are read with the
+/// interpretation matching that range:
+///
+/// * zero-extending load → unsigned flags (both operands are provably
+///   non-negative, so a signed wide compare and an unsigned narrow compare
+///   agree; this is the `if (p[0] >= 0x80)` byte-dispatch shape, where C
+///   integer promotion made the MIR compare signed);
+/// * sign-extending load plus an already-signed compare → signed flags.
+///
+/// Returns the `signed` flag the fused compare must use, or `None` when the
+/// narrow form is not provably equivalent.
+fn narrow_compare_form(lw: u8, lsigned: bool, cw: u8, csigned: bool) -> Option<bool> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DCC_MIR_NARROW_CMP").as_deref() != Ok("0")) {
+        return None;
+    }
+    if lw >= cw || !matches!(lw, 1 | 2 | 4) || !matches!(cw, 2 | 4 | 8) {
+        return None;
+    }
+    if !lsigned {
+        Some(false)
+    } else if csigned {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn imm_in_narrow_range(x: i64, lw: u8, signed: bool) -> bool {
+    match (lw, signed) {
+        (1, false) => (0..=0xffi64).contains(&x),
+        (1, true) => (-0x80i64..=0x7f).contains(&x),
+        (2, false) => (0..=0xffffi64).contains(&x),
+        (2, true) => (-0x8000i64..=0x7fff).contains(&x),
+        (4, false) => (0..=0xffff_ffffi64).contains(&x),
+        (4, true) => (i32::MIN as i64..=i32::MAX as i64).contains(&x),
+        _ => false,
+    }
+}
+
+/// Only ordering/equality conditions: a narrow compare's sign/overflow/parity
+/// flags are not a faithful model of the wider compare for those.
+fn cc_is_ordering(cc: Cc) -> bool {
+    matches!(
+        cc,
+        Cc::E | Cc::Ne | Cc::L | Cc::Le | Cc::G | Cc::Ge | Cc::B | Cc::Be | Cc::A | Cc::Ae
+    )
 }
 
 /// Condition code for `cc(a,b)` rewritten as `cc'(b,a)`.  Unlike

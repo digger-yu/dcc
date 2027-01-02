@@ -19,6 +19,5 @@ mov 0x18(%rdi),%rax
 ret
 <nop padding>
 l_glob:
-lea 0x0(%rip),%rax
-mov (%rax),%rax
+mov 0x0(%rip),%rax
 ret

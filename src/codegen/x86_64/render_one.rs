@@ -176,7 +176,8 @@ pub(crate) fn sse_op(op: u8) -> bool {
     matches!(
         op,
         // load / store / 标量算术 / 转换（原有覆盖面）
-        0x10 | 0x11 | 0x28 | 0x29 | 0x2A | 0x2C | 0x2E | 0x2F | 0x50 | 0x51 | 0x57 | 0x58
+        0x10 | 0x11 | 0x28 | 0x29 | 0x2A | 0x2C | 0x2E | 0x2F | 0x50 | 0x51 | 0x54 | 0x55
+            | 0x57 | 0x58
             | 0x59 | 0x5A | 0x5C | 0x5D | 0x5E | 0x5F | 0x6E | 0x6F | 0x7E | 0x7F | 0xD6
             // 打包整数算术族（只在 66 格有名字，见 packed_int_mnemonic）
             | 0x60..=0x6D | 0x74..=0x76
@@ -354,6 +355,50 @@ impl<'a> Dec<'a> {
             (0xFF, 4) => Some("jmp"),
             (0xFF, 6) => Some("push"),
             _ => None,
+        }
+    }
+
+    /// `80..=83 /digit` 的八个 ALU 助记词。这张表在 REX 与 legacy 两条入口各抄过
+    /// 一份（共四遍），收敛到这里；`/digit` 全八格都有名字，没有兜底项。
+    fn alu_op_name(reg: u8) -> &'static str {
+        match reg {
+            0 => "add",
+            1 => "or",
+            2 => "adc",
+            3 => "sbb",
+            4 => "and",
+            5 => "sub",
+            6 => "xor",
+            _ => "cmp",
+        }
+    }
+
+    /// 助记词的宽度后缀：`mod == 3`（目标在寄存器）为空，内存目标为 `b`/`w`/`l`/`q`。
+    ///
+    /// 规则不是风格，是 objdump 与 GAS 的实测交集（本机 `as` 组装配 + `objdump -d`
+    /// 逐字节反读）：
+    ///   * 目标在寄存器时**不带**后缀，寄存器名自己表了宽度：`ff c0`→`inc %eax`、
+    ///     `66 ff c0`→`inc %ax`、`83 c1 05`→`add $0x5,%ecx`、`66 83 c1 05`→`add $0x5,%cx`；
+    ///   * 目标在内存时**恒带**：`ff 00`→`incl (%rax)`、`66 ff 0a`→`decw (%rdx)`、
+    ///     `83 01 05`→`addl $0x5,(%rcx)`、`66 81 01 iw`→`addw $0x5,(%rcx)`、
+    ///     `f6 03 ff`→`testb $0xff,(%rbx)`、`66 f7 03 iw`→`testw $0xffff,(%rbx)`、
+    ///     `c0 02 03`→`rolb $0x3,(%rdx)`、`d3 02`→`roll %cl,(%rdx)`、`f6 23`→`mulb (%rbx)`。
+    /// 为什么必须补这一位（不是「不好看」）：内存目标 + 立即数/`%cl`/单目这一族里，
+    /// GAS **没有任何操作数能推断宽度**。缺后缀时它打一条 warning 然后**静默按 32 位
+    /// 组装**（实测 `add $0x11,(%rax)` → `addl`）。于是 `movw $5,0x0`（2 字节写）的
+    /// `-S` 文本 `mov $5, 0` 回炸成 `movl $5,0x0`（4 字节写）——`-S` 产物不再忠实于
+    /// `-c` 产物。这一族在语料里就是窄类型（`short`/`char`）的立即数存/改与自增自减。
+    /// 带寄存器的那一族绝不能加：`inc %eax` 写成 `incl %eax` 会被 GAS 拒
+    /// （"operand type mismatch"）。
+    fn mem_width_suffix(mod_: u8, width: u8) -> &'static str {
+        if mod_ == 3 {
+            return "";
+        }
+        match width {
+            1 => "b",
+            2 => "w",
+            8 => "q",
+            _ => "l",
         }
     }
 
@@ -869,9 +914,11 @@ impl<'a> Dec<'a> {
                 Some((self.pos - start, name.into()))
             },
             0x0B => Some((self.pos - start, "ud2".into())),
+            // 0F 1F：多字节 NOP（非-REX 入口）。旧臂只吃 ModRM 一字节，把对齐填充
+            // 切成 `nop` + 两条 `add %al,(%rax)` 合法残渣，从这一条起整份错位。
             0x1F => {
-                let _ = self.take();
-                Some((self.pos - start, "nop".into()))
+                let rex = Rex::default();
+                self.decode_group_nop(start, pfx, &rex)
             },
             0x80..=0x8F => {
                 // 全 16 个条件码都有名字（`0f 80/81/8a/8b` → objdump `jo/jno/jp/jnp`，
@@ -1211,6 +1258,21 @@ impl<'a> Dec<'a> {
                 };
                 Some((self.pos - start, format!("{mn} {src}, {dst}")))
             },
+            0x54 | 0x55 => {
+                // ANDPS/ANDNPS（无前缀）与 ANDPD/ANDNPD（66）。`0F 54/55` 只有这两格
+                // 在本机 binutils 有名字：F3/F2 格 objdump 直接读 `(bad)`（实测
+                // `f3 0f 54 c1` 后整条流错位成 `shl $0xf,%edx`），所以那两格诚实报
+                // UNKNOWN，不猜 `andss` 这种 GAS 根本不存在的助记词（`as` 报
+                // "no such instruction: `andss'"）。
+                // reg 字段是目的、r/m 是源；AT&T 恒为 `源, 目的`，内存形因此印成
+                // `andpd (%rax),%xmm0`（objdump 反读确认）。
+                if pfx.rep || pfx.repne {
+                    return Some(self.unknown_from(start));
+                }
+                let (dst, src) = self.modrm_xmm(&rex)?;
+                let root = if op == 0x54 { "and" } else { "andn" };
+                Some((self.pos - start, format!("{root}{sfx} {src}, {dst}")))
+            },
             0x51 | 0x57 | 0x58 | 0x59 | 0x5C | 0x5D | 0x5E | 0x5F => {
                 // 算术族：sqrtps/xorps/addps/mulps/subps/minps/divps/maxps 及其 pd/ss/sd
                 // 变体，全部等于「词根 + 前缀后缀」。
@@ -1461,62 +1523,42 @@ impl<'a> Dec<'a> {
                 let (src, dst) = self.modrm_gp(&rex, 1)?;
                 Some(self.finish(start, pfx, &format!("xchg {src}, {dst}")))
             },
-            // ALU r/m, imm32
+            // ALU r/m, imm32（66 下是 imm16，见下面 legacy 入口同一族的注释）
             0x81 => {
-                let modrm = self.code.get(self.pos)?;
+                let modrm = *self.code.get(self.pos)?;
                 let reg = (modrm >> 3) & 7;
-                let mn = match reg {
-                    0 => "add",
-                    1 => "or",
-                    2 => "adc",
-                    3 => "sbb",
-                    4 => "and",
-                    5 => "sub",
-                    6 => "xor",
-                    7 => "cmp",
-                    _ => "alu",
-                };
+                let mod_ = modrm >> 6;
+                let mn = Self::alu_op_name(reg);
                 let (_, mem) = self.modrm_gp(&rex, width)?;
-                let imm = self.take_i32()?;
-                Some(self.finish(start, pfx, &format!("{mn} ${imm}, {mem}")))
+                let imm = if width == 2 {
+                    i64::from(self.take_i16()?)
+                } else {
+                    i64::from(self.take_i32()?)
+                };
+                let sfx = Self::mem_width_suffix(mod_, width);
+                Some(self.finish(start, pfx, &format!("{mn}{sfx} ${imm}, {mem}")))
             },
             // ALU r/m, imm8
             0x83 => {
-                let modrm = self.code.get(self.pos)?;
+                let modrm = *self.code.get(self.pos)?;
                 let reg = (modrm >> 3) & 7;
-                let mn = match reg {
-                    0 => "add",
-                    1 => "or",
-                    2 => "adc",
-                    3 => "sbb",
-                    4 => "and",
-                    5 => "sub",
-                    6 => "xor",
-                    7 => "cmp",
-                    _ => "alu",
-                };
+                let mod_ = modrm >> 6;
+                let mn = Self::alu_op_name(reg);
                 let (_, mem) = self.modrm_gp(&rex, width)?;
                 let imm = self.take_i8()? as i32;
-                Some(self.finish(start, pfx, &format!("{mn} ${imm}, {mem}")))
+                let sfx = Self::mem_width_suffix(mod_, width);
+                Some(self.finish(start, pfx, &format!("{mn}{sfx} ${imm}, {mem}")))
             },
             // ALU r/m8, imm8
             0x80 => {
-                let modrm = self.code.get(self.pos)?;
+                let modrm = *self.code.get(self.pos)?;
                 let reg = (modrm >> 3) & 7;
-                let mn = match reg {
-                    0 => "add",
-                    1 => "or",
-                    2 => "adc",
-                    3 => "sbb",
-                    4 => "and",
-                    5 => "sub",
-                    6 => "xor",
-                    7 => "cmp",
-                    _ => "alu",
-                };
+                let mod_ = modrm >> 6;
+                let mn = Self::alu_op_name(reg);
                 let (_, mem) = self.modrm_gp(&rex, 1)?;
                 let imm = self.take()? as i32;
-                Some(self.finish(start, pfx, &format!("{mn} ${imm}, {mem}")))
+                let sfx = Self::mem_width_suffix(mod_, 1);
+                Some(self.finish(start, pfx, &format!("{mn}{sfx} ${imm}, {mem}")))
             },
             // MOV r/m, imm32
             0xC7 => self.decode_mov_rm_imm(start, pfx, &rex, width, false),
@@ -1768,6 +1810,10 @@ impl<'a> Dec<'a> {
             // 0F 18 / 0F 0D：hint-nop 与 prefetch 族（REX 入口：dcc 对 %r8- 基址
             // 会带 REX.B）。rex 已由 decode_rex 解好传入，不能再 parse_rex 一次。
             0x18 | 0x0D => self.decode_group_hint(start, pfx, rex, op),
+            // 0F 1F：多字节 NOP（REX 入口）。带 REX 的 `48 0f 1f 00`/`41 0f 1f 00`
+            // 以前连进都不进这一臂，落进 fallback；两条入口必须同步补，否则
+            // 只修了一半（与非-REX 入口同一个教训）。
+            0x1F => self.decode_group_nop(start, pfx, rex),
             // BSWAP r32/r64（REX 入口）。`48 0f c8` → `bswap %rax`、
             // `41 0f c8` → `bswap %r8d`（as+objdump 反读，都不带注记）。
             0xC8..=0xCF => self.decode_bswap(start, pfx, rex, op),
@@ -1957,62 +2003,46 @@ impl<'a> Dec<'a> {
                 let (reg_name, rm_name) = self.modrm_gp(&rex, 1)?;
                 Some(self.finish(start, pfx, &format!("test {reg_name}, {rm_name}")))
             },
-            // ALU r/m32, imm32
+            // ALU r/m, imm（`81` 的立即数宽度跟操作数宽度走：REX.W 是 imm64、66 是
+            // imm16（只有 2 字节）、否则 imm32。恒按 imm32 读会多吞 2 字节，把紧随其后
+            // 的 `0f 84`（jcc rel32 的 opcode）吃掉，从这一条起整份指令流错位 —— 错位后
+            // 读出来的是**有名字**的假指令，`# UNKNOWN` 计数看不见，只有 skew 抓得到。
+            // 实测残渣就是 `0x92`/`0x95`（被吃掉的 rel32 低字节）。
             0x81 => {
-                let modrm = self.code.get(self.pos)?;
+                let modrm = *self.code.get(self.pos)?;
                 let reg = (modrm >> 3) & 7;
-                let mn = match reg {
-                    0 => "add",
-                    1 => "or",
-                    2 => "adc",
-                    3 => "sbb",
-                    4 => "and",
-                    5 => "sub",
-                    6 => "xor",
-                    7 => "cmp",
-                    _ => "alu",
-                };
+                let mod_ = modrm >> 6;
+                let mn = Self::alu_op_name(reg);
                 let (_, mem) = self.modrm_gp(&rex, w)?;
-                let imm = self.take_i32()?;
-                Some(self.finish(start, pfx, &format!("{mn} ${imm}, {mem}")))
-            },
-            // ALU r/m32, imm8
-            0x83 => {
-                let modrm = self.code.get(self.pos)?;
-                let reg = (modrm >> 3) & 7;
-                let mn = match reg {
-                    0 => "add",
-                    1 => "or",
-                    2 => "adc",
-                    3 => "sbb",
-                    4 => "and",
-                    5 => "sub",
-                    6 => "xor",
-                    7 => "cmp",
-                    _ => "alu",
+                let imm = if w == 2 {
+                    i64::from(self.take_i16()?)
+                } else {
+                    i64::from(self.take_i32()?)
                 };
+                let sfx = Self::mem_width_suffix(mod_, w);
+                Some(self.finish(start, pfx, &format!("{mn}{sfx} ${imm}, {mem}")))
+            },
+            // ALU r/m, imm8
+            0x83 => {
+                let modrm = *self.code.get(self.pos)?;
+                let reg = (modrm >> 3) & 7;
+                let mod_ = modrm >> 6;
+                let mn = Self::alu_op_name(reg);
                 let (_, mem) = self.modrm_gp(&rex, w)?;
                 let imm = self.take_i8()? as i32;
-                Some(self.finish(start, pfx, &format!("{mn} ${imm}, {mem}")))
+                let sfx = Self::mem_width_suffix(mod_, w);
+                Some(self.finish(start, pfx, &format!("{mn}{sfx} ${imm}, {mem}")))
             },
             // ALU r/m8, imm8
             0x80 => {
-                let modrm = self.code.get(self.pos)?;
+                let modrm = *self.code.get(self.pos)?;
                 let reg = (modrm >> 3) & 7;
-                let mn = match reg {
-                    0 => "add",
-                    1 => "or",
-                    2 => "adc",
-                    3 => "sbb",
-                    4 => "and",
-                    5 => "sub",
-                    6 => "xor",
-                    7 => "cmp",
-                    _ => "alu",
-                };
+                let mod_ = modrm >> 6;
+                let mn = Self::alu_op_name(reg);
                 let (_, mem) = self.modrm_gp(&rex, 1)?;
                 let imm = self.take()? as i32;
-                Some(self.finish(start, pfx, &format!("{mn} ${imm}, {mem}")))
+                let sfx = Self::mem_width_suffix(mod_, 1);
+                Some(self.finish(start, pfx, &format!("{mn}{sfx} ${imm}, {mem}")))
             },
             // Shift/Rotate r/m32, imm8
             0xC1 => {
@@ -2308,6 +2338,60 @@ impl<'a> Dec<'a> {
             // 仍按 AMD 的 3DNow! prefetch 打），这一条是实测不是推论。
             (0x0D, 0) | (0x0D, 3..=7) => "prefetch",
             _ => return Some(self.unknown_from(start)),
+        };
+        Some((self.pos - start, format!("{mn} {mem}")))
+    }
+
+    /// `0F 1F /digit`：多字节 NOP（`nop` 家族的 ModRM 形，binutils 用它做对齐填充）。
+    ///
+    /// 为什么必须自己吃 ModRM+SIB+位移：这条曾经只 `take()` ModRM 一字节就宣布
+    /// 结束，于是 6 字节的 `66 0f 1f 44 00 00` 被读成 `nop`（3 字节）+ 两条
+    /// `add %al,(%rax)` 残渣。长度错 = 从这一条起**整份指令流错位**，残渣恰好是
+    /// 合法文本，所以 `# UNKNOWN` 计数看不见它，只有 skew 条数比对抓得到
+    /// （实测语料里 179 个函数条数不一致，起点全在 [`emit_align_nops`] 的填充上）。
+    ///
+    /// 助记词全部来自本机 `as` 组装配 + `objdump -d` 反读（不是记的）：
+    ///   `0f 1f 00` → `nopl (%rax)`、`0f 1f 05 disp32` → `nopl 0x0(%rip)`、
+    ///   `0f 1f 40 00` → `nopl 0x0(%rax)`、`0f 1f 44 00 00` → `nopl 0x0(%rax,%rax,1)`、
+    ///   `66 0f 1f 00` → `nopw (%rax)`、`66 0f 1f 44 00 00` → `nopw 0x0(%rax,%rax,1)`、
+    ///   `48 0f 1f 00` → `nopq (%rax)`、`41 0f 1f 00` → `nopl (%r8)`、
+    ///   `41 0f 1f 45 00` → `nopl 0x0(%r13)`、`42 0f 1f 04 25 disp32` → `nopl 0x0(,%r12,1)`、
+    ///   `0f 1f c0` → `nop %eax`、`48 0f 1f c0` → `nop %rax`、`66 0f 1f c0` → `nop %ax`。
+    /// 也就是说后缀由 66/REX.W 的有效宽度定（32 位不带后缀写作 `nopl`），mod=3 恒为
+    /// 裸 `nop`。
+    /// 不补的形状及原因（都走 [`Self::unknown_from`]，长度仍算对）：
+    ///   * `44 0f 1f 00` —— objdump 打 `rex.R nopl (%rax)`，那不是 GAS 合法文本；
+    ///   * `66 48 0f 1f 00` —— objdump 打 `data16 nopq (%rax)`，同样不是 GAS 合法文本；
+    ///   * `f3 0f 1f 00` —— objdump 打 `repz nopl (%rax)`，与我们的 `rep` 拼法不一致；
+    ///   * `67 0f 1f 00` —— 地址大小前缀把基址换成 `%eax`，dcc 不发这一形。
+    /// dcc 自己发的只有 [`emit_align_nops`] 那 9 条序列（无 REX.R、无 66+REX.W 混用），
+    /// 全部落在上面已反读的名字里。
+    fn decode_group_nop(
+        &mut self,
+        start: usize,
+        pfx: &Prefixes,
+        rex: &Rex,
+    ) -> Option<(usize, String)> {
+        // 上面「不补」清单里的前缀组合：长度照旧消费完整，但名字一律 UNKNOWN。
+        if rex.r || pfx.rep || pfx.repne || pfx.lock || (pfx.o16 && rex.w) {
+            return Some(self.unknown_from(start));
+        }
+        let modrm = *self.code.get(self.pos)?;
+        let mod_ = modrm >> 6;
+        if mod_ == 3 {
+            self.take()?;
+            let w = self.eff_width(rex, pfx);
+            let r = self.reg(rex, (modrm & 7) | if rex.b { 8 } else { 0 }, w);
+            return Some(self.finish(start, pfx, &format!("nop {r}")));
+        }
+        self.take()?;
+        // 内存形：ModRM 之后就是 SIB/位移，必须让 decode_mem 全吃完（这正是本条
+        // 之前的缺陷所在）。宽度只影响助记词后缀，内存操作数本身恒用 64 位寻址。
+        let mem = self.decode_mem(rex, mod_, modrm & 7, 4)?;
+        let mn = match self.eff_width(rex, pfx) {
+            8 => "nopq",
+            2 => "nopw",
+            _ => "nopl",
         };
         Some((self.pos - start, format!("{mn} {mem}")))
     }

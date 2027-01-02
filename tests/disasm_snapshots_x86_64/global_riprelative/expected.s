@@ -1,29 +1,21 @@
 set_i:
-lea 0x0(%rip),%rax
-mov %edi,(%rax)
+mov %edi,0x0(%rip)
 ret
 <nop padding>
 get_i:
-lea 0x0(%rip),%rax
-mov (%rax),%eax
+mov 0x0(%rip),%eax
 ret
 <nop padding>
 set_l:
-lea 0x0(%rip),%rax
-mov %rdi,(%rax)
+mov %rdi,0x0(%rip)
 ret
-<nop padding>
 get_l:
-lea 0x0(%rip),%rax
-mov (%rax),%rax
+mov 0x0(%rip),%rax
 ret
-<nop padding>
 set_d:
-lea 0x0(%rip),%rax
-movsd %xmm0,(%rax)
+movsd %xmm0,0x0(%rip)
 ret
 <nop padding>
 get_d:
-lea 0x0(%rip),%rax
-movsd (%rax),%xmm0
+movsd 0x0(%rip),%xmm0
 ret

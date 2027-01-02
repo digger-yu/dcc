@@ -527,6 +527,19 @@ pub struct Codegen {
     pub pending_data_rel_tails: HashMap<u64, u8>,
     pub pending_data_rels_with_off: Vec<(u64, String, i32)>, // (disp32_pos, var_name, elem_off) - 带元素偏移的全局重定位(数组 static local 逐元素初始化)
     pub pending_sib_data_rels: Vec<(u64, String)>, // SIB base=101 (disp32 绝对寻址) - 需要 R_X86_64_32S
+    /// MIR 全局地址折叠的无变址访问（`mov sym+disp(%rip), reg` 一族）：
+    /// `(disp32_pos, 符号, 符号内位移, disp32 之后的尾字节数)`。
+    ///
+    /// 为什么与 `pending_data_rels` 分开：那条表不带符号内位移（`pending_data_rels_with_off`
+    /// 又不管尾立即数），而折叠后的访问两样都要。`R_X86_64_PC32` 的 addend 是
+    /// `disp - 4 - tail`（CPU 取 RIP 在指令尾）。
+    ///
+    /// 只收**无变址**的形态：带变址时 x86-64 没有 `sym(%rip,%index,scale)` 这种编码，
+    /// 只能走 SIB base=101 的绝对 disp32（`R_X86_64_32S`）—— 与 gcc 在 `-no-pie`/默认
+    /// 非 PIE 下对 `arr[i]` 的做法逐字节一致。无变址时 gcc 发的是 `sym(%rip)`，这条
+    /// 路径与之同形：比绝对 SIB 短 1 字节（省掉 SIB 字节），且保持 `-c` 产物可被
+    /// PIE 链接（绝对 32S 对 `-pie` 会被 ld 拒绝）。
+    pub pending_sym_rip_rels: Vec<(u64, String, i32, u8)>,
     pub data_section: Vec<u8>,                     // .data 节 (已初始化全局变量)
     pub bss_size: u64,                             // .bss 大小
     pub tdata_section: Vec<u8>,                    // .tdata (TLS 初始化)
@@ -1241,6 +1254,10 @@ pub struct FuncEmitChunk {
     /// `mov %rax, disp32(%rip)` 落到 `rip + elem_off` —— 函数自己的 .text 里, 写只读文本
     /// 直接段错误 (Lua `luaV_execute` 的 disptab 初始化即此形状)。
     pub pending_data_rels_with_off: Vec<(u64, String, i32)>,
+    /// MIR 全局地址折叠的无变址 RIP 相对访问（同 `Codegen` 同名字段）。
+    /// **必须随 chunk 合并**：`-O2` 起默认并行发射，漏了它 worker 里折叠出的
+    /// `mov sym+disp(%rip)` 的 disp32 永远停在编码期占位 0，读写的就不是符号了。
+    pub pending_sym_rip_rels: Vec<(u64, String, i32, u8)>,
     /// TLS（local-exec）引用。**必须随 chunk 合并**（`D795`）：漏了它，worker 发的
     /// `movq %fs:0` / `addq $sym@tpoff` / `mov %reg, %fs:sym@tpoff` 的重定位回不到主
     /// Codegen，imm32/disp32 字段停在占位 0 上 ⇒ 所有 TLS 访问都落到「线程指针 + 0」，
@@ -1503,6 +1520,7 @@ impl Codegen {
             pending_data_rel_tails: HashMap::new(),
             pending_data_rels_with_off: vec![],
             pending_sib_data_rels: vec![],
+            pending_sym_rip_rels: vec![],
             data_section: vec![],
             bss_size: 0,
             tdata_section: vec![],
@@ -3353,6 +3371,16 @@ impl Codegen {
         for (p, name) in &self.pending_sib_data_rels {
             self.disasm_data.insert(*p, name.clone());
         }
+        // MIR 全局地址折叠的两族（无变址 RIP 相对、变址绝对 SIB）同样带符号名，
+        // 否则 `-S` 文本渲染成裸位移（`mov %edi, 0`），回炸 `as` 后写地址 0。
+        for (p, sym, disp, _) in &self.pending_sym_rip_rels {
+            self.disasm_data
+                .insert(*p, super::elf::resolve::sym_disp_name(sym, *disp));
+        }
+        for (p, sym, disp) in &self.pending_asm_abs32_rels {
+            self.disasm_data
+                .insert(*p, super::elf::resolve::sym_disp_name(sym, *disp));
+        }
 
         // 后处理: 将自定义 section 函数的代码从 .text 提取到 extra_sections
         // 记录函数在自定义 section 内的偏移 (用于符号表)
@@ -3914,7 +3942,17 @@ impl Codegen {
         //     （`.L` 不进 symtab，同 `pending_asm_internal_symdisp_rels` 口径，
         //     只是没有 PC32 的 -4）。
         for (disp_pos, sym, user_addend) in std::mem::take(&mut self.pending_asm_abs32_rels) {
-            if Self::is_internal_label(&sym) || self.pushsection_label_offsets.contains_key(&sym) {
+            if self.globals_raw.get(&sym).is_some_and(|g| !g.is_tls) {
+                // Defined data/rodata/bss symbol (including `.Lsl...` static
+                // locals whose names look like internal labels).  Emit a normal
+                // R_X86_64_32S relocation against the object symbol.
+                self.pending_code_rels.push(PendingCodeRel {
+                    offset: disp_pos,
+                    symbol: sym,
+                    rel_type: crate::codegen::shared::elf::R_X86_64_32S,
+                    addend: user_addend as i64,
+                });
+            } else if Self::is_internal_label(&sym) || self.pushsection_label_offsets.contains_key(&sym) {
                 let target: Option<(u16, u64)> = self
                     .pushsection_label_offsets
                     .get(&sym)

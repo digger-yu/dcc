@@ -172,6 +172,60 @@ fn fmt_kind(k: &MirInstKind, locs: Option<&[AllocLoc]>) -> String {
             mem(*base, *index, *disp, locs),
             val(src, locs)
         ),
+        MirInstKind::LeaSym {
+            dst,
+            sym,
+            index,
+            disp,
+            width,
+        } => format!(
+            "leasym{}({}, [@{}{}{:+}])",
+            width * 8,
+            reg(*dst, locs),
+            sym,
+            index
+                .map(|(i, sc)| format!(" + {}*{}", reg(i, locs), sc))
+                .unwrap_or_default(),
+            disp
+        ),
+        MirInstKind::LoadSym {
+            dst,
+            sym,
+            index,
+            disp,
+            width,
+            signed,
+            volatile,
+        } => format!(
+            "{}loadsym{}{}({}, [@{}{}{:+}])",
+            if *volatile { "v" } else { "" },
+            width * 8,
+            if *signed { "s" } else { "u" },
+            reg(*dst, locs),
+            sym,
+            index
+                .map(|(i, sc)| format!(" + {}*{}", reg(i, locs), sc))
+                .unwrap_or_default(),
+            disp
+        ),
+        MirInstKind::StoreSym {
+            sym,
+            index,
+            disp,
+            src,
+            width,
+            volatile,
+        } => format!(
+            "{}storesym{}([@{}{}{:+}], {})",
+            if *volatile { "v" } else { "" },
+            width * 8,
+            sym,
+            index
+                .map(|(i, sc)| format!(" + {}*{}", reg(i, locs), sc))
+                .unwrap_or_default(),
+            disp,
+            val(src, locs)
+        ),
         MirInstKind::AluMem { op, dst, mem: m } => format!(
             "alu{}mem.{:?}({}, {})",
             m.width * 8,
@@ -243,6 +297,7 @@ fn fmt_kind(k: &MirInstKind, locs: Option<&[AllocLoc]>) -> String {
         } => {
             format!("div{}{}({})", width * 8, if *signed { "s" } else { "u" }, reg(*divisor, locs))
         },
+        MirInstKind::MulWide { b } => format!("mulwide({})", reg(*b, locs)),
         MirInstKind::SetRdxSign { width } => format!("setrdxsign{}", width * 8),
         MirInstKind::CmpSet {
             dst,
@@ -509,7 +564,16 @@ fn fmt_term(t: &MirTerm, locs: Option<&[AllocLoc]>) -> String {
         MirTerm::Ret { val: Some(v), .. } => format!("ret {}", val(v, locs)),
         MirTerm::Ret { val: None, .. } => "ret".to_string(),
         MirTerm::Unreachable => "unreachable".to_string(),
-        MirTerm::IndirectJump { target, targets } => {
+        MirTerm::IndirectJump {
+            target: _,
+            mem: Some(m),
+            targets,
+        } => format!(
+            "ijmp *[{}]({:?})",
+            mem(m.base, m.index, m.disp, locs),
+            targets
+        ),
+        MirTerm::IndirectJump { target, mem: None, targets } => {
             format!("ijmp {}({:?})", reg(*target, locs), targets)
         },
     }

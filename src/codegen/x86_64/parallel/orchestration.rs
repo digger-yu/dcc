@@ -279,6 +279,7 @@ impl Codegen {
                 .into_iter()
                 .collect(),
             pending_sib_data_rels: std::mem::take(&mut cg.pending_sib_data_rels),
+            pending_sym_rip_rels: std::mem::take(&mut cg.pending_sym_rip_rels),
             pending_data_rels_with_off: std::mem::take(&mut cg.pending_data_rels_with_off),
             pending_tls_rels: std::mem::take(&mut cg.pending_tls_rels),
             label_addr_refs: std::mem::take(&mut cg.label_addr_refs),
@@ -524,6 +525,10 @@ impl Codegen {
         }
         for (pos, sym) in chunk.pending_sib_data_rels {
             self.pending_sib_data_rels.push((base + pos, sym));
+        }
+        for (pos, sym, disp, tail) in chunk.pending_sym_rip_rels {
+            self.pending_sym_rip_rels
+                .push((base + pos, sym, disp, tail));
         }
         for (pos, sym) in chunk.pending_data_rels {
             self.pending_data_rels.push((base + pos, sym));
@@ -1020,6 +1025,7 @@ mod tests {
             pending_tls_rels: vec![],
             pending_data_rel_tails: vec![],
             pending_sib_data_rels: vec![],
+            pending_sym_rip_rels: vec![],
             pending_data_rels_with_off: vec![],
             label_addr_refs: vec![],
             pending_custom_sec_rels: vec![],

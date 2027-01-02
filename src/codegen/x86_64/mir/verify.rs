@@ -46,8 +46,13 @@ fn check_value(mir: &MirFunction, v: &Value) -> Result<(), String> {
 }
 
 fn check_mem(mir: &MirFunction, m: &MemOperand, after_ra: bool) -> Result<(), String> {
-    if mir.vreg_class(m.base) != RegClass::Gp {
+    if m.sym.is_none() && mir.vreg_class(m.base) != RegClass::Gp {
         return Err("memory operand base is not a GP register".to_string());
+    }
+    if m.sym.is_some()
+        && (m.disp < i32::MIN as i64 || m.disp > i32::MAX as i64)
+    {
+        return Err("symbol memory displacement does not fit i32".to_string());
     }
     if let Some((idx, scale)) = m.index {
         if mir.vreg_class(idx) != RegClass::Gp {
@@ -336,7 +341,24 @@ pub(crate) fn check(mir: &MirFunction, phase: &str) -> Result<(), String> {
                     }
                 },
                 MirTerm::Unreachable => {},
-                MirTerm::IndirectJump { target, targets } => {
+                MirTerm::IndirectJump {
+                    target,
+                    mem: Some(m),
+                    targets,
+                } => {
+                    valid_reg(mir, *target)?;
+                    check_mem(mir, m, after_ra)?;
+                    for t in targets {
+                        if (*t as usize) >= mir.blocks.len() {
+                            return Err(format!("block {} dispatch has invalid target {}", bid, t));
+                        }
+                    }
+                },
+                MirTerm::IndirectJump {
+                    target,
+                    mem: None,
+                    targets,
+                } => {
                     valid_reg(mir, *target)?;
                     for t in targets {
                         if (*t as usize) >= mir.blocks.len() {
@@ -385,6 +407,23 @@ pub(crate) fn check(mir: &MirFunction, phase: &str) -> Result<(), String> {
                 | MirInstKind::MemAlu { mem, .. }
                 | MirInstKind::CmpSetMem { mem, .. }
                 | MirInstKind::CmovMem { mem, .. } => check_mem(mir, mem, after_ra)?,
+                MirInstKind::LoadSym { index, .. }
+                | MirInstKind::StoreSym { index, .. }
+                | MirInstKind::LeaSym { index, .. } => {
+                    if let Some((idx, scale)) = index {
+                        if mir.vreg_class(*idx) != RegClass::Gp {
+                            return Err("symbol memory index is not a GP register".to_string());
+                        }
+                        if after_ra
+                            && matches!(idx, Reg::Phys(p) if p.class == RegClass::Gp && p.num == 4)
+                        {
+                            return Err("symbol memory uses %rsp as SIB index".to_string());
+                        }
+                        if !matches!(scale, 1 | 2 | 4 | 8) {
+                            return Err(format!("invalid SIB scale {}", scale));
+                        }
+                    }
+                },
                 MirInstKind::X87Bin { dst, lhs, rhs, .. } => {
                     check_mem(mir, dst, after_ra)?;
                     check_mem(mir, lhs, after_ra)?;
@@ -447,7 +486,24 @@ pub(crate) fn check(mir: &MirFunction, phase: &str) -> Result<(), String> {
                 }
             },
             MirTerm::Unreachable => {},
-            MirTerm::IndirectJump { target, targets } => {
+            MirTerm::IndirectJump {
+                target,
+                mem: Some(m),
+                targets,
+            } => {
+                valid_reg(mir, *target)?;
+                check_mem(mir, m, after_ra)?;
+                for t in targets {
+                    if (*t as usize) >= mir.blocks.len() {
+                        return Err(format!("block {} dispatch has invalid target {}", bid, t));
+                    }
+                }
+            },
+            MirTerm::IndirectJump {
+                target,
+                mem: None,
+                targets,
+            } => {
                 valid_reg(mir, *target)?;
                 for t in targets {
                     if (*t as usize) >= mir.blocks.len() {

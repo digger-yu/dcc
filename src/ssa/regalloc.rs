@@ -3706,6 +3706,7 @@ mod tests {
             home_params: HashSet::new(),
             escaped_names: None,
             opt_level: 0,
+            regalloc_mode: RegAllocMode::Default,
         }
     }
 
@@ -3742,6 +3743,7 @@ mod tests {
             home_params: HashSet::new(),
             escaped_names: None,
             opt_level: 0,
+            regalloc_mode: RegAllocMode::Default,
         };
         let (_ssa, _orig, _body, plan) = run_pipeline(src, "s", 2, &gctx);
         assert!(
@@ -3895,6 +3897,7 @@ mod tests {
                     home_params: HashSet::new(),
                     escaped_names: None,
                     opt_level: 0,
+                    regalloc_mode: RegAllocMode::Default,
                 };
                 let mut plan = plan_for(&ssa, f.body.as_ref().unwrap(), &ctx);
                 plan.loc = to_loc_map(&plan, &ssa);

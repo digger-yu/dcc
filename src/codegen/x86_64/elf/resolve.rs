@@ -112,6 +112,15 @@ impl Codegen {
         for (p, name) in &self.pending_data_rels {
             self.disasm_data.insert(*p, name.clone());
         }
+        // MIR 全局地址折叠出的符号访存：解码器靠这张表拿符号名（`-S` 文本若不写
+        // 符号，`as` 回炸时就是裸绝对地址 0 —— 实测 `mov %edi, 0` 直接写地址 0 段错误）。
+        // 位移并进名字（`sym+16`），渲染器对「有 sym」的分支不再单独印 disp。
+        for (p, sym, disp, _) in &self.pending_sym_rip_rels {
+            self.disasm_data.insert(*p, sym_disp_name(sym, *disp));
+        }
+        for (p, sym, disp) in &self.pending_asm_abs32_rels {
+            self.disasm_data.insert(*p, sym_disp_name(sym, *disp));
+        }
         // 修补跳转；ET_REL 下最终仍未解析的符号降级为 PC32 relocation。
         let pending = std::mem::take(&mut self.pending);
         for p in pending {
@@ -254,6 +263,46 @@ impl Codegen {
                 };
                 let p = disp32_pos as usize;
                 self.code[p..p + 4].copy_from_slice(&(var_vaddr as u32).to_le_bytes());
+            }
+        }
+        // 修补 MIR 折叠出的无变址 RIP 相对全局访问（`mov sym+disp(%rip)` 一族）。
+        // disp32 = (符号虚拟地址 + 符号内位移) − 指令尾地址；指令尾要跨过 disp32
+        // 之后的立即数字节（`addl $imm, sym+disp(%rip)` 的 imm8/imm32）。
+        for (disp32_pos, sym, disp, tail) in std::mem::take(&mut self.pending_sym_rip_rels) {
+            let vaddr = if let Some(g) = self.globals_raw.get(&sym) {
+                if g.is_tls {
+                    continue;
+                }
+                let base = if g.in_data_section {
+                    data_start
+                } else {
+                    rodata_start
+                };
+                Some(base as i64 + g.offset as i64 + disp as i64)
+            } else {
+                self.labels
+                    .get(&sym)
+                    .map(|&off| self.entry as i64 + off as i64 + disp as i64)
+            };
+            match vaddr {
+                Some(v) => {
+                    let rip = self.entry + disp32_pos + 4 + tail as u64;
+                    let rel = (v - rip as i64) as i32;
+                    let p = disp32_pos as usize;
+                    self.code[p..p + 4].copy_from_slice(&rel.to_le_bytes());
+                },
+                None => self.diagnostics.push(crate::diagnostics::Diagnostic {
+                    sev: crate::diagnostics::Severity::Error,
+                    code: "E1100",
+                    msg: format!(
+                        "unresolved symbol '{}' in folded global access at code+{:#x}: \
+                         ET_EXEC mode cannot resolve external symbols",
+                        sym, disp32_pos
+                    ),
+                    span: crate::diagnostics::Span::point("<link>", 0, 0),
+                    hint: Some("compile with -c or use host cc for linking".into()),
+                    source_line: None,
+                }),
             }
         }
         // 修补内联 asm「符号位移 + 寄存器基址」（`sym(%rax)` / `16+sym(%rax)` /
@@ -654,6 +703,20 @@ impl Codegen {
                 sym_index: sym_idx,
                 rel_type: R_X86_64_PC32,
                 addend: off - 4 - tail,
+            });
+        }
+
+        // MIR 折叠出的无变址 RIP 相对全局访问：`sym+disp(%rip)` → R_X86_64_PC32。
+        // addend = 符号内位移 − 4 − 尾立即数字节数（RIP 在指令尾）。
+        for (disp32_pos, sym, disp, tail) in std::mem::take(&mut self.pending_sym_rip_rels) {
+            let Some((sym_idx, sym_off)) = self.reloc_sym_index(&sym, "folded global PC32") else {
+                continue;
+            };
+            self.relocations.push(ElfRela {
+                offset: disp32_pos,
+                sym_index: sym_idx,
+                rel_type: R_X86_64_PC32,
+                addend: sym_off + disp as i64 - 4 - tail as i64,
             });
         }
 
@@ -1110,6 +1173,21 @@ impl Codegen {
 /// 为什么放在重定位发射的出口而不是解析侧：内联 asm 的内存操作数文本（`SymDisp` 的符号部分）
 /// 会直接当名字存进 `pending_data_rels`，而下游那十来个 `SymDisp(sym, _)` 发射点全部
 /// **忽略**偏移字段；在解析侧拆名字就等于默默丢偏移。出口这里只有一个，拿得到 addend。
+/// 反汇编符号表（`disasm_data`）里的展示名：`sym` 或 `sym+16` / `sym-8`。
+///
+/// 解码器在「有符号名」的分支不再单独打印 disp，所以位移必须并进名字；否则
+/// `-S` 文本会丢掉位移。GAS 两种写法都收（`mov g_arr+16(%rip),%rax` 与
+/// `mov g_arr+16(,%rax,8),%rax`）。
+pub(crate) fn sym_disp_name(sym: &str, disp: i32) -> String {
+    if disp == 0 {
+        sym.to_string()
+    } else if disp > 0 {
+        format!("{}+{}", sym, disp)
+    } else {
+        format!("{}{}", sym, disp)
+    }
+}
+
 pub(crate) fn split_sym_offset(name: &str) -> (&str, i32) {
     // 【`N+sym` 形态先判】下面那个循环从右往左剥的是 `sym±N`；per-CPU 成员访问那条路给出的
     // 是**反过来**的 `N+sym`（实测 `arch/x86/kernel/kvm.o` 的

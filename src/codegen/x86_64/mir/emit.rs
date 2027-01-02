@@ -759,19 +759,310 @@ fn emit_store(
     emit(cg, &out);
 }
 
+fn push_sym_sib_modrm(out: &mut Vec<u8>, reg_field: u8, index: Option<(u8, u8)>, disp: i64) {
+    let (scale, idx_field) = match index {
+        Some((idx, scale)) => {
+            let sc = match scale {
+                1 => 0,
+                2 => 1,
+                4 => 2,
+                8 => 3,
+                _ => 0,
+            };
+            (sc, idx & 7)
+        },
+        None => (0, 4),
+    };
+    // mod=00, rm=100 (SIB), SIB base=101 (disp32 absolute), index/scale as given.
+    out.push((reg_field & 7) << 3 | 4);
+    out.push((scale << 6) | (idx_field << 3) | 5);
+    out.extend_from_slice(&(disp as i32).to_le_bytes());
+}
+
+/// 符号内存操作数的 ModRM+位移。无变址走 RIP 相对（`mod=00 rm=101`，与 gcc 的
+/// `sym+disp(%rip)` 同形，比绝对 SIB 短 1 字节且保 `-c` 产物可 PIE 链接）；
+/// 有变址走 [`push_sym_sib_modrm`] 的绝对 disp32 —— x86-64 没有
+/// `sym(%rip,%index,scale)` 这种编码，gcc 对 `arr[i]` 发的也是绝对 SIB。
+fn push_sym_modrm(out: &mut Vec<u8>, reg_field: u8, index: Option<(u8, u8)>, disp: i64) {
+    match index {
+        None => {
+            out.push(((reg_field & 7) << 3) | 5);
+            out.extend_from_slice(&(disp as i32).to_le_bytes());
+        },
+        Some(_) => push_sym_sib_modrm(out, reg_field, index, disp),
+    }
+}
+
+fn emit_sym_mem_insn(
+    cg: &mut Codegen,
+    sym: &str,
+    out: &[u8],
+    trailing_after_disp: usize,
+    disp: i64,
+    index: Option<(u8, u8)>,
+) {
+    let resolved = cg.resolve_global_key(sym).to_string();
+    cg.emit_global_seg(&resolved);
+    emit(cg, out);
+    let disp_pos = cg.pos() - 4 - trailing_after_disp as u64;
+    if index.is_some() {
+        cg.pending_asm_abs32_rels
+            .push((disp_pos, resolved, disp as i32));
+    } else {
+        cg.pending_sym_rip_rels.push((
+            disp_pos,
+            resolved,
+            disp as i32,
+            trailing_after_disp as u8,
+        ));
+    }
+}
+
+fn emit_lea_sym(
+    cg: &mut Codegen,
+    dst: Reg,
+    sym: &str,
+    index: Option<(Reg, u8)>,
+    disp: i64,
+    width: u8,
+) {
+    if width != 4 && width != 8 {
+        return;
+    }
+    if disp < i32::MIN as i64 || disp > i32::MAX as i64 {
+        debug_assert!(false, "symbol lea displacement does not fit i32");
+        return;
+    }
+    let Some(d) = gp_of(dst) else { return };
+    let idx_n = match index {
+        Some((r, scale)) => {
+            let Some(n) = gp_of(r) else { return };
+            if n == 4 || !matches!(scale, 1 | 2 | 4 | 8) {
+                return;
+            }
+            Some((n, scale))
+        },
+        None => None,
+    };
+    let x = idx_n.map(|(n, _)| n).unwrap_or(0);
+    let mut out = Vec::new();
+    push_rex(&mut out, width == 8, d, x, 0, false);
+    out.push(0x8D);
+    push_sym_modrm(&mut out, d, idx_n, disp);
+    let resolved = cg.resolve_global_key(sym).to_string();
+    // LEA 不做内存访问，段前缀对它无效（见 emit_global_addr 的长注），这里不调
+    // emit_global_seg —— 与 gcc 的 `lea sym(%rip),%reg` 同形。
+    emit(cg, &out);
+    let disp_pos = cg.pos() - 4;
+    if idx_n.is_some() {
+        cg.pending_asm_abs32_rels
+            .push((disp_pos, resolved, disp as i32));
+    } else {
+        cg.pending_sym_rip_rels
+            .push((disp_pos, resolved, disp as i32, 0));
+    }
+}
+
+fn emit_load_sym(
+    cg: &mut Codegen,
+    dst: Reg,
+    sym: &str,
+    index: Option<(Reg, u8)>,
+    disp: i64,
+    width: u8,
+    signed: bool,
+) {
+    if disp < i32::MIN as i64 || disp > i32::MAX as i64 {
+        debug_assert!(false, "symbol load displacement does not fit i32");
+        return;
+    }
+    let idx_n = index.and_then(|(r, s)| gp_of(r).map(|n| (n, s)));
+    let x = idx_n.map(|(n, _)| n).unwrap_or(0);
+    let mut out = Vec::new();
+    if let Some(xmm) = xmm_of(dst) {
+        let vector = width == 16;
+        out.push(if vector || width == 4 { 0xF3 } else { 0xF2 });
+        push_rex(&mut out, false, xmm, x, 0, false);
+        out.extend_from_slice(&[0x0F, if vector { 0x6F } else { 0x10 }]);
+        push_sym_modrm(&mut out, xmm, idx_n, disp);
+        emit_sym_mem_insn(cg, sym, &out, 0, disp, idx_n);
+        return;
+    }
+    let Some(dst_n) = gp_of(dst) else { return };
+    match width {
+        1 if signed => {
+            push_rex(&mut out, true, dst_n, x, 0, false);
+            out.extend_from_slice(&[0x0F, 0xBE]);
+            push_sym_modrm(&mut out, dst_n, idx_n, disp);
+        },
+        1 => {
+            push_rex(&mut out, false, dst_n, x, 0, false);
+            out.extend_from_slice(&[0x0F, 0xB6]);
+            push_sym_modrm(&mut out, dst_n, idx_n, disp);
+        },
+        2 if signed => {
+            push_rex(&mut out, true, dst_n, x, 0, false);
+            out.extend_from_slice(&[0x0F, 0xBF]);
+            push_sym_modrm(&mut out, dst_n, idx_n, disp);
+        },
+        2 => {
+            push_rex(&mut out, false, dst_n, x, 0, false);
+            out.extend_from_slice(&[0x0F, 0xB7]);
+            push_sym_modrm(&mut out, dst_n, idx_n, disp);
+        },
+        4 if signed => {
+            push_rex(&mut out, true, dst_n, x, 0, false);
+            out.push(0x63);
+            push_sym_modrm(&mut out, dst_n, idx_n, disp);
+        },
+        4 => {
+            push_rex(&mut out, false, dst_n, x, 0, false);
+            out.push(0x8B);
+            push_sym_modrm(&mut out, dst_n, idx_n, disp);
+        },
+        _ => {
+            push_rex(&mut out, true, dst_n, x, 0, false);
+            out.push(0x8B);
+            push_sym_modrm(&mut out, dst_n, idx_n, disp);
+        },
+    }
+    emit_sym_mem_insn(cg, sym, &out, 0, disp, idx_n);
+}
+
+fn emit_store_sym(
+    cg: &mut Codegen,
+    sym: &str,
+    index: Option<(Reg, u8)>,
+    disp: i64,
+    src: &Value,
+    width: u8,
+) {
+    if disp < i32::MIN as i64 || disp > i32::MAX as i64 {
+        debug_assert!(false, "symbol store displacement does not fit i32");
+        return;
+    }
+    let idx_n = index.and_then(|(r, s)| gp_of(r).map(|n| (n, s)));
+    let x = idx_n.map(|(n, _)| n).unwrap_or(0);
+    if let Value::Reg(r) = src {
+        if let Some(xmm) = xmm_of(*r) {
+            let mut out = Vec::new();
+            let vector = width == 16;
+            out.push(if vector || width == 4 { 0xF3 } else { 0xF2 });
+            push_rex(&mut out, false, xmm, x, 0, false);
+            out.extend_from_slice(&[0x0F, if vector { 0x7F } else { 0x11 }]);
+            push_sym_modrm(&mut out, xmm, idx_n, disp);
+            emit_sym_mem_insn(cg, sym, &out, 0, disp, idx_n);
+            return;
+        }
+    }
+    if let Value::Imm(imm) = src {
+        let mut out = Vec::new();
+        let fits = width <= 4 || (*imm >= i32::MIN as i64 && *imm <= i32::MAX as i64);
+        if width == 8 && !fits {
+            debug_assert!(false, "large immediate symbol store was not materialised");
+            return;
+        }
+        let trailing = match width {
+            1 => {
+                push_rex(&mut out, false, 0, x, 0, false);
+                out.push(0xC6);
+                push_sym_modrm(&mut out, 0, idx_n, disp);
+                out.push(*imm as u8);
+                1
+            },
+            2 => {
+                out.push(0x66);
+                push_rex(&mut out, false, 0, x, 0, false);
+                out.push(0xC7);
+                push_sym_modrm(&mut out, 0, idx_n, disp);
+                out.extend_from_slice(&(*imm as u16).to_le_bytes());
+                2
+            },
+            4 => {
+                push_rex(&mut out, false, 0, x, 0, false);
+                out.push(0xC7);
+                push_sym_modrm(&mut out, 0, idx_n, disp);
+                out.extend_from_slice(&(*imm as u32).to_le_bytes());
+                4
+            },
+            _ => {
+                push_rex(&mut out, true, 0, x, 0, false);
+                out.push(0xC7);
+                push_sym_modrm(&mut out, 0, idx_n, disp);
+                out.extend_from_slice(&(*imm as i32).to_le_bytes());
+                4
+            },
+        };
+        emit_sym_mem_insn(cg, sym, &out, trailing, disp, idx_n);
+        return;
+    }
+    let Some(src_n) = src.reg().and_then(gp_of) else { return };
+    let mut out = Vec::new();
+    match width {
+        1 => {
+            push_rex(&mut out, false, src_n, x, 0, src_n >= 4);
+            out.push(0x88);
+            push_sym_modrm(&mut out, src_n, idx_n, disp);
+        },
+        2 => {
+            out.push(0x66);
+            push_rex(&mut out, false, src_n, x, 0, false);
+            out.push(0x89);
+            push_sym_modrm(&mut out, src_n, idx_n, disp);
+        },
+        4 => {
+            push_rex(&mut out, false, src_n, x, 0, false);
+            out.push(0x89);
+            push_sym_modrm(&mut out, src_n, idx_n, disp);
+        },
+        _ => {
+            push_rex(&mut out, true, src_n, x, 0, false);
+            out.push(0x89);
+            push_sym_modrm(&mut out, src_n, idx_n, disp);
+        },
+    }
+    emit_sym_mem_insn(cg, sym, &out, 0, disp, idx_n);
+}
+
+fn push_mem_modrm(out: &mut Vec<u8>, reg_field: u8, base: u8, idx: Option<(u8, u8)>, mem: &MemOperand) {
+    if mem.sym.is_some() {
+        push_sym_modrm(out, reg_field, idx, mem.disp);
+    } else {
+        push_modrm_mem(out, reg_field, base, idx, mem.disp);
+    }
+}
+
+fn emit_mem_insn(cg: &mut Codegen, mem: &MemOperand, out: &[u8], trailing_after_disp: usize) {
+    if let Some(sym) = mem.sym {
+        let idx = mem.index.and_then(|(r, s)| gp_of(r).map(|n| (n, s)));
+        emit_sym_mem_insn(cg, sym.as_str(), out, trailing_after_disp, mem.disp, idx);
+    } else {
+        emit(cg, out);
+    }
+}
+
 fn emit_load_mem(cg: &mut Codegen, dst: Reg, mem: &MemOperand) {
-    emit_load(cg, dst, mem.base, mem.index, mem.disp, mem.width, mem.signed);
+    if let Some(sym) = mem.sym {
+        emit_load_sym(cg, dst, sym.as_str(), mem.index, mem.disp, mem.width, mem.signed);
+    } else {
+        emit_load(cg, dst, mem.base, mem.index, mem.disp, mem.width, mem.signed);
+    }
 }
 
 fn emit_store_mem(cg: &mut Codegen, mem: &MemOperand, src: &Value) {
-    emit_store(cg, mem.base, mem.index, mem.disp, src, mem.width);
+    if let Some(sym) = mem.sym {
+        emit_store_sym(cg, sym.as_str(), mem.index, mem.disp, src, mem.width);
+    } else {
+        emit_store(cg, mem.base, mem.index, mem.disp, src, mem.width);
+    }
 }
 
 /// Memory-form ALU: `dst = dst op [mem]` (`op r, r/m`).
 fn emit_alu_mem(cg: &mut Codegen, op: AluOp, dst: Reg, mem: &MemOperand) {
     let Some(d) = gp_of(dst) else { return };
     let Some(digit) = alu_digit(op) else { return };
-    let base = gp_of(mem.base).unwrap_or(RSP);
+    let sym = mem.sym.is_some();
+    let base = if sym { 0 } else { gp_of(mem.base).unwrap_or(RSP) };
     let idx = mem.index.and_then(|(r, s)| gp_of(r).map(|n| (n, s)));
     let x = idx.map(|(n, _)| n).unwrap_or(0);
     let w = mem.width;
@@ -781,18 +1072,20 @@ fn emit_alu_mem(cg: &mut Codegen, op: AluOp, dst: Reg, mem: &MemOperand) {
     }
     push_rex(&mut out, w == 8, d, x, base, w == 1 && d >= 4);
     out.push(0x03 + digit * 8);
-    push_modrm_mem(&mut out, d, base, idx, mem.disp);
-    emit(cg, &out);
+    push_mem_modrm(&mut out, d, base, idx, mem);
+    emit_mem_insn(cg, mem, &out, 0);
 }
 
 /// Memory-destination ALU: `[mem] = [mem] op src` (`op r/m, r/imm`).
 fn emit_mem_alu(cg: &mut Codegen, op: AluOp, mem: &MemOperand, src: &Value) {
     let Some(digit) = alu_digit(op) else { return };
-    let base = gp_of(mem.base).unwrap_or(RSP);
+    let sym = mem.sym.is_some();
+    let base = if sym { 0 } else { gp_of(mem.base).unwrap_or(RSP) };
     let idx = mem.index.and_then(|(r, s)| gp_of(r).map(|n| (n, s)));
     let x = idx.map(|(n, _)| n).unwrap_or(0);
     let w = mem.width;
     let mut out = Vec::new();
+    let trailing;
     match src {
         Value::Imm(imm) => {
             if w == 2 {
@@ -801,19 +1094,23 @@ fn emit_mem_alu(cg: &mut Codegen, op: AluOp, mem: &MemOperand, src: &Value) {
             push_rex(&mut out, w == 8, 0, x, base, false);
             if w == 1 {
                 out.push(0x80);
-                push_modrm_mem(&mut out, digit, base, idx, mem.disp);
+                push_mem_modrm(&mut out, digit, base, idx, mem);
                 out.push(*imm as u8);
+                trailing = 1;
             } else if *imm >= i8::MIN as i64 && *imm <= i8::MAX as i64 {
                 out.push(0x83);
-                push_modrm_mem(&mut out, digit, base, idx, mem.disp);
+                push_mem_modrm(&mut out, digit, base, idx, mem);
                 out.push(*imm as i8 as u8);
+                trailing = 1;
             } else {
                 out.push(0x81);
-                push_modrm_mem(&mut out, digit, base, idx, mem.disp);
+                push_mem_modrm(&mut out, digit, base, idx, mem);
                 if w == 2 {
                     out.extend_from_slice(&(*imm as u16).to_le_bytes());
+                    trailing = 2;
                 } else {
                     out.extend_from_slice(&(*imm as u32).to_le_bytes());
+                    trailing = 4;
                 }
             }
         },
@@ -826,18 +1123,21 @@ fn emit_mem_alu(cg: &mut Codegen, op: AluOp, mem: &MemOperand, src: &Value) {
             }
             push_rex(&mut out, w == 8, *src_n, x, base, w == 1 && *src_n >= 4);
             out.push(alu_reg_opcode(op, w));
-            push_modrm_mem(&mut out, *src_n, base, idx, mem.disp);
+            push_mem_modrm(&mut out, *src_n, base, idx, mem);
+            trailing = 0;
         },
         _ => return,
     }
-    emit(cg, &out);
+    emit_mem_insn(cg, mem, &out, trailing);
 }
 
 fn emit_cmp_mem(cg: &mut Codegen, lhs: &Value, mem: &MemOperand, width: u8) {
-    let base = gp_of(mem.base).unwrap_or(RSP);
+    let sym = mem.sym.is_some();
+    let base = if sym { 0 } else { gp_of(mem.base).unwrap_or(RSP) };
     let idx = mem.index.and_then(|(r, s)| gp_of(r).map(|n| (n, s)));
     let x = idx.map(|(n, _)| n).unwrap_or(0);
     let mut out = Vec::new();
+    let trailing;
     match lhs {
         Value::Reg(Reg::Phys(PhysReg {
             class: RegClass::Gp,
@@ -849,7 +1149,8 @@ fn emit_cmp_mem(cg: &mut Codegen, lhs: &Value, mem: &MemOperand, width: u8) {
             push_rex(&mut out, width == 8, *lhs_n, x, base, false);
             // cmp r, r/m  (0x3B r32/64, r/m; 0x3A r8, r/m; 0x3B with 66 for r16)
             out.push(if width == 1 { 0x3A } else { 0x3B });
-            push_modrm_mem(&mut out, *lhs_n, base, idx, mem.disp);
+            push_mem_modrm(&mut out, *lhs_n, base, idx, mem);
+            trailing = 0;
         },
         Value::Imm(imm) => {
             // Immediate lhs encodes `cmp imm, r/m`: flags correspond to
@@ -860,25 +1161,29 @@ fn emit_cmp_mem(cg: &mut Codegen, lhs: &Value, mem: &MemOperand, width: u8) {
             push_rex(&mut out, width == 8, 0, x, base, false);
             if width == 1 {
                 out.push(0x80);
-                push_modrm_mem(&mut out, 7, base, idx, mem.disp);
+                push_mem_modrm(&mut out, 7, base, idx, mem);
                 out.push(*imm as u8);
+                trailing = 1;
             } else if *imm >= i8::MIN as i64 && *imm <= i8::MAX as i64 {
                 out.push(0x83);
-                push_modrm_mem(&mut out, 7, base, idx, mem.disp);
+                push_mem_modrm(&mut out, 7, base, idx, mem);
                 out.push(*imm as i8 as u8);
+                trailing = 1;
             } else {
                 out.push(0x81);
-                push_modrm_mem(&mut out, 7, base, idx, mem.disp);
+                push_mem_modrm(&mut out, 7, base, idx, mem);
                 if width == 2 {
                     out.extend_from_slice(&(*imm as u16).to_le_bytes());
+                    trailing = 2;
                 } else {
                     out.extend_from_slice(&(*imm as u32).to_le_bytes());
+                    trailing = 4;
                 }
             }
         },
         _ => return,
     }
-    emit(cg, &out);
+    emit_mem_insn(cg, mem, &out, trailing);
 }
 
 fn emit_cmp_set_mem(
@@ -1156,6 +1461,25 @@ fn emit_indirect_jmp(cg: &mut Codegen, target: Reg) {
     emit(cg, &out);
 }
 
+/// Memory-form indirect jump: `jmp *[mem]`, the shape gcc emits for a
+/// computed-goto table dispatch.  `FF /4` selects the ModRM opcode group, so
+/// the `reg_field` is 4 and only the memory addressing matters.
+fn emit_indirect_jmp_mem(cg: &mut Codegen, mem: &MemOperand) {
+    let sym = mem.sym.is_some();
+    let base = if sym { 0 } else { gp_of(mem.base).unwrap_or(RSP) };
+    let idx = mem.index.and_then(|(r, s)| gp_of(r).map(|n| (n, s)));
+    let x = idx.map(|(n, _)| n).unwrap_or(0);
+    let mut out = Vec::new();
+    if sym || base >= 8 || x >= 8 {
+        // 64-bit operand size is implicit for a jmp; the REX only extends the
+        // addressing registers.
+        push_rex(&mut out, false, 0, x, base, false);
+    }
+    out.push(0xFF);
+    push_mem_modrm(&mut out, 4, base, idx, mem);
+    emit_mem_insn(cg, mem, &out, 0);
+}
+
 fn emit_push(cg: &mut Codegen, reg: u8) {
     let mut out = Vec::new();
     if reg >= 8 {
@@ -1351,6 +1675,21 @@ fn emit_div(cg: &mut Codegen, signed: bool, width: u8, divisor: Reg) {
     push_rex(&mut out, width == 8, 0, 0, d, false);
     out.push(if width == 1 { 0xF6 } else { 0xF7 });
     out.push(modrm_reg(digit, d));
+    emit(cg, &out);
+}
+
+/// `mul r/m64`: `%rax * b` -> `%rdx:%rax`.
+///
+/// Same opcode family as `div` (`F7` with `/4` instead of `/6`) and the same
+/// register-direct modrm, so no SIB is needed even when `b` is `%rbp`/`%r12`.
+/// The instruction faults on nothing, which is why the lowering may feed it
+/// `%rax` straight out of a live range instead of copying to a scratch.
+fn emit_mul_wide(cg: &mut Codegen, b: Reg) {
+    let Some(d) = gp_of(b) else { return };
+    let mut out = Vec::new();
+    push_rex(&mut out, true, 0, 0, d, false);
+    out.push(0xF7);
+    out.push(modrm_reg(4, d));
     emit(cg, &out);
 }
 
@@ -2000,15 +2339,16 @@ fn emit_cmov_rr(cg: &mut Codegen, cc: Cc, dst: u8, src: u8, width: u8) {
 }
 
 fn emit_cmov_mem(cg: &mut Codegen, cc: Cc, dst: u8, mem: &MemOperand) {
-    let base = gp_of(mem.base).unwrap_or(RSP);
+    let sym = mem.sym.is_some();
+    let base = if sym { 0 } else { gp_of(mem.base).unwrap_or(RSP) };
     let idx = mem.index.and_then(|(r, s)| gp_of(r).map(|n| (n, s)));
     let x = idx.map(|(n, _)| n).unwrap_or(0);
     let mut out = Vec::new();
     push_rex(&mut out, mem.width == 8, dst, x, base, false);
     out.push(0x0F);
     out.push(0x40 | (cc_code(cc) - 0x90));
-    push_modrm_mem(&mut out, dst, base, idx, mem.disp);
-    emit(cg, &out);
+    push_mem_modrm(&mut out, dst, base, idx, mem);
+    emit_mem_insn(cg, mem, &out, 0);
 }
 
 fn emit_cmov_value(cg: &mut Codegen, dst: Reg, cc: Cc, then_: &Value, else_: &Value, width: u8) {
@@ -2409,7 +2749,7 @@ fn emit_function_body(
         // branch-only zero compare immediately after it can reuse the flags
         // and avoid the extra `cmp $0`.
         if let (
-            MirTerm::Branch { cond, .. },
+            MirTerm::Branch { .. },
             Some(FusedBranchCmp::Reg {
                 lhs,
                 rhs,
@@ -2430,7 +2770,35 @@ fn emit_function_body(
                     (lhs, rhs),
                     (Value::Reg(_), Value::Imm(0)) | (Value::Imm(0), Value::Reg(_))
                 );
-                if is_zero_cmp {
+                // `cond` is the compare's own result register (the fusion above
+                // only builds `FusedBranchCmp` when `dst == cond`), so the only
+                // register identity that matters here is that the ALU wrote the
+                // value the compare tests.  Requiring `cond == adst` asked for
+                // the bool result and the arithmetic result to be the same
+                // virtual register, which never holds: it silently disabled this
+                // fusion everywhere, leaving `and r,imm` followed by a separate
+                // `test r,r` instead of the single branch gcc emits.
+                //
+                // A comparison against zero reads only ZF/SF (and CF for the
+                // unsigned forms), and `and`/`or`/`xor` set ZF/SF/PF from the
+                // result with CF=OF=0 — which is exactly what `cmp r, 0` would
+                // have produced, including the trivially-false `B` and
+                // trivially-true `Ae` a zero compare degenerates to.
+                // Measured on sqlite3 -O2 (pinned core, interleaved `perf stat -e
+                // cycles`, 24 rounds): dropping the redundant flags-consuming
+                // `cmp r, 0` is worth ~1% of total cycles and 918 static
+                // instructions.  An earlier reading of "slower" came from
+                // comparing a build where this fusion *partly fired* — the old
+                // criterion also required `cond == adst`, which happened to be
+                // satisfiable only after register allocation collapsed the
+                // AND's destination, the compare and the branch condition onto
+                // one physical register.  With the criterion fixed the fusion
+                // fires uniformly, so the honest comparison is on-vs-off on the
+                // same build; `DCC_MIR_ALU_FLAGS=0` disables it for A/B.
+                static ALU_FLAGS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let alu_flags_on = *ALU_FLAGS
+                    .get_or_init(|| std::env::var("DCC_MIR_ALU_FLAGS").as_deref() != Ok("0"));
+                if is_zero_cmp && alu_flags_on {
                     if let MirInstKind::Alu {
                         op: AluOp::And | AluOp::Or | AluOp::Xor,
                         dst: adst,
@@ -2438,7 +2806,7 @@ fn emit_function_body(
                         ..
                     } = &bb.insts[inst_len - 2].kind
                     {
-                        if *adst == reg && *aw == *width && *cond == *adst {
+                        if *adst == reg && *aw == *width {
                             fused_cmp = Some(FusedBranchCmp::Flags {
                                 cc: cc_for_cmp(false, *signed, cc0),
                             });
@@ -2553,7 +2921,54 @@ fn emit_function_body(
                         cg.jmp_rel32(tl, JumpKind::Jmp);
                     }
                 } else {
-                    emit_test_self(cg, *cond, *width);
+                    // No `CmpSet` fed this branch: the condition register *is*
+                    // the value being tested (`if (x & 0x80)`, `if (a | b)`).
+                    // The emitter would otherwise add `test cond, cond`, and
+                    // because RA often lands the ALU's destination, the tested
+                    // value and the branch condition on one physical register,
+                    // that `test` is a pure duplicate.
+                    //
+                    // `and`/`or`/`xor` set ZF from the result exactly as
+                    // `test r, r` does, at the same operand width, so the flags
+                    // the branch is about to read are already correct.  Two
+                    // conditions keep this sound: the ALU must be the *last*
+                    // instruction of the block (anything after it may clobber
+                    // flags), and the block must not emit an epilogue in
+                    // between (`add rsp, frame_size` clobbers flags).  Width
+                    // must match exactly: `and rcx,imm` flags the full 64-bit
+                    // result, while `test ecx,ecx` would flag only the low half
+                    // and disagree for values like 0x1_0000_0000.
+                    //
+                    // Despite removing ~1k static instructions and ~375M dynamic
+                    // ones, this is measured *slower* on sqlite3 -O2 (quiet
+                    // machine, 24 interleaved pinned-core `perf stat -e cycles`
+                    // rounds, same source tree): 27.17G with only the ALU-flags
+                    // fusion above vs 27.53G when this fold is also on.  On Zen
+                    // `test r, r` + `jcc` fuse into a single macro-op, so the
+                    // `test` this pass deletes was already free; dropping it
+                    // leaves a standalone `jcc` whose flags come from a wider
+                    // ALU, costing a reservation slot and a longer dependency.
+                    // Kept behind `DCC_MIR_TEST_FLAGS=1` for re-measurement.
+                    let flags_from_alu = !layout.restore_blocks.contains(&bid)
+                        && inst_len > 0
+                        && {
+                            static TEST_FLAGS: std::sync::OnceLock<bool> =
+                                std::sync::OnceLock::new();
+                            *TEST_FLAGS
+                                .get_or_init(|| std::env::var("DCC_MIR_TEST_FLAGS").as_deref() == Ok("1"))
+                        }
+                        && matches!(
+                            bb.insts[inst_len - 1].kind,
+                            MirInstKind::Alu {
+                                op: AluOp::And | AluOp::Or | AluOp::Xor,
+                                dst,
+                                width: aw,
+                                ..
+                            } if dst == *cond && aw == *width
+                        );
+                    if !flags_from_alu {
+                        emit_test_self(cg, *cond, *width);
+                    }
                     if t == f {
                         if next != Some(*t) {
                             cg.jmp_rel32(tl, JumpKind::Jmp);
@@ -2712,11 +3127,20 @@ fn emit_function_body(
                 }
                 emit_ret(cg);
             },
-            MirTerm::IndirectJump { target, .. } => {
+            MirTerm::IndirectJump { target, mem, .. } => {
                 if layout.restore_blocks.contains(&bid) {
                     emit_epilogue(cg, layout);
                 }
-                emit_indirect_jmp(cg, *target);
+                match mem {
+                    // A folded dispatch keeps the speculation barrier shape by
+                    // materialising the target and jumping through the thunk.
+                    Some(m) if gp_of(*target).and_then(|n| cg.indirect_thunk_sym(n)).is_some() => {
+                        emit_load_mem(cg, *target, m);
+                        emit_indirect_jmp(cg, *target);
+                    },
+                    Some(m) => emit_indirect_jmp_mem(cg, m),
+                    None => emit_indirect_jmp(cg, *target),
+                }
             },
             MirTerm::Unreachable => {
                 if layout.restore_blocks.contains(&bid) {
@@ -3449,6 +3873,30 @@ fn emit_inst(
             width,
             volatile: _,
         } => emit_store_mem(cg, &MemOperand::new(*base, *index, *disp, *width, false), src),
+        LoadSym {
+            dst,
+            sym,
+            index,
+            disp,
+            width,
+            signed,
+            volatile: _,
+        } => emit_load_sym(cg, *dst, sym, *index, *disp, *width, *signed),
+        StoreSym {
+            sym,
+            index,
+            disp,
+            src,
+            width,
+            volatile: _,
+        } => emit_store_sym(cg, sym, *index, *disp, src, *width),
+        LeaSym {
+            dst,
+            sym,
+            index,
+            disp,
+            width,
+        } => emit_lea_sym(cg, *dst, sym, *index, *disp, *width),
         AluMem { op, dst, mem } => emit_alu_mem(cg, *op, *dst, mem),
         MemAlu { op, mem, src } => emit_mem_alu(cg, *op, mem, src),
         CmpSetMem {
@@ -3514,6 +3962,7 @@ fn emit_inst(
         },
         Unary { op, dst, width } => emit_unary(cg, *op, *dst, *width),
         Imul { dst, src, width } => emit_imul(cg, *dst, src, *width),
+        MulWide { b } => emit_mul_wide(cg, *b),
         Shift {
             op,
             dst,
@@ -4748,6 +5197,42 @@ pub(crate) fn try_emit_function(
     let Some(layout) = frame::prepare(&mut mir, &alloc, cg.target.frame_pointer) else {
         mir_bail!("frame");
     };
+    if std::env::var_os("DCC_MIR_GLOBAL_ADDR_FOLD")
+        .map_or(true, |v| v != "0")
+    {
+        let allow = |sym: &str, is_func: bool| -> bool {
+            if is_func {
+                return false;
+            }
+            let resolved = cg.resolve_global_key(sym);
+            if cg.is_tls_global(resolved) {
+                return false;
+            }
+            // The folded form is RIP-relative (`sym+disp(%rip)` + R_X86_64_PC32),
+            // which is valid in PIE but not for preemptible symbols in PIC/shared
+            // outputs (those must go through GOT).  Keep the PIC exclusion: in a
+            // shared build the address path already uses GOT, and folding around
+            // it would drop the GOT indirection.
+            if cg.target.pic || cg.pic_needs_got(resolved) {
+                return false;
+            }
+            if cg.target.kernel_code_model {
+                return false;
+            }
+            let is_defined_global = cg.globals_raw.contains_key(resolved);
+            if !cg.relocatable {
+                return is_defined_global || cg.labels.contains_key(resolved);
+            }
+            if Codegen::is_internal_label(resolved) && !is_defined_global {
+                return false;
+            }
+            true
+        };
+        frame::fold_single_use_global_addrs(&mut mir, &allow);
+    }
+    if std::env::var_os("DCC_MIR_IJMP_FOLD").map_or(true, |v| v != "0") {
+        frame::fold_indirect_jump_loads(&mut mir, &layout.restore_blocks);
+    }
     if mir_check(&mir, effective_name, "frame").is_err() {
         mir_bail!("verify-frame");
     }

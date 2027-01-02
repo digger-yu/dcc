@@ -12,6 +12,7 @@
 // nodes and physical clobber definitions as ordinary interference edges.
 
 use crate::ast::Type;
+use crate::symbol::Sym;
 use crate::diagnostics::Span;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -145,6 +146,12 @@ pub struct MemOperand {
     pub disp: i64,
     pub width: u8,
     pub signed: bool,
+    /// Symbol address folded into the memory operand: `[sym + disp]`,
+    /// emitted RIP-relative (`sym+disp(%rip)`, R_X86_64_PC32) unless an
+    /// index register is present — x86-64 has no `sym(%rip,%index,scale)`
+    /// encoding, so indexed forms use the absolute SIB (R_X86_64_32S).
+    /// When set, `base` is ignored by liveness and emission.
+    pub sym: Option<Sym>,
 }
 
 impl MemOperand {
@@ -155,11 +162,19 @@ impl MemOperand {
             disp,
             width,
             signed,
+            sym: None,
         }
     }
 
+    pub fn has_sym(&self) -> bool {
+        self.sym.is_some()
+    }
+
     pub fn regs(&self) -> Vec<Reg> {
-        let mut v = vec![self.base];
+        let mut v = Vec::new();
+        if self.sym.is_none() {
+            v.push(self.base);
+        }
         if let Some((r, _)) = self.index {
             v.push(r);
         }
@@ -167,7 +182,9 @@ impl MemOperand {
     }
 
     pub fn map_regs(&mut self, f: &mut dyn FnMut(&mut Reg)) {
-        f(&mut self.base);
+        if self.sym.is_none() {
+            f(&mut self.base);
+        }
         if let Some((r, _)) = self.index.as_mut() {
             f(r);
         }
@@ -593,6 +610,37 @@ pub enum MirInstKind {
         /// C `volatile` access (see `Load::volatile`).
         volatile: bool,
     },
+    /// Symbol load: `dst = [sym + disp]` (RIP-relative, R_X86_64_PC32) or,
+    /// when `index` is present, `[sym + index*scale + disp]` (absolute SIB,
+    /// R_X86_64_32S).
+    LoadSym {
+        dst: Reg,
+        sym: String,
+        index: Option<(Reg, u8)>,
+        disp: i64,
+        width: u8,
+        signed: bool,
+        volatile: bool,
+    },
+    /// Symbol store: `[sym + disp] = src` (RIP-relative) or indexed absolute
+    /// SIB when `index` is present.
+    StoreSym {
+        sym: String,
+        index: Option<(Reg, u8)>,
+        disp: i64,
+        src: Value,
+        width: u8,
+        volatile: bool,
+    },
+    /// Symbol address formation: `dst = sym + disp` (RIP-relative LEA) or
+    /// indexed absolute SIB `sym + index*scale + disp` (R_X86_64_32S).
+    LeaSym {
+        dst: Reg,
+        sym: String,
+        index: Option<(Reg, u8)>,
+        disp: i64,
+        width: u8,
+    },
     /// Fused load+ALU memory form: `dst = dst op [mem]` (x86 `alu r, r/m`).
     AluMem {
         op: AluOp,
@@ -655,6 +703,17 @@ pub enum MirInstKind {
         signed: bool,
         width: u8,
         divisor: Reg,
+    },
+    /// Unsigned 64x64 -> 128 multiply (`mul`): `%rax * b` -> `%rdx:%rax`.
+    ///
+    /// A separate opcode from `Div` even though both use the fixed
+    /// accumulator pair: `mul` cannot fault, its `%rdx` half is the value the
+    /// lowering wants rather than a remainder, and the operand it reads is the
+    /// *current* `%rax` (the dividend must be moved there first).  Keeping the
+    /// two distinct is what lets the verifier, the sink-safety tables and a
+    /// reviewer tell a widening multiply from a division.
+    MulWide {
+        b: Reg,
     },
     SetRdxSign {
         width: u8,
@@ -953,8 +1012,16 @@ pub enum MirTerm {
     },
     /// Indirect jump (`jmp *reg`, e.g. computed-goto dispatch).  `targets` is
     /// the conservative successor set used for liveness/layout/verification.
+    ///
+    /// `mem` is set by the post-RA `fold_indirect_jump_loads` peephole: the
+    /// jump target is loaded from that memory operand by the branch itself
+    /// (`jmp *[mem]`), which is what a computed-goto table lookup costs in
+    /// gcc.  It is only ever set after register allocation, so the register
+    /// pipelines below never see it; `target` remains the register the value
+    /// *would* have lived in and is unused for emission then.
     IndirectJump {
         target: Reg,
+        mem: Option<MemOperand>,
         targets: Vec<u32>,
     },
     Unreachable,
@@ -1378,7 +1445,10 @@ impl MirInstKind {
     pub fn is_volatile_mem(&self) -> bool {
         matches!(
             self,
-            MirInstKind::Load { volatile: true, .. } | MirInstKind::Store { volatile: true, .. }
+            MirInstKind::Load { volatile: true, .. }
+                | MirInstKind::Store { volatile: true, .. }
+                | MirInstKind::LoadSym { volatile: true, .. }
+                | MirInstKind::StoreSym { volatile: true, .. }
         )
     }
 
@@ -1398,6 +1468,7 @@ impl MirInstKind {
                 | Bswap { .. }
                 | BitScan { .. }
                 | Div { .. }
+                | MulWide { .. }
                 | SetRdxSign { .. }
                 | CallRaw { .. }
                 | Call { .. }
@@ -1407,6 +1478,7 @@ impl MirInstKind {
         let side_effect = matches!(
             self,
             Store { .. }
+                | StoreSym { .. }
                 | MemAlu { .. }
                 | StoreOutgoing { .. }
                 | SpillStore { .. }
@@ -1417,6 +1489,7 @@ impl MirInstKind {
                 | CallRaw { .. }
                 | Call { .. }
                 | Load { .. }
+                | LoadSym { .. }
                 | SpillLoad { .. }
                 | X87Bin { .. }
                 | X87Un { .. }
@@ -1437,14 +1510,14 @@ impl MirInstKind {
                 | StringAddr { .. }
                 | FrameAddr { .. }
                 | Lea { .. }
+                | LeaSym { .. }
                 | FloatConst { .. }
                 | Alu { .. }
                 | AluMem { .. }
                 | Unary { .. }
                 | Imul { .. }
                 | Shift { .. }
-                | CmpSet { .. }
-                | CmpSetMem { .. }
+                | CmpSet { .. }                | CmpSetMem { .. }
                 | CmovMem { .. }
                 | FloatAlu { .. }
                 | FloatNeg { .. }
@@ -1462,6 +1535,7 @@ impl MirInstKind {
         let reads_memory = matches!(
             self,
             Load { .. }
+                | LoadSym { .. }
                 | AluMem { .. }
                 | MemAlu { .. }
                 | CmpSetMem { .. }
@@ -1483,6 +1557,7 @@ impl MirInstKind {
         let writes_memory = matches!(
             self,
             Store { .. }
+                | StoreSym { .. }
                 | MemAlu { .. }
                 | CallRaw { .. }
                 | Call { .. }
@@ -1507,7 +1582,13 @@ impl MirInstKind {
                     | AtomicRmw { .. }
                     | AtomicCas { .. }
                     | InlineAsm(..)
-            ) || matches!(self, Load { volatile: true, .. } | Store { volatile: true, .. });
+            ) || matches!(
+                self,
+                Load { volatile: true, .. }
+                    | LoadSym { volatile: true, .. }
+                    | Store { volatile: true, .. }
+                    | StoreSym { volatile: true, .. }
+            );
         FlagEffect {
             reads_eflags: matches!(self, Select { .. } | Cmov { .. } | CmovMem { .. }),
             writes_eflags,
@@ -1537,8 +1618,10 @@ impl MirInstKind {
                 | Bswap { .. }
                 | BitScan { .. }
         );
-        let implicit =
-            matches!(self, Div { .. } | SetRdxSign { .. } | Call { .. } | CallRaw { .. });
+        let implicit = matches!(
+            self,
+            Div { .. } | MulWide { .. } | SetRdxSign { .. } | Call { .. } | CallRaw { .. }
+        );
         let early_clobber = matches!(self, Div { .. });
         OperandFlags {
             early_clobber,
@@ -1598,6 +1681,24 @@ pub(crate) fn map_regs_in_kind(kind: &mut MirInstKind, map: &mut dyn FnMut(&mut 
             }
             v(src, map);
         },
+        LoadSym { dst, index, .. } => {
+            r(dst, map);
+            if let Some((i, _)) = index.as_mut() {
+                r(i, map);
+            }
+        },
+        StoreSym { index, src, .. } => {
+            if let Some((i, _)) = index.as_mut() {
+                r(i, map);
+            }
+            v(src, map);
+        },
+        LeaSym { dst, index, .. } => {
+            r(dst, map);
+            if let Some((i, _)) = index.as_mut() {
+                r(i, map);
+            }
+        },
         AluMem { dst, mem, .. } => {
             r(dst, map);
             mem.map_regs(map);
@@ -1652,6 +1753,7 @@ pub(crate) fn map_regs_in_kind(kind: &mut MirInstKind, map: &mut dyn FnMut(&mut 
             v(count, map);
         },
         Div { divisor, .. } => r(divisor, map),
+        MulWide { b } => r(b, map),
         SetRdxSign { .. } => {},
         CmpSet { dst, lhs, rhs, .. } => {
             r(dst, map);
@@ -1867,6 +1969,35 @@ pub(crate) fn map_use_regs_in_kind(
                 v(src, map);
             }
         },
+        LoadSym { index, .. } => {
+            if max_width >= 8 {
+                if let Some((i, _)) = index.as_mut() {
+                    r(i, map);
+                }
+            }
+        },
+        LeaSym { index, .. } => {
+            if max_width >= 8 {
+                if let Some((i, _)) = index.as_mut() {
+                    r(i, map);
+                }
+            }
+        },
+        StoreSym {
+            index,
+            src,
+            width,
+            ..
+        } => {
+            if max_width >= 8 {
+                if let Some((i, _)) = index.as_mut() {
+                    r(i, map);
+                }
+            }
+            if *width <= max_width {
+                v(src, map);
+            }
+        },
         AluMem { mem, .. } => addr(&mut mem.base, &mut mem.index, max_width, map),
         MemAlu { mem, src, .. } => {
             addr(&mut mem.base, &mut mem.index, max_width, map);
@@ -1911,6 +2042,13 @@ pub(crate) fn map_use_regs_in_kind(
         Div { divisor, width, .. } => {
             if *width <= max_width {
                 r(divisor, map);
+            }
+        },
+        // `mul` is 64-bit only and clobbers both halves of the accumulator, so
+        // the operand it reads is only renameable at full width.
+        MulWide { b } => {
+            if max_width >= 8 {
+                r(b, map);
             }
         },
         CmpSet {
@@ -2029,7 +2167,9 @@ pub(crate) fn visit_def_regs(kind: &MirInstKind, f: &mut dyn FnMut(Reg)) {
         | FrameAddr { dst, .. }
         | FloatConst { dst, .. }
         | Lea { dst, .. }
+        | LeaSym { dst, .. }
         | Load { dst, .. }
+        | LoadSym { dst, .. }
         | Convert { dst, .. }
         | CmpSet { dst, .. }
         | CmpSetMem { dst, .. }
@@ -2060,6 +2200,10 @@ pub(crate) fn visit_def_regs(kind: &MirInstKind, f: &mut dyn FnMut(Reg)) {
             f(Reg::Phys(PhysReg::gp(0)));
             f(Reg::Phys(PhysReg::gp(2)));
         },
+        MulWide { .. } => {
+            f(Reg::Phys(PhysReg::gp(0)));
+            f(Reg::Phys(PhysReg::gp(2)));
+        },
         SetRdxSign { .. } => f(Reg::Phys(PhysReg::gp(2))),
         Call { ret, clobbers, .. } => {
             for c in clobbers {
@@ -2075,6 +2219,7 @@ pub(crate) fn visit_def_regs(kind: &MirInstKind, f: &mut dyn FnMut(Reg)) {
             }
         },
         Store { .. }
+        | StoreSym { .. }
         | MemAlu { .. }
         | StoreOutgoing { .. }
         | SpillStore { .. }

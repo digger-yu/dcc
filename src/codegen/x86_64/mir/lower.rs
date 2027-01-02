@@ -9022,319 +9022,36 @@ impl<'a> Lowerer<'a> {
         Some(())
     }
 
-    fn mulhi_u64(&mut self, a: Reg, b: Reg, mask: Reg, span: &Span) -> Reg {
-        let a_lo = self.tmp_reg(RegClass::Gp, 8);
+    /// High 64 bits of `a * b` using the hardware widening multiply
+    /// (`mul %rax * b` -> `%rdx:%rax`).
+    ///
+    /// Why the accumulator pair is worth the implicit-register dance: the
+    /// alternative is the schoolbook form — split both operands into 32-bit
+    /// halves, four `imul`s, then stitch the partial products with
+    /// and/shift/add chains.  That is ~30 instructions instead of 2 and
+    /// sqlite3's `SQLITE_USE_UINT128` fast paths (`sqlite3Multiply128`,
+    /// `sqlite3Multiply160`, every `pow(10,x)` table lookup in the FP code)
+    /// hit it thousands of times per second: the schoolbook signature was
+    /// measured at 580M dynamic instructions in the speedtest1 main testset,
+    /// 203M of them inside `powerOfTen` alone.
+    ///
+    /// `%rax` is an ordinary allocatable register here, so it may already hold
+    /// a live value.  The lowering therefore moves `a` into `%rax` first and
+    /// hands back `%rdx` (the high half) plus `%rax` (the low half, which the
+    /// callers need anyway).  Both are clobbered by definition.
+    fn mulhi_u64_hw(&mut self, a: Reg, b: Reg, span: &Span) -> (Reg, Reg) {
+        let acc = Reg::Phys(PhysReg::gp(0));
+        let hi = Reg::Phys(PhysReg::gp(2));
         self.emit(
             MirInstKind::Mov {
-                dst: a_lo,
+                dst: acc,
                 src: Value::Reg(a),
                 width: 8,
             },
             span,
         );
-        self.emit(
-            MirInstKind::Alu {
-                op: AluOp::And,
-                dst: a_lo,
-                src: Value::Reg(mask),
-                width: 8,
-            },
-            span,
-        );
-        let a_hi = self.tmp_reg(RegClass::Gp, 8);
-        self.emit(
-            MirInstKind::Mov {
-                dst: a_hi,
-                src: Value::Reg(a),
-                width: 8,
-            },
-            span,
-        );
-        self.emit(
-            MirInstKind::Shift {
-                op: ShiftOp::Shr,
-                dst: a_hi,
-                count: Value::Imm(32),
-                width: 8,
-            },
-            span,
-        );
-        let b_lo = self.tmp_reg(RegClass::Gp, 8);
-        self.emit(
-            MirInstKind::Mov {
-                dst: b_lo,
-                src: Value::Reg(b),
-                width: 8,
-            },
-            span,
-        );
-        self.emit(
-            MirInstKind::Alu {
-                op: AluOp::And,
-                dst: b_lo,
-                src: Value::Reg(mask),
-                width: 8,
-            },
-            span,
-        );
-        let b_hi = self.tmp_reg(RegClass::Gp, 8);
-        self.emit(
-            MirInstKind::Mov {
-                dst: b_hi,
-                src: Value::Reg(b),
-                width: 8,
-            },
-            span,
-        );
-        self.emit(
-            MirInstKind::Shift {
-                op: ShiftOp::Shr,
-                dst: b_hi,
-                count: Value::Imm(32),
-                width: 8,
-            },
-            span,
-        );
-        let p_lh = self.tmp_reg(RegClass::Gp, 8);
-        self.emit(
-            MirInstKind::Mov {
-                dst: p_lh,
-                src: Value::Reg(a_lo),
-                width: 8,
-            },
-            span,
-        );
-        self.emit(
-            MirInstKind::Imul {
-                dst: p_lh,
-                src: Value::Reg(b_hi),
-                width: 8,
-            },
-            span,
-        );
-        let p_hl = self.tmp_reg(RegClass::Gp, 8);
-        self.emit(
-            MirInstKind::Mov {
-                dst: p_hl,
-                src: Value::Reg(a_hi),
-                width: 8,
-            },
-            span,
-        );
-        self.emit(
-            MirInstKind::Imul {
-                dst: p_hl,
-                src: Value::Reg(b_lo),
-                width: 8,
-            },
-            span,
-        );
-        let p_hh = self.tmp_reg(RegClass::Gp, 8);
-        self.emit(
-            MirInstKind::Mov {
-                dst: p_hh,
-                src: Value::Reg(a_hi),
-                width: 8,
-            },
-            span,
-        );
-        self.emit(
-            MirInstKind::Imul {
-                dst: p_hh,
-                src: Value::Reg(b_hi),
-                width: 8,
-            },
-            span,
-        );
-        let p_lh_lo = self.tmp_reg(RegClass::Gp, 8);
-        self.emit(
-            MirInstKind::Mov {
-                dst: p_lh_lo,
-                src: Value::Reg(p_lh),
-                width: 8,
-            },
-            span,
-        );
-        self.emit(
-            MirInstKind::Alu {
-                op: AluOp::And,
-                dst: p_lh_lo,
-                src: Value::Reg(mask),
-                width: 8,
-            },
-            span,
-        );
-        let p_hl_lo = self.tmp_reg(RegClass::Gp, 8);
-        self.emit(
-            MirInstKind::Mov {
-                dst: p_hl_lo,
-                src: Value::Reg(p_hl),
-                width: 8,
-            },
-            span,
-        );
-        self.emit(
-            MirInstKind::Alu {
-                op: AluOp::And,
-                dst: p_hl_lo,
-                src: Value::Reg(mask),
-                width: 8,
-            },
-            span,
-        );
-        let p_ll = self.tmp_reg(RegClass::Gp, 8);
-        self.emit(
-            MirInstKind::Mov {
-                dst: p_ll,
-                src: Value::Reg(a_lo),
-                width: 8,
-            },
-            span,
-        );
-        self.emit(
-            MirInstKind::Imul {
-                dst: p_ll,
-                src: Value::Reg(b_lo),
-                width: 8,
-            },
-            span,
-        );
-        let p_ll_hi = self.tmp_reg(RegClass::Gp, 8);
-        self.emit(
-            MirInstKind::Mov {
-                dst: p_ll_hi,
-                src: Value::Reg(p_ll),
-                width: 8,
-            },
-            span,
-        );
-        self.emit(
-            MirInstKind::Shift {
-                op: ShiftOp::Shr,
-                dst: p_ll_hi,
-                count: Value::Imm(32),
-                width: 8,
-            },
-            span,
-        );
-        let sum = self.tmp_reg(RegClass::Gp, 8);
-        self.emit(
-            MirInstKind::Mov {
-                dst: sum,
-                src: Value::Reg(p_ll_hi),
-                width: 8,
-            },
-            span,
-        );
-        self.emit(
-            MirInstKind::Alu {
-                op: AluOp::Add,
-                dst: sum,
-                src: Value::Reg(p_lh_lo),
-                width: 8,
-            },
-            span,
-        );
-        self.emit(
-            MirInstKind::Alu {
-                op: AluOp::Add,
-                dst: sum,
-                src: Value::Reg(p_hl_lo),
-                width: 8,
-            },
-            span,
-        );
-        let carry = self.tmp_reg(RegClass::Gp, 8);
-        self.emit(
-            MirInstKind::Mov {
-                dst: carry,
-                src: Value::Reg(sum),
-                width: 8,
-            },
-            span,
-        );
-        self.emit(
-            MirInstKind::Shift {
-                op: ShiftOp::Shr,
-                dst: carry,
-                count: Value::Imm(32),
-                width: 8,
-            },
-            span,
-        );
-        let hi = self.tmp_reg(RegClass::Gp, 8);
-        self.emit(
-            MirInstKind::Mov {
-                dst: hi,
-                src: Value::Reg(p_hh),
-                width: 8,
-            },
-            span,
-        );
-        let h1 = self.tmp_reg(RegClass::Gp, 8);
-        self.emit(
-            MirInstKind::Mov {
-                dst: h1,
-                src: Value::Reg(p_lh),
-                width: 8,
-            },
-            span,
-        );
-        self.emit(
-            MirInstKind::Shift {
-                op: ShiftOp::Shr,
-                dst: h1,
-                count: Value::Imm(32),
-                width: 8,
-            },
-            span,
-        );
-        self.emit(
-            MirInstKind::Alu {
-                op: AluOp::Add,
-                dst: hi,
-                src: Value::Reg(h1),
-                width: 8,
-            },
-            span,
-        );
-        let h2 = self.tmp_reg(RegClass::Gp, 8);
-        self.emit(
-            MirInstKind::Mov {
-                dst: h2,
-                src: Value::Reg(p_hl),
-                width: 8,
-            },
-            span,
-        );
-        self.emit(
-            MirInstKind::Shift {
-                op: ShiftOp::Shr,
-                dst: h2,
-                count: Value::Imm(32),
-                width: 8,
-            },
-            span,
-        );
-        self.emit(
-            MirInstKind::Alu {
-                op: AluOp::Add,
-                dst: hi,
-                src: Value::Reg(h2),
-                width: 8,
-            },
-            span,
-        );
-        self.emit(
-            MirInstKind::Alu {
-                op: AluOp::Add,
-                dst: hi,
-                src: Value::Reg(carry),
-                width: 8,
-            },
-            span,
-        );
-        hi
+        self.emit(MirInstKind::MulWide { b }, span);
+        (acc, hi)
     }
 
     fn emit_u128_truth(&mut self, op: &Operand, span: &Span) -> Option<Reg> {
@@ -10627,34 +10344,11 @@ impl<'a> Lowerer<'a> {
                 );
                 (res_lo, res_hi)
             },
+            // `lo1 * lo2` needs *both* halves, and the hardware widening
+            // multiply hands both over in one instruction, so neither half is
+            // recomputed with `imul`.
             BinOp::Mul => {
-                let res_lo = self.tmp_reg(RegClass::Gp, 8);
-                self.emit(
-                    MirInstKind::Mov {
-                        dst: res_lo,
-                        src: Value::Reg(lo1),
-                        width: 8,
-                    },
-                    span,
-                );
-                self.emit(
-                    MirInstKind::Imul {
-                        dst: res_lo,
-                        src: Value::Reg(lo2),
-                        width: 8,
-                    },
-                    span,
-                );
-                let mask = self.tmp_reg(RegClass::Gp, 8);
-                self.emit(
-                    MirInstKind::Mov {
-                        dst: mask,
-                        src: Value::Imm(0xffff_ffff),
-                        width: 8,
-                    },
-                    span,
-                );
-                let hh = self.mulhi_u64(lo1, lo2, mask, span);
+                let (res_lo, hh) = self.mulhi_u64_hw(lo1, lo2, span);
                 let c1 = self.tmp_reg(RegClass::Gp, 8);
                 self.emit(
                     MirInstKind::Mov {
@@ -12340,34 +12034,11 @@ impl<'a> Lowerer<'a> {
                 );
                 Some((res_lo, res_hi))
             },
+            // `lo1 * lo2` needs *both* halves, and the hardware widening
+            // multiply hands both over in one instruction, so neither half is
+            // recomputed with `imul`.
             BinOp::Mul => {
-                let res_lo = self.tmp_reg(RegClass::Gp, 8);
-                self.emit(
-                    MirInstKind::Mov {
-                        dst: res_lo,
-                        src: Value::Reg(lo1),
-                        width: 8,
-                    },
-                    span,
-                );
-                self.emit(
-                    MirInstKind::Imul {
-                        dst: res_lo,
-                        src: Value::Reg(lo2),
-                        width: 8,
-                    },
-                    span,
-                );
-                let mask = self.tmp_reg(RegClass::Gp, 8);
-                self.emit(
-                    MirInstKind::Mov {
-                        dst: mask,
-                        src: Value::Imm(0xffff_ffff),
-                        width: 8,
-                    },
-                    span,
-                );
-                let hh = self.mulhi_u64(lo1, lo2, mask, span);
+                let (res_lo, hh) = self.mulhi_u64_hw(lo1, lo2, span);
                 let c1 = self.tmp_reg(RegClass::Gp, 8);
                 self.emit(
                     MirInstKind::Mov {
@@ -17552,6 +17223,7 @@ impl<'a> Lowerer<'a> {
                     succs.dedup();
                     self.mir.blocks[cur_id as usize].term = MirTerm::IndirectJump {
                         target: treg,
+                        mem: None,
                         targets: succs,
                     };
                 },

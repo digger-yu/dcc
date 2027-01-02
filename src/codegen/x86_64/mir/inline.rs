@@ -321,13 +321,20 @@ fn inline_one(
                     f: *block_map.get(f).unwrap_or(f),
                 }
             },
-            MirTerm::IndirectJump { target, targets } => {
+            MirTerm::IndirectJump {
+                target,
+                mem: _,
+                targets,
+            } => {
                 let mut t = *target;
                 if let Some(&new) = vmap.get(&t) {
                     t = new;
                 }
                 MirTerm::IndirectJump {
                     target: t,
+                    // MIR splice inlining only runs pre-RA, where no folded
+                    // memory dispatch exists yet.
+                    mem: None,
                     targets: targets
                         .iter()
                         .map(|b| *block_map.get(b).unwrap_or(b))

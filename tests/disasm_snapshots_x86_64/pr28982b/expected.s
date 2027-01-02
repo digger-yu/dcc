@@ -5,8 +5,7 @@ lea 0x40010(%rsp),%rsi
 mov $0x40000,%edx
 call <bar>
 mov (%rsp),%ecx
-lea 0x0(%rip),%rax
-add %ecx,(%rax)
+add %ecx,0x0(%rip)
 add $0x40008,%rsp
 ret
 <nop padding>

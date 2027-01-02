@@ -40,11 +40,13 @@ impl Codegen {
         raw.extend(self.pending_code_rels.iter().map(|r| &r.symbol));
         raw.extend(self.pending_data_rels.iter().map(|(_, n)| n));
         raw.extend(self.pending_sib_data_rels.iter().map(|(_, n)| n));
+        raw.extend(self.pending_sym_rip_rels.iter().map(|(_, n, _, _)| n));
         raw.extend(self.pending_tls_rels.iter().map(|(_, n, _)| n));
         raw.extend(self.pending_data64_rels.iter().map(|(_, n, _, _, _)| n));
         raw.extend(self.pending_rodata_rels.iter().map(|(_, n, _, _)| n));
         raw.extend(self.pending_debug_info_relocs.iter().map(|(_, n)| n));
         raw.extend(self.pending_custom_sec_rels.iter().map(|r| &r.symbol));
+        raw.extend(self.pending_asm_abs32_rels.iter().map(|(_, n, _)| n));
         // `&&label` 取址与 EH LSDA 同样以符号名发重定位, 早期清单漏过这两张表 ——
         // 漏掉的后果不是「少一条 UND」而是 Phase 3 查不到索引后静默落到索引 0。
         raw.extend(self.label_addr_refs.iter().map(|(_, n)| n));

@@ -255,7 +255,9 @@ impl RegBuf {
     }
 
     fn extend_mem(&mut self, m: &MemOperand) {
-        self.push(m.base);
+        if m.sym.is_none() {
+            self.push(m.base);
+        }
         if let Some((idx, _)) = m.index {
             self.push(idx);
         }
@@ -356,6 +358,24 @@ fn collect_uses_defs(kind: &MirInstKind) -> (RegBuf, RegBuf) {
             }
             push_value_reg(src, &mut uses);
         },
+        LoadSym { dst, index, .. } => {
+            if let Some((idx, _)) = index {
+                uses.push(*idx);
+            }
+            defs.push(*dst);
+        },
+        StoreSym { index, src, .. } => {
+            if let Some((idx, _)) = index {
+                uses.push(*idx);
+            }
+            push_value_reg(src, &mut uses);
+        },
+        LeaSym { dst, index, .. } => {
+            if let Some((idx, _)) = index {
+                uses.push(*idx);
+            }
+            defs.push(*dst);
+        },
         AluMem { dst, mem, .. } => {
             uses.push(*dst);
             uses.extend_mem(mem);
@@ -420,6 +440,14 @@ fn collect_uses_defs(kind: &MirInstKind) -> (RegBuf, RegBuf) {
             // The fixed rax:rdx pair is read and written.
             uses.push(Reg::Phys(PhysReg::gp(0)));
             uses.push(Reg::Phys(PhysReg::gp(2)));
+            defs.push(Reg::Phys(PhysReg::gp(0)));
+            defs.push(Reg::Phys(PhysReg::gp(2)));
+        },
+        MulWide { b } => {
+            uses.push(*b);
+            // `mul` reads the accumulator it also writes: %rax holds `a` (the
+            // lowering moves it there) and both %rax and %rdx are defined.
+            uses.push(Reg::Phys(PhysReg::gp(0)));
             defs.push(Reg::Phys(PhysReg::gp(0)));
             defs.push(Reg::Phys(PhysReg::gp(2)));
         },
