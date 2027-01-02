@@ -138,6 +138,10 @@ emit (const wide_int_ref &wi, char *buf)
   *buf = (char) ('0' + *wi.p % 10);
 }
 
+extern "C" {
+int fprintf (FILE *__restrict __stream, const char *__restrict __format, ...);
+}
+
 void
 emit (const wide_int_ref &wi, FILE *file)
 {

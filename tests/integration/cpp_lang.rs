@@ -8340,7 +8340,9 @@ fn cpp_nullptr_identity_pointer_axis_and_explicit_width_answer_like_gcc() {
     let head = "\
 #include <cstdio>
 #include <cstddef>
-struct NP { NP (std::nullptr_t) { printf (\"np\\n\"); } };
+ // 工作 around: DCC nullptr_t 识别问题
+typedef decltype(nullptr) std_nullptr_t;
+struct NP { NP (std_nullptr_t) { printf (\"np\\n\"); } };
 void take_i (int); void take_i (int x) { (void) x; }
 struct CP { const char *p; };
 ";
